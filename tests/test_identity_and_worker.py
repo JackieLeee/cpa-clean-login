@@ -10,7 +10,11 @@ from pathlib import Path
 import pytest
 
 from cpa_clean_login.browser_adapter import build_camoucat_launch_kwargs, parse_proxy_for_playwright
-from cpa_clean_login.worker import is_codex_callback_url, write_openbox_maximize_rc
+from cpa_clean_login.worker import (
+    is_codex_callback_url,
+    parse_xwininfo_largest_window,
+    write_openbox_maximize_rc,
+)
 
 
 def test_parse_proxy_for_playwright_sets_bypass() -> None:
