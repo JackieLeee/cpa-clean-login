@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any
 
 from .config import apply_env_overrides, resolve_data_dir
-from .models import AccountRecord, AppConfig, ProxyEntry, utc_now_iso
+from .models import AccountRecord, AppConfig, PriorityGuardState, ProxyEntry, utc_now_iso
 
 
 def ensure_dir(path: Path, mode: int = 0o700) -> Path:
@@ -69,6 +69,7 @@ class StateStore:
         ensure_dir(self.accounts_root, 0o700)
         self.config_path = self.data_dir / "config.json"
         self.proxies_path = self.data_dir / "proxies.json"
+        self.priority_guard_path = self.data_dir / "priority_guard.json"
         self._lock = asyncio.Lock()
         self._admin_token_generated_on_boot: str | None = None
         self._bootstrap_config()
@@ -278,3 +279,16 @@ class StateStore:
                 return False
             shutil.rmtree(target)
             return True
+
+    # ---- Priority Guard ----
+
+    def get_priority_guard_state(self) -> PriorityGuardState:
+        raw = read_json_if_exists(self.priority_guard_path)
+        if not raw:
+            return PriorityGuardState()
+        return PriorityGuardState.model_validate(raw)
+
+    async def save_priority_guard_state(self, state: PriorityGuardState) -> PriorityGuardState:
+        async with self._lock:
+            atomic_write_json(self.priority_guard_path, state.model_dump(mode="json"))
+            return state

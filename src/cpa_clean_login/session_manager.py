@@ -27,6 +27,7 @@ from .models import (
     redact_proxy_secrets,
     utc_now_iso,
 )
+from .priority_guard import PriorityGuardService
 from .proxies import compute_proxy_occupancy, normalize_proxy_url_key
 from .storage import StateStore, make_account_key
 
@@ -64,6 +65,7 @@ class SessionManager:
         cpa_client_factory: Callable[[str, str], CPAClient] | None = None,
         identity_generator: Callable[..., dict[str, Any]] | None = None,
         worker_command: list[str] | None = None,
+        priority_guard: PriorityGuardService | None = None,
     ) -> None:
         self.store = store
         self._cpa_client_factory = cpa_client_factory or (
@@ -78,6 +80,7 @@ class SessionManager:
         self._active_session_id: str | None = None
         self._jobs: dict[str, BackgroundJobState] = {}
         self._bg_processes: set[asyncio.subprocess.Process] = set()
+        self.priority_guard = priority_guard or PriorityGuardService(store, self.get_cpa_client)
 
     def get_cpa_client(self) -> CPAClient:
         cfg = self.store.get_config()
@@ -157,6 +160,7 @@ class SessionManager:
         except Exception as exc:
             cpa_error = str(exc)
 
+        guard_metrics = self.priority_guard.get_account_metrics_map()
         merged: list[dict[str, Any]] = []
         seen_cpa_names: set[str] = set()
 
@@ -181,6 +185,7 @@ class SessionManager:
             identity_summary = None
             if rec is not None:
                 identity_summary = summarize_identity(self.store.get_identity(rec.account_key))
+            gm = guard_metrics.get(cpa_name, {})
 
             merged.append(
                 {
@@ -191,6 +196,12 @@ class SessionManager:
                     "plan_type": cred.get("plan_type"),
                     "cpa_status": cred.get("status"),
                     "cpa_status_message": cred.get("status_message"),
+                    "cpa_priority": cred.get("priority") if cred.get("priority") is not None else 0,
+                    "cpa_weight": cred.get("weight") if cred.get("weight") is not None else 1,
+                    "hits_529_window": gm.get("hits_window", 0),
+                    "hits_529_24h": gm.get("hits_24h", 0),
+                    "last_529_at": gm.get("last_hit_at"),
+                    "routing_locked": gm.get("locked", False),
                     "disabled": cred.get("disabled", False),
                     "unavailable": cred.get("unavailable", False),
                     "requires_sign_in": cred.get("requires_sign_in", False),
@@ -213,6 +224,7 @@ class SessionManager:
             if rec.cpa_name in seen_cpa_names:
                 continue
             bound_proxy = proxy_by_id.get(rec.proxy_id) if rec.proxy_id else None
+            gm = guard_metrics.get(rec.cpa_name, {})
             merged.append(
                 {
                     "cpa_name": rec.cpa_name,
@@ -222,6 +234,12 @@ class SessionManager:
                     "plan_type": None,
                     "cpa_status": "missing_in_cpa" if not cpa_error else "unknown",
                     "cpa_status_message": None,
+                    "cpa_priority": 0,
+                    "cpa_weight": 1,
+                    "hits_529_window": gm.get("hits_window", 0),
+                    "hits_529_24h": gm.get("hits_24h", 0),
+                    "last_529_at": gm.get("last_hit_at"),
+                    "routing_locked": gm.get("locked", False),
                     "disabled": False,
                     "unavailable": False,
                     "requires_sign_in": False,
@@ -248,6 +266,7 @@ class SessionManager:
                 "isolated": sum(1 for a in merged if a["isolated"]),
                 "drift": sum(1 for a in merged if a["proxy_drift"]),
                 "requires_sign_in": sum(1 for a in merged if a["requires_sign_in"]),
+                "degraded_529": sum(1 for a in merged if a["hits_529_window"] > 0),
             },
         }
 

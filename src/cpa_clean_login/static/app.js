@@ -8,6 +8,7 @@ const state = {
   accounts: [],
   proxies: [],
   settings: null,
+  priorityGuard: null,
   activeSession: null,
   launching: null,
   rfb: null,
@@ -21,6 +22,7 @@ const state = {
     scoringProxyId: null,
     checkingAccountKey: null,
     testingCpa: false,
+    pollingGuard: false,
   },
   totp: {
     code: '',
@@ -126,10 +128,16 @@ function closeModal() {
   $('modalBody').innerHTML = '';
 }
 
-// ---- Render Accounts ----
+// ---- Render Accounts & 529 Priority Guard ----
 async function loadAccounts() {
-  const data = await api('/api/accounts');
+  const [data, guardData] = await Promise.all([
+    api('/api/accounts'),
+    api('/api/priority-guard').catch(() => null),
+  ]);
   state.accounts = data.accounts || [];
+  if (guardData) {
+    state.priorityGuard = guardData;
+  }
   const stats = data.stats || {};
   $('statTotal').textContent = stats.total ?? 0;
   $('statIsolated').textContent = stats.isolated ?? 0;
@@ -144,13 +152,62 @@ async function loadAccounts() {
     banner.classList.add('hidden');
   }
 
+  renderPriorityGuard();
   renderAccounts();
+}
+
+function renderPriorityGuard() {
+  const g = state.priorityGuard;
+  const toggle = $('guardEnabledToggle');
+  const badge = $('guardStatusBadge');
+  const summary = $('guardSummaryText');
+  const pollBtn = $('guardPollBtn');
+  const logsHint = $('guardLogsDisabledHint');
+  if (!toggle || !badge || !summary || !pollBtn || !logsHint) return;
+
+  if (!g) {
+    toggle.checked = false;
+    badge.className = 'pill pill-muted';
+    badge.textContent = '未就绪';
+    return;
+  }
+
+  const p = g.policy || {};
+  toggle.checked = Boolean(p.enabled);
+
+  if (state.busy.pollingGuard) {
+    badge.className = 'pill pill-info btn-inline';
+    badge.innerHTML = '<span class="spinner-sm"></span>巡检中…';
+    pollBtn.disabled = true;
+    pollBtn.innerHTML = '<span class="spinner-sm"></span> 巡检中…';
+  } else {
+    pollBtn.disabled = false;
+    pollBtn.textContent = '立即巡检';
+    if (g.last_error) {
+      badge.className = 'pill pill-danger';
+      badge.textContent = '巡检异常';
+    } else if (p.enabled) {
+      badge.className = 'pill pill-ok';
+      badge.textContent = '守护中';
+    } else {
+      badge.className = 'pill pill-muted';
+      badge.textContent = '已暂停';
+    }
+  }
+
+  const lastPoll = g.last_poll_at ? new Date(g.last_poll_at).toLocaleTimeString() : '尚未巡检';
+  const errPart = g.last_error ? ` · 错误: ${g.last_error}` : '';
+  summary.textContent =
+    `窗口 ${p.window_minutes ?? 60} 分钟 · 间隔 ${p.poll_interval_sec ?? 15}s · ` +
+    `窗口内 529 共 ${g.total_hits_window ?? 0} 次（降权 ${g.degraded_accounts ?? 0} 个号） · 最近: ${lastPoll}${errPart}`;
+
+  logsHint.classList.toggle('hidden', !g.logs_disabled);
 }
 
 function renderAccounts() {
   const tbody = $('accountsTbody');
   if (!state.accounts.length) {
-    tbody.innerHTML = `<tr><td colspan="5" class="muted">暂无 Codex 账号。先在「Clash 代理池」导入 50 个端口，再点击右上角「+ 新增干净登录」。</td></tr>`;
+    tbody.innerHTML = `<tr><td colspan="6" class="muted">暂无 Codex 账号。先在「Clash 代理池」导入 50 个端口，再点击右上角「+ 新增干净登录」。</td></tr>`;
     return;
   }
 
@@ -170,6 +227,18 @@ function renderAccounts() {
         : a.cpa_proxy_url_redacted
         ? `<div class="muted">${escapeHtml(a.cpa_proxy_url_redacted)}</div><div class="pill pill-muted">仅 CPA 侧</div>`
         : '<span class="pill pill-warn">未绑定 Clash 出口</span>';
+
+      const hitsW = a.hits_529_window ?? 0;
+      const hits24 = a.hits_529_24h ?? 0;
+      const hitsCls = hitsW === 0 ? 'pill-muted' : hitsW === 1 ? 'pill-warn' : 'pill-danger';
+      const lastHitTitle = `近 24h 529: ${hits24} 次${a.last_529_at ? ' · 最近: ' + a.last_529_at : ''}`;
+      const lockBadge = a.routing_locked
+        ? ' <span class="pill pill-info" title="已锁定，不参与自动降权">锁定</span>'
+        : '';
+      const routingHtml = `
+        <div><strong>P:${escapeHtml(a.cpa_priority ?? 0)}</strong> · <span class="muted">W:${escapeHtml(a.cpa_weight ?? 1)}</span>${lockBadge}</div>
+        <div style="margin-top:4px;"><span class="pill ${hitsCls}" title="${escapeHtml(lastHitTitle)}">529: ${hitsW}</span></div>
+      `;
 
       const isChecking = Boolean(a.account_key && state.busy.checkingAccountKey === a.account_key);
       let fpHtml = '<span class="pill pill-muted">未生成指纹</span>';
@@ -198,11 +267,13 @@ function renderAccounts() {
           </td>
           <td>${cpaBadge}</td>
           <td>${proxyCell}</td>
+          <td>${routingHtml}</td>
           <td>${fpHtml}</td>
           <td>
             <div class="btn-row">
               <button class="btn btn-primary btn-sm" data-act="relogin" data-name="${escapeHtml(a.cpa_name)}">定向续登</button>
               <button class="btn btn-secondary btn-sm" data-act="bind" data-name="${escapeHtml(a.cpa_name)}">${a.proxy_drift ? '同步/改绑代理' : '绑定代理'}</button>
+              <button class="btn btn-secondary btn-sm" data-act="routing" data-name="${escapeHtml(a.cpa_name)}">调权</button>
               ${a.isolated ? `
                 <button class="btn btn-secondary btn-sm btn-inline" data-act="idcheck" data-key="${escapeHtml(a.account_key)}" ${state.busy.checkingAccountKey || state.busy.scoringProxyId ? 'disabled' : ''}>
                   ${isChecking ? '<span class="spinner-sm"></span>自检中…' : '指纹自检'}
@@ -232,6 +303,9 @@ async function handleAccountAction(act, cpaName, accountKey) {
   } else if (act === 'bind') {
     const acct = state.accounts.find((a) => a.cpa_name === cpaName);
     openBindModal(acct);
+  } else if (act === 'routing') {
+    const acct = state.accounts.find((a) => a.cpa_name === cpaName);
+    if (acct) openRoutingModal(acct);
   } else if (act === 'idcheck') {
     state.busy.checkingAccountKey = accountKey;
     renderAccounts();
@@ -276,6 +350,183 @@ function proxyOptionsHtml(selectedId = '') {
       return `<option value="${escapeHtml(p.id)}" ${p.id === selectedId ? 'selected' : ''}>${escapeHtml(p.label)}${escapeHtml(ipInfo)}${tag}</option>`;
     })
     .join('');
+}
+
+function openRoutingModal(acct) {
+  openModal(
+    `调度优先级 / 权重 — ${acct.email || acct.cpa_name}`,
+    `<form id="routingForm">
+      <div class="muted" style="font-size:12px;">
+        近窗口 529：<strong>${acct.hits_529_window ?? 0}</strong> 次 · 近 24h：<strong>${acct.hits_529_24h ?? 0}</strong> 次
+      </div>
+      <div class="inline-pair" style="margin-top:8px;">
+        <label style="flex:1;"><span>Priority（越大越优先）</span>
+          <input id="rtPriority" type="number" min="-1000" max="100000" value="${escapeHtml(acct.cpa_priority ?? 0)}" required>
+        </label>
+        <label style="flex:1;"><span>Weight（0 = 临时摘流）</span>
+          <input id="rtWeight" type="number" min="0" max="1000000" value="${escapeHtml(acct.cpa_weight ?? 1)}" required>
+        </label>
+      </div>
+      <label class="inline-check" style="margin-top:10px;">
+        <input id="rtLocked" type="checkbox" ${acct.routing_locked ? 'checked' : ''}>
+        <span>锁定该账号（不参与 529 自动降权/恢复）</span>
+      </label>
+      <div class="btn-row" style="justify-content:space-between;margin-top:14px;">
+        <button type="button" class="btn btn-secondary btn-sm" id="rtResetBtn">清零 529 并恢复满分</button>
+        <div class="btn-row">
+          <button type="button" class="btn btn-secondary" id="rtCancel">取消</button>
+          <button type="submit" class="btn btn-primary">应用到 CPA</button>
+        </div>
+      </div>
+    </form>`,
+    (root) => {
+      root.querySelector('#rtCancel').addEventListener('click', closeModal);
+      root.querySelector('#rtResetBtn').addEventListener('click', async () => {
+        try {
+          const snap = await api('/api/priority-guard/reset', {
+            method: 'POST',
+            body: { cpa_name: acct.cpa_name },
+          });
+          state.priorityGuard = snap;
+          closeModal();
+          showToast(`已清零 ${acct.cpa_name} 的 529 计数并恢复优先级`);
+          await loadAccounts();
+        } catch (err) {
+          showToast(err.message, true);
+        }
+      });
+      root.querySelector('#routingForm').addEventListener('submit', async (e) => {
+        e.preventDefault();
+        try {
+          const snap = await api(`/api/accounts/${encodeURIComponent(acct.cpa_name)}/routing`, {
+            method: 'POST',
+            body: {
+              priority: Number(root.querySelector('#rtPriority').value),
+              weight: Number(root.querySelector('#rtWeight').value),
+              locked: root.querySelector('#rtLocked').checked,
+            },
+          });
+          state.priorityGuard = snap;
+          closeModal();
+          showToast('优先级与权重已热更新到 CPA');
+          await loadAccounts();
+        } catch (err) {
+          showToast(err.message, true);
+        }
+      });
+    }
+  );
+}
+
+function openPriorityGuardModal() {
+  const g = state.priorityGuard || {};
+  const p = g.policy || {
+    enabled: false,
+    poll_interval_sec: 15,
+    window_minutes: 60,
+    dedup_seconds: 10,
+    sync_weight: true,
+    tiers: [
+      { min_hits: 0, priority: 100, weight: 10 },
+      { min_hits: 1, priority: 80, weight: 5 },
+      { min_hits: 2, priority: 50, weight: 2 },
+      { min_hits: 3, priority: 10, weight: 1 },
+    ],
+  };
+  const tiers = p.tiers || [];
+  const tierRowsHtml = tiers
+    .map(
+      (t, idx) => `
+      <div class="tier-row" data-idx="${idx}">
+        <input type="number" class="tier-hits" min="0" value="${t.min_hits}" ${idx === 0 ? 'readonly title="起始档位固定为 0 次"' : ''}>
+        <input type="number" class="tier-prio" min="-1000" max="100000" value="${t.priority}">
+        <input type="number" class="tier-weight" min="0" max="1000000" value="${t.weight}">
+      </div>`
+    )
+    .join('');
+
+  const events = g.recent_events || [];
+  const eventsHtml = events.length
+    ? events
+        .slice(0, 20)
+        .map(
+          (ev) => `
+        <div class="event-item">
+          <div class="event-meta">
+            <span class="pill ${ev.kind === 'hit_529' ? 'pill-danger' : ev.kind === 'adjusted' ? 'pill-warn' : 'pill-ok'}">${escapeHtml(ev.kind)}</span>
+            <strong>${escapeHtml(ev.cpa_name)}</strong>
+            <span class="muted">${escapeHtml(new Date(ev.timestamp).toLocaleTimeString())}</span>
+          </div>
+          <div class="muted" style="font-size:12px;">${escapeHtml(ev.message)}</div>
+        </div>`
+        )
+        .join('')
+    : '<div class="muted" style="font-size:12px;">暂无 529 命中或调权记录。</div>';
+
+  openModal(
+    '529 智能降权策略与记录',
+    `<form id="guardPolicyForm">
+      <div class="inline-pair">
+        <label style="flex:1;"><span>滑动统计窗口（分钟）</span>
+          <input id="gpWindowMin" type="number" min="5" max="1440" value="${p.window_minutes ?? 60}" required>
+        </label>
+        <label style="flex:1;"><span>巡检间隔（秒）</span>
+          <input id="gpPollSec" type="number" min="5" max="300" value="${p.poll_interval_sec ?? 15}" required>
+        </label>
+        <label style="flex:1;"><span>防抖去重（秒）</span>
+          <input id="gpDedupSec" type="number" min="1" max="300" value="${p.dedup_seconds ?? 10}" required>
+        </label>
+      </div>
+      <label class="inline-check" style="margin-top:8px;">
+        <input id="gpSyncWeight" type="checkbox" ${p.sync_weight !== false ? 'checked' : ''}>
+        <span>同时按阶梯调整 weight（配合 CPA <code>weighted-round-robin</code> 策略）</span>
+      </label>
+      <div style="margin-top:10px;">
+        <div class="tier-head muted" style="font-size:12px;">
+          <span>触发次数 &ge;</span><span>目标 Priority</span><span>目标 Weight</span>
+        </div>
+        <div id="gpTiersBox" class="tier-list">${tierRowsHtml}</div>
+      </div>
+      <div class="btn-row" style="justify-content:flex-end;margin-top:12px;">
+        <button type="button" class="btn btn-secondary" id="gpCancel">关闭</button>
+        <button type="submit" class="btn btn-primary">保存策略</button>
+      </div>
+    </form>
+    <div style="border-top:1px solid var(--border);padding-top:10px;margin-top:4px;">
+      <strong style="font-size:13px;">最近事件（最多 20 条）</strong>
+      <div class="events-list">${eventsHtml}</div>
+    </div>`,
+    (root) => {
+      root.querySelector('#gpCancel').addEventListener('click', closeModal);
+      root.querySelector('#guardPolicyForm').addEventListener('submit', async (e) => {
+        e.preventDefault();
+        const rows = [...root.querySelectorAll('.tier-row')];
+        const parsedTiers = rows.map((row) => ({
+          min_hits: Number(row.querySelector('.tier-hits').value),
+          priority: Number(row.querySelector('.tier-prio').value),
+          weight: Number(row.querySelector('.tier-weight').value),
+        }));
+        try {
+          const snap = await api('/api/priority-guard/policy', {
+            method: 'PUT',
+            body: {
+              window_minutes: Number(root.querySelector('#gpWindowMin').value),
+              poll_interval_sec: Number(root.querySelector('#gpPollSec').value),
+              dedup_seconds: Number(root.querySelector('#gpDedupSec').value),
+              sync_weight: root.querySelector('#gpSyncWeight').checked,
+              tiers: parsedTiers,
+            },
+          });
+          state.priorityGuard = snap;
+          closeModal();
+          showToast('529 降权策略已保存');
+          await loadAccounts();
+        } catch (err) {
+          showToast(err.message, true);
+        }
+      });
+    }
+  );
 }
 
 function openBindModal(acct) {
@@ -1227,6 +1478,53 @@ function bindEvents() {
   $('refreshAccountsBtn').addEventListener('click', () => loadAccounts().then(() => showToast('账号列表已刷新')));
   $('openNewLoginBtn').addEventListener('click', () => openBindOrLoginModal('new'));
   $('workspaceStartBtn').addEventListener('click', () => openBindOrLoginModal('new'));
+
+  $('guardEnabledToggle').addEventListener('change', async (e) => {
+    const enabled = e.target.checked;
+    try {
+      const snap = await api('/api/priority-guard/policy', {
+        method: 'PUT',
+        body: { enabled },
+      });
+      state.priorityGuard = snap;
+      showToast(enabled ? '已开启 529 智能降权守护' : '已暂停 529 智能降权守护');
+      await loadAccounts();
+    } catch (err) {
+      e.target.checked = !enabled;
+      showToast(err.message, true);
+    }
+  });
+
+  $('guardPollBtn').addEventListener('click', async () => {
+    if (state.busy.pollingGuard) return;
+    state.busy.pollingGuard = true;
+    renderPriorityGuard();
+    try {
+      const snap = await api('/api/priority-guard/poll', { method: 'POST' });
+      state.priorityGuard = snap;
+      showToast(`巡检完成：窗口内 529 共 ${snap.total_hits_window ?? 0} 次`);
+      await loadAccounts();
+    } catch (err) {
+      showToast(err.message, true);
+    } finally {
+      state.busy.pollingGuard = false;
+      renderPriorityGuard();
+    }
+  });
+
+  $('guardConfigBtn').addEventListener('click', openPriorityGuardModal);
+
+  $('guardResetAllBtn').addEventListener('click', async () => {
+    if (!confirm('确认清零所有未锁定账号的 529 计数，并恢复到起始优先级吗？')) return;
+    try {
+      const snap = await api('/api/priority-guard/reset', { method: 'POST', body: {} });
+      state.priorityGuard = snap;
+      showToast('已重置所有未锁定账号的 529 计数与优先级');
+      await loadAccounts();
+    } catch (err) {
+      showToast(err.message, true);
+    }
+  });
 
   $('probeAllBtn').addEventListener('click', async () => {
     if (state.busy.probeAll) return;

@@ -16,6 +16,7 @@ from .config import merge_settings_update, to_public_settings
 from .cpa_client import CPAClientError
 from .models import (
     AccountBindRequest,
+    AccountRoutingUpdateRequest,
     ClashYamlImportRequest,
     LocalClashImportRequest,
     LoginCallbackRequest,
@@ -23,6 +24,8 @@ from .models import (
     LoginFocusRequest,
     LoginPasteRequest,
     LoginStartRequest,
+    PriorityGuardPolicyUpdate,
+    PriorityGuardResetRequest,
     ProxyCreateRequest,
     ProxyRangeImportRequest,
     ProxyUpdateRequest,
@@ -67,9 +70,11 @@ def create_app(
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
+        manager.priority_guard.start()
         try:
             yield
         finally:
+            await manager.priority_guard.stop()
             await manager.shutdown()
 
     app = FastAPI(title="CPA Clean Login", version="0.1.0", lifespan=lifespan)
@@ -273,6 +278,29 @@ def create_app(
         if not deleted:
             raise HTTPException(status_code=404, detail="Account isolation record not found")
         return {"deleted": True}
+
+    @app.post("/api/accounts/{cpa_name}/routing", dependencies=[Depends(require_admin)])
+    async def api_set_account_routing(cpa_name: str, body: AccountRoutingUpdateRequest) -> dict[str, Any]:
+        return await manager.priority_guard.set_account_routing(cpa_name, body)
+
+    # ---- Priority Guard (529 Auto-Tuner) ----
+
+    @app.get("/api/priority-guard", dependencies=[Depends(require_admin)])
+    async def api_get_priority_guard() -> dict[str, Any]:
+        return manager.priority_guard.get_snapshot()
+
+    @app.put("/api/priority-guard/policy", dependencies=[Depends(require_admin)])
+    async def api_update_priority_guard_policy(body: PriorityGuardPolicyUpdate) -> dict[str, Any]:
+        return await manager.priority_guard.update_policy(body)
+
+    @app.post("/api/priority-guard/poll", dependencies=[Depends(require_admin)])
+    async def api_poll_priority_guard() -> dict[str, Any]:
+        return await manager.priority_guard.poll_once()
+
+    @app.post("/api/priority-guard/reset", dependencies=[Depends(require_admin)])
+    async def api_reset_priority_guard(body: PriorityGuardResetRequest | None = None) -> dict[str, Any]:
+        target = body.cpa_name if body else None
+        return await manager.priority_guard.reset(cpa_name=target)
 
     # ---- Login Sessions ----
 

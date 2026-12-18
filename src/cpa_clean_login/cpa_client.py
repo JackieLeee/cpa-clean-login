@@ -30,6 +30,25 @@ def _extract_error_message(resp: httpx.Response) -> str:
     return text[:300] if text else f"HTTP {resp.status_code}"
 
 
+def _parse_optional_int(val: Any) -> int | None:
+    """Parse an optional integer value, rejecting booleans."""
+    if val is None or isinstance(val, bool):
+        return None
+    if isinstance(val, int):
+        return val
+    if isinstance(val, float) and val.is_integer():
+        return int(val)
+    if isinstance(val, str):
+        s = val.strip()
+        if not s:
+            return None
+        try:
+            return int(s)
+        except ValueError:
+            return None
+    return None
+
+
 def _normalize_credential_item(item: dict[str, Any]) -> dict[str, Any]:
     id_token = item.get("id_token") if isinstance(item.get("id_token"), dict) else {}
     name = str(item.get("name") or item.get("id") or "").strip()
@@ -51,6 +70,7 @@ def _normalize_credential_item(item: dict[str, Any]) -> dict[str, Any]:
         proxy_url = proxy_url.strip() or None
     else:
         proxy_url = None
+    model_states = item.get("model_states") if isinstance(item.get("model_states"), dict) else None
     return {
         "name": name,
         "id": str(item.get("id") or name),
@@ -60,10 +80,14 @@ def _normalize_credential_item(item: dict[str, Any]) -> dict[str, Any]:
         "account_id": account_id,
         "plan_type": plan_type,
         "proxy_url": proxy_url,
+        "priority": _parse_optional_int(item.get("priority")),
+        "weight": _parse_optional_int(item.get("weight")),
         "disabled": bool(item.get("disabled", False)),
         "unavailable": bool(item.get("unavailable", False)),
         "status": item.get("status"),
         "status_message": item.get("status_message"),
+        "last_error": item.get("last_error"),
+        "model_states": model_states,
         "requires_sign_in": bool(item.get("requires_sign_in", False)),
         "last_refresh": item.get("last_refresh"),
         "updated_at": item.get("updated_at") or item.get("modtime"),
@@ -152,7 +176,11 @@ class CPAClient:
                 sem = asyncio.Semaphore(8)
 
                 async def hydrate(entry: dict[str, Any]) -> None:
-                    if entry.get("proxy_url") is not None or not entry.get("name"):
+                    if (
+                        entry.get("proxy_url") is not None
+                        and entry.get("priority") is not None
+                        and entry.get("weight") is not None
+                    ) or not entry.get("name"):
                         return
                     if not entry["name"].lower().endswith(".json"):
                         return
@@ -165,12 +193,16 @@ class CPAClient:
                             if dl.status_code == 200:
                                 file_json = dl.json()
                                 if isinstance(file_json, dict):
-                                    # Extract only non-secret proxy_url and account_id
+                                    # Extract only non-secret proxy_url, account_id, priority, weight
                                     p_url = file_json.get("proxy_url")
-                                    if isinstance(p_url, str) and p_url.strip():
+                                    if entry.get("proxy_url") is None and isinstance(p_url, str) and p_url.strip():
                                         entry["proxy_url"] = p_url.strip()
                                     if not entry.get("account_id") and isinstance(file_json.get("account_id"), str):
                                         entry["account_id"] = file_json["account_id"].strip() or None
+                                    if entry.get("priority") is None:
+                                        entry["priority"] = _parse_optional_int(file_json.get("priority"))
+                                    if entry.get("weight") is None:
+                                        entry["weight"] = _parse_optional_int(file_json.get("weight"))
                         except Exception:
                             # Best-effort hydration; keep credential visible even if download fails
                             pass
@@ -240,17 +272,94 @@ class CPAClient:
                 raise CPAClientError(_extract_error_message(resp), status_code=resp.status_code)
             return resp.json() if resp.content else {"status": "cancelled"}
 
-    async def patch_credential_proxy(self, name: str, proxy_url: str) -> dict[str, Any]:
-        """Sync proxy_url onto an existing CPA credential via PATCH /v8/management/credentials/fields."""
-        clean_proxy = _validate_proxy_url_nonempty(proxy_url)
+    async def patch_credential_fields(self, name: str, fields: dict[str, Any]) -> dict[str, Any]:
+        """Patch top-level credential fields via PATCH /v8/management/credentials/fields."""
+        clean_name = (name or "").strip()
+        if not clean_name:
+            raise CPAClientError("Credential name is required")
+        if not fields:
+            raise CPAClientError("At least one field must be provided")
         async with self._client() as client:
             resp = await client.patch(
                 "/v8/management/credentials/fields",
-                json={"name": name, "proxy_url": clean_proxy},
+                json={"name": clean_name, **fields},
             )
             if resp.status_code >= 400:
                 raise CPAClientError(_extract_error_message(resp), status_code=resp.status_code)
             return resp.json() if resp.content else {"status": "ok"}
+
+    async def patch_credential_proxy(self, name: str, proxy_url: str) -> dict[str, Any]:
+        """Sync proxy_url onto an existing CPA credential via PATCH /v8/management/credentials/fields."""
+        clean_proxy = _validate_proxy_url_nonempty(proxy_url)
+        return await self.patch_credential_fields(name, {"proxy_url": clean_proxy})
+
+    async def patch_credential_routing(
+        self,
+        name: str,
+        *,
+        priority: int | None = None,
+        weight: int | None = None,
+    ) -> dict[str, Any]:
+        """Update priority and/or weight on an existing CPA credential."""
+        fields: dict[str, Any] = {}
+        if priority is not None:
+            fields["priority"] = int(priority)
+        if weight is not None:
+            w = int(weight)
+            if w < 0:
+                raise CPAClientError("Credential weight must be >= 0")
+            fields["weight"] = w
+        if not fields:
+            raise CPAClientError("Either priority or weight must be provided")
+        return await self.patch_credential_fields(name, fields)
+
+    async def fetch_observability_logs(
+        self,
+        *,
+        after: int | None = None,
+        limit: int | None = None,
+    ) -> dict[str, Any]:
+        """Fetch CPA observability logs, handling disabled file logging gracefully."""
+        params: dict[str, Any] = {}
+        if after is not None:
+            params["after"] = int(after)
+        if limit is not None:
+            params["limit"] = int(limit)
+        async with self._client() as client:
+            resp = await client.get("/v8/management/observability/logs", params=params)
+            if resp.status_code == 400:
+                msg = _extract_error_message(resp)
+                if "logging to file disabled" in msg.lower():
+                    return {
+                        "lines": [],
+                        "latest_timestamp": after,
+                        "line_count": 0,
+                        "disabled": True,
+                        "error": msg,
+                    }
+                raise CPAClientError(msg, status_code=resp.status_code)
+            if resp.status_code >= 400:
+                raise CPAClientError(_extract_error_message(resp), status_code=resp.status_code)
+            data = resp.json() if resp.content else {}
+            raw_lines = data.get("lines") if isinstance(data, dict) else []
+            lines = [str(line) for line in raw_lines] if isinstance(raw_lines, list) else []
+            latest_ts = _parse_optional_int(
+                data.get("latest-timestamp") if isinstance(data, dict) else None
+            )
+            if latest_ts is None and isinstance(data, dict):
+                latest_ts = _parse_optional_int(data.get("latest_timestamp"))
+            line_count = _parse_optional_int(
+                data.get("line-count") if isinstance(data, dict) else None
+            )
+            if line_count is None and isinstance(data, dict):
+                line_count = _parse_optional_int(data.get("line_count"))
+            return {
+                "lines": lines,
+                "latest_timestamp": latest_ts,
+                "line_count": line_count if line_count is not None else len(lines),
+                "disabled": False,
+                "error": None,
+            }
 
 
 def diff_new_credential(

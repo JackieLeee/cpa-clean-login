@@ -29,11 +29,15 @@ class FakeCPAServer:
                 "email": "existing@example.com",
                 "status": "active",
                 "proxy_url": "http://127.0.0.1:7890",
+                "priority": 100,
+                "weight": 10,
                 "id_token": {"chatgpt_account_id": "acc-existing", "plan_type": "plus"},
             }
         ]
         self.patched_calls: list[dict[str, Any]] = []
         self.oauth_sessions: dict[str, dict[str, Any]] = {}
+        self.log_lines: list[str] = []
+        self.logs_disabled: bool = False
 
     def transport(self) -> httpx.MockTransport:
         def handler(request: httpx.Request) -> httpx.Response:
@@ -42,13 +46,32 @@ class FakeCPAServer:
                 return httpx.Response(200, json={"server_id": "cpa-test-srv"})
             if path == "/v8/management/credentials":
                 return httpx.Response(200, json={"files": self.credentials})
+            if path == "/v8/management/credentials/download":
+                name = request.url.params.get("name", "")
+                for c in self.credentials:
+                    if c["name"] == name:
+                        return httpx.Response(200, json=c)
+                return httpx.Response(404)
             if path == "/v8/management/credentials/fields" and request.method == "PATCH":
                 body = json.loads(request.content.decode("utf-8"))
                 self.patched_calls.append(body)
                 for c in self.credentials:
                     if c["name"] == body["name"]:
-                        c["proxy_url"] = body["proxy_url"]
+                        for k in ("proxy_url", "priority", "weight"):
+                            if k in body:
+                                c[k] = body[k]
                 return httpx.Response(200, json={"status": "ok"})
+            if path == "/v8/management/observability/logs":
+                if self.logs_disabled:
+                    return httpx.Response(400, json={"error": "logging to file disabled"})
+                return httpx.Response(
+                    200,
+                    json={
+                        "lines": self.log_lines,
+                        "latest-timestamp": 1700000100,
+                        "line-count": len(self.log_lines),
+                    },
+                )
             if path == "/v8/management/oauth/auth-url" and request.method == "POST":
                 assert "proxy_url" not in request.url.params
                 body = json.loads(request.content.decode("utf-8"))
@@ -366,3 +389,68 @@ def test_totp_endpoint(tmp_store: StateStore) -> None:
             json={"secret": "bad-secret-1890!"},
         )
         assert bad_resp.status_code == 400
+
+
+def test_priority_guard_api_endpoints(tmp_store: StateStore) -> None:
+    fake_cpa = FakeCPAServer()
+    fake_cpa.log_lines = [
+        "2026-12-19T01:10:00Z [WARN] auth=codex-existing@example.com.json Selected model is at capacity"
+    ]
+    manager = SessionManager(
+        tmp_store,
+        cpa_client_factory=lambda base_url, key: CPAClient(base_url, key, transport=fake_cpa.transport()),
+    )
+    app = create_app(store=tmp_store, session_manager=manager)
+
+    with TestClient(app) as client:
+        assert client.get("/api/priority-guard").status_code == 401
+
+        g0 = client.get("/api/priority-guard", headers=_headers()).json()
+        assert g0["policy"]["enabled"] is False
+
+        # Enable policy -> triggers immediate poll -> detects 529 -> drops priority 100 -> 80, weight 10 -> 5
+        pol = client.put(
+            "/api/priority-guard/policy",
+            headers=_headers(),
+            json={"enabled": True},
+        )
+        assert pol.status_code == 200
+        snap = pol.json()
+        acct_snap = snap["accounts"]["codex-existing@example.com.json"]
+        assert acct_snap["hits_window"] == 1
+        assert acct_snap["cpa_priority"] == 80
+        assert acct_snap["cpa_weight"] == 5
+
+        # Merged /api/accounts includes routing and 529 fields
+        accts = client.get("/api/accounts", headers=_headers()).json()
+        row = accts["accounts"][0]
+        assert row["cpa_priority"] == 80
+        assert row["cpa_weight"] == 5
+        assert row["hits_529_window"] == 1
+        assert accts["stats"]["degraded_529"] == 1
+
+        # Manual routing adjustment + lock
+        rt = client.post(
+            "/api/accounts/codex-existing@example.com.json/routing",
+            headers=_headers(),
+            json={"priority": 120, "weight": 12, "locked": True},
+        )
+        assert rt.status_code == 200
+        assert fake_cpa.credentials[0]["priority"] == 120
+        assert fake_cpa.credentials[0]["weight"] == 12
+
+        # Reset specific account (unlock first so reset updates CPA too)
+        client.post(
+            "/api/accounts/codex-existing@example.com.json/routing",
+            headers=_headers(),
+            json={"locked": False},
+        )
+        rst = client.post(
+            "/api/priority-guard/reset",
+            headers=_headers(),
+            json={"cpa_name": "codex-existing@example.com.json"},
+        )
+        assert rst.status_code == 200
+        assert fake_cpa.credentials[0]["priority"] == 100
+        assert fake_cpa.credentials[0]["weight"] == 10
+        assert rst.json()["accounts"]["codex-existing@example.com.json"]["hits_window"] == 0

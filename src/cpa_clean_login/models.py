@@ -394,3 +394,122 @@ class BackgroundJobState(BaseModel):
     error: str | None = None
     created_at: str = Field(default_factory=utc_now_iso)
     updated_at: str = Field(default_factory=utc_now_iso)
+
+
+class PriorityTier(BaseModel):
+    """Target priority & weight when 529 hit count reaches min_hits."""
+
+    min_hits: int = Field(ge=0)
+    priority: int = Field(ge=-1000, le=100000)
+    weight: int = Field(ge=0, le=1000000)
+
+
+def default_priority_tiers() -> list[PriorityTier]:
+    """Default 529-count-to-routing ladder."""
+    return [
+        PriorityTier(min_hits=0, priority=100, weight=10),
+        PriorityTier(min_hits=1, priority=80, weight=5),
+        PriorityTier(min_hits=2, priority=50, weight=2),
+        PriorityTier(min_hits=3, priority=10, weight=1),
+    ]
+
+
+class PriorityGuardPolicy(BaseModel):
+    """Policy governing automatic 529 detection and priority/weight scaling."""
+
+    enabled: bool = False
+    poll_interval_sec: int = Field(default=15, ge=5, le=300)
+    window_minutes: int = Field(default=60, ge=5, le=1440)
+    dedup_seconds: int = Field(default=10, ge=1, le=300)
+    sync_weight: bool = True
+    tiers: list[PriorityTier] = Field(default_factory=default_priority_tiers)
+    locked_accounts: list[str] = Field(default_factory=list)
+
+    @field_validator("tiers")
+    @classmethod
+    def validate_tiers(cls, value: list[PriorityTier]) -> list[PriorityTier]:
+        if not value:
+            raise ValueError("At least one priority tier is required")
+        by_hits: dict[int, PriorityTier] = {}
+        for tier in value:
+            by_hits[tier.min_hits] = tier
+        ordered = [by_hits[k] for k in sorted(by_hits.keys())]
+        if ordered[0].min_hits != 0:
+            raise ValueError("First priority tier must start at min_hits=0")
+        return ordered
+
+    @field_validator("locked_accounts")
+    @classmethod
+    def normalize_locked_accounts(cls, value: list[str]) -> list[str]:
+        seen: set[str] = set()
+        cleaned: list[str] = []
+        for item in value:
+            s = (item or "").strip()
+            if s and s not in seen:
+                seen.add(s)
+                cleaned.append(s)
+        return cleaned
+
+
+class PriorityGuardPolicyUpdate(BaseModel):
+    """Partial update payload for PriorityGuardPolicy."""
+
+    enabled: bool | None = None
+    poll_interval_sec: int | None = Field(default=None, ge=5, le=300)
+    window_minutes: int | None = Field(default=None, ge=5, le=1440)
+    dedup_seconds: int | None = Field(default=None, ge=1, le=300)
+    sync_weight: bool | None = None
+    tiers: list[PriorityTier] | None = None
+    locked_accounts: list[str] | None = None
+
+
+class Account529Record(BaseModel):
+    """Per-credential 529 hit history and applied CPA routing state."""
+
+    cpa_name: str
+    hit_timestamps: list[float] = Field(default_factory=list)
+    total_hits: int = 0
+    last_hit_at: str | None = None
+    last_hit_source: Literal["log", "credential_status", "manual"] | None = None
+    last_hit_excerpt: str | None = None
+    managed_priority: int | None = None
+    managed_weight: int | None = None
+    last_applied_at: str | None = None
+    last_seen_cred_error_sig: str | None = None
+
+
+class PriorityGuardEvent(BaseModel):
+    """Audit event recorded by PriorityGuardService."""
+
+    timestamp: str = Field(default_factory=utc_now_iso)
+    cpa_name: str
+    kind: Literal["hit_529", "adjusted", "recovered", "reset", "manual"]
+    message: str
+    priority: int | None = None
+    weight: int | None = None
+
+
+class PriorityGuardState(BaseModel):
+    """Persisted state for the 529 priority guard."""
+
+    policy: PriorityGuardPolicy = Field(default_factory=PriorityGuardPolicy)
+    last_log_timestamp: int | None = None
+    last_poll_at: str | None = None
+    last_error: str | None = None
+    logs_disabled: bool = False
+    accounts: dict[str, Account529Record] = Field(default_factory=dict)
+    recent_events: list[PriorityGuardEvent] = Field(default_factory=list)
+
+
+class AccountRoutingUpdateRequest(BaseModel):
+    """Manual priority/weight/lock update for a single CPA credential."""
+
+    priority: int | None = Field(default=None, ge=-1000, le=100000)
+    weight: int | None = Field(default=None, ge=0, le=1000000)
+    locked: bool | None = None
+
+
+class PriorityGuardResetRequest(BaseModel):
+    """Reset 529 counters and restore tier-0 routing for one or all credentials."""
+
+    cpa_name: str | None = None

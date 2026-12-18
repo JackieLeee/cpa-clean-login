@@ -77,6 +77,27 @@
           <div class="stat-card"><span class="stat-label">待重新登录</span><strong id="statRelogin">0</strong></div>
         </div>
 
+        <div id="priorityGuardBar" class="guard-bar">
+          <div class="guard-head">
+            <div class="guard-info">
+              <label class="switch-inline">
+                <input id="guardEnabledToggle" type="checkbox">
+                <strong>529 智能降权守护</strong>
+              </label>
+              <span id="guardStatusBadge" class="pill pill-muted">未开启</span>
+              <span id="guardSummaryText" class="muted" style="font-size:12px;">按滑动窗口内 529/过载次数自动阶梯调低 CPA priority/weight，无新 529 后自动恢复。</span>
+            </div>
+            <div class="btn-row">
+              <button id="guardPollBtn" class="btn btn-secondary btn-sm btn-inline" type="button">立即巡检</button>
+              <button id="guardConfigBtn" class="btn btn-secondary btn-sm" type="button">策略与记录</button>
+              <button id="guardResetAllBtn" class="btn btn-ghost btn-sm" type="button">全部重置优先级</button>
+            </div>
+          </div>
+          <div id="guardLogsDisabledHint" class="alert alert-warn hidden" style="margin:10px 0 0;padding:8px 12px;font-size:12px;">
+            <span>检测到 CPA 未开启文件日志（<code>logging-to-file: false</code>），当前仅通过凭据状态兜底识别 529。建议在 CPA <code>config.yaml</code> 中开启 <code>observability.logs.logging-to-file: true</code> 与 <code>routing.strategy: "weighted-round-robin"</code> 并重启 CPA。</span>
+          </div>
+        </div>
+
         <div class="table-wrap">
           <table>
             <thead>
@@ -84,6 +105,7 @@
                 <th>账号 / CPA 凭据</th>
                 <th>CPA 状态</th>
                 <th>绑定 Clash 出口</th>
+                <th>优先级 / 529</th>
                 <th>指纹 &amp; 自检</th>
                 <th>操作</th>
               </tr>
