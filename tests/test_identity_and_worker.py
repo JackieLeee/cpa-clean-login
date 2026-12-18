@@ -10,7 +10,7 @@ from pathlib import Path
 import pytest
 
 from cpa_clean_login.browser_adapter import build_camoucat_launch_kwargs, parse_proxy_for_playwright
-from cpa_clean_login.worker import is_codex_callback_url
+from cpa_clean_login.worker import is_codex_callback_url, write_openbox_maximize_rc
 
 
 def test_parse_proxy_for_playwright_sets_bypass() -> None:
@@ -49,6 +49,17 @@ def test_is_codex_callback_url() -> None:
     assert is_codex_callback_url("http://127.0.0.1:1455/auth/callback?error=access_denied") is True
     assert is_codex_callback_url("https://auth.openai.com/oauth/authorize") is False
     assert is_codex_callback_url("http://localhost:8317/auth/callback") is False
+
+
+def test_write_openbox_maximize_rc() -> None:
+    rc_path = write_openbox_maximize_rc()
+    try:
+        xml = rc_path.read_text(encoding="utf-8")
+        assert "<decor>no</decor>" in xml
+        assert "<maximized>yes</maximized>" in xml
+        assert '<position force="yes">' in xml
+    finally:
+        rc_path.unlink(missing_ok=True)
 
 
 @pytest.mark.asyncio

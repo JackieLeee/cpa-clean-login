@@ -131,6 +131,29 @@ def _is_private_or_local_ip(ip_str: str) -> bool:
         return False
 
 
+def write_openbox_maximize_rc() -> Path:
+    """Write a temporary Openbox rc.xml that forces every window borderless and maximized."""
+    rc_xml = """<?xml version="1.0" encoding="UTF-8"?>
+<openbox_config xmlns="http://openbox.org/3.4/rc">
+  <applications>
+    <application class="*">
+      <decor>no</decor>
+      <maximized>yes</maximized>
+      <position force="yes">
+        <x>0</x>
+        <y>0</y>
+      </position>
+    </application>
+  </applications>
+</openbox_config>
+"""
+    fd, tmp_name = tempfile.mkstemp(prefix="cpa-openbox-", suffix=".xml")
+    path = Path(tmp_name)
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        fh.write(rc_xml)
+    return path
+
+
 def _run_login_mode(payload: dict[str, Any], stop_event: threading.Event, cmd_queue: list[dict[str, Any]], cmd_lock: threading.Lock) -> None:
     display_num = find_free_display()
     display_str = f":{display_num}"
@@ -147,6 +170,7 @@ def _run_login_mode(payload: dict[str, Any], stop_event: threading.Event, cmd_qu
     xvfb_proc: subprocess.Popen[bytes] | None = None
     openbox_proc: subprocess.Popen[bytes] | None = None
     vnc_proc: subprocess.Popen[bytes] | None = None
+    openbox_rc: Path | None = None
 
     try:
         xvfb_proc = subprocess.Popen(
@@ -160,8 +184,9 @@ def _run_login_mode(payload: dict[str, Any], stop_event: threading.Event, cmd_qu
         child_env["DISPLAY"] = display_str
 
         if openbox_bin:
+            openbox_rc = write_openbox_maximize_rc()
             openbox_proc = subprocess.Popen(
-                [openbox_bin],
+                [openbox_bin, "--config-file", str(openbox_rc)],
                 env=child_env,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
@@ -283,6 +308,8 @@ def _run_login_mode(payload: dict[str, Any], stop_event: threading.Event, cmd_qu
                             try:
                                 target.bring_to_front()
                                 target.keyboard.insert_text(text)
+                                if cmd.get("press_enter"):
+                                    target.keyboard.press("Enter")
                                 emit_event("paste_ok")
                             except Exception as exc:
                                 emit_event("warning", message=f"Paste failed: {exc}")
@@ -315,6 +342,11 @@ def _run_login_mode(payload: dict[str, Any], stop_event: threading.Event, cmd_qu
         terminate_process(vnc_proc)
         terminate_process(openbox_proc)
         terminate_process(xvfb_proc)
+        if openbox_rc is not None:
+            try:
+                openbox_rc.unlink(missing_ok=True)
+            except OSError:
+                pass
 
 
 def _run_score_mode(payload: dict[str, Any], stop_event: threading.Event) -> None:

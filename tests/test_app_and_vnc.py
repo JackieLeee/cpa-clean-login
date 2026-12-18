@@ -190,6 +190,15 @@ def test_admin_auth_and_proxy_cpa_sync_flow(
             ws.send_bytes(b"RFB 003.008\n")
             assert ws.receive_bytes() == b"RFB 003.008\n"
 
+        # Paste endpoint supports press_enter flag
+        paste_res = client.post(
+            f"/api/login/{sid}/paste",
+            headers=_headers(),
+            json={"text": "123456", "press_enter": True},
+        )
+        assert paste_res.status_code == 200
+        assert paste_res.json() == {"ok": True}
+
         # Submit callback (simulating captured localhost:1455 redirect)
         cb_res = client.post(
             f"/api/login/{sid}/callback",
@@ -324,3 +333,28 @@ def test_discover_and_import_local_clash_endpoints(tmp_store: StateStore, tmp_pa
 
         proxies = client.get("/api/proxies", headers=_headers()).json()["proxies"]
         assert any(p["port"] == 7950 and p["label"] == "us-1 (US-Node)" for p in proxies)
+
+
+def test_totp_endpoint(tmp_store: StateStore) -> None:
+    app = create_app(store=tmp_store)
+    with TestClient(app) as client:
+        assert client.post("/api/tools/totp", json={"secret": "JBSWY3DPEHPK3PXP"}).status_code == 401
+
+        ok_resp = client.post(
+            "/api/tools/totp",
+            headers=_headers(),
+            json={"secret": "otpauth://totp/OpenAI:a@b.com?secret=JBSWY3DPEHPK3PXP&issuer=OpenAI"},
+        )
+        assert ok_resp.status_code == 200
+        data = ok_resp.json()
+        assert len(data["code"]) == 6
+        assert data["code"].isdigit()
+        assert 1 <= data["remaining_sec"] <= 30
+        assert data["label"] == "OpenAI:a@b.com"
+
+        bad_resp = client.post(
+            "/api/tools/totp",
+            headers=_headers(),
+            json={"secret": "bad-secret-1890!"},
+        )
+        assert bad_resp.status_code == 400

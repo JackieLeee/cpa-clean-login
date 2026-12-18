@@ -28,6 +28,7 @@ from .models import (
     ProxyUpdateRequest,
     RotateFingerprintRequest,
     SettingsUpdateRequest,
+    TotpRequest,
 )
 from .proxies import (
     compute_proxy_occupancy,
@@ -41,6 +42,7 @@ from .proxies import (
 )
 from .session_manager import SessionError, SessionManager
 from .storage import StateStore
+from .totp import generate_totp
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 
@@ -299,8 +301,18 @@ def create_app(
 
     @app.post("/api/login/{session_id}/paste", dependencies=[Depends(require_admin)])
     async def api_login_paste(session_id: str, body: LoginPasteRequest) -> dict[str, Any]:
-        await manager.send_worker_command(session_id, {"cmd": "paste_text", "text": body.text})
+        await manager.send_worker_command(
+            session_id,
+            {"cmd": "paste_text", "text": body.text, "press_enter": body.press_enter},
+        )
         return {"ok": True}
+
+    @app.post("/api/tools/totp", dependencies=[Depends(require_admin)])
+    async def api_tools_totp(body: TotpRequest) -> dict[str, Any]:
+        try:
+            return generate_totp(body.secret)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.post("/api/login/{session_id}/focus", dependencies=[Depends(require_admin)])
     async def api_login_focus(session_id: str, body: LoginFocusRequest) -> dict[str, Any]:

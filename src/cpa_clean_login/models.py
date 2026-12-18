@@ -366,6 +366,11 @@ class LoginSessionState(BaseModel):
 
 class LoginPasteRequest(BaseModel):
     text: str = Field(min_length=1, max_length=4096)
+    press_enter: bool = False
+
+
+class TotpRequest(BaseModel):
+    secret: str = Field(min_length=4, max_length=2048)
 
 
 class LoginFocusRequest(BaseModel):

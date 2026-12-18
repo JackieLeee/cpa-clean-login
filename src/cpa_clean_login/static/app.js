@@ -10,8 +10,16 @@ const state = {
   settings: null,
   activeSession: null,
   rfb: null,
+  scaleViewport: true,
   connectedSessionId: null,
   pollTimer: null,
+  totp: {
+    code: '',
+    remaining: 0,
+    period: 30,
+    timer: null,
+    fetching: false,
+  },
 };
 
 const $ = (id) => document.getElementById(id);
@@ -80,6 +88,8 @@ function switchTab(tabName) {
   document.querySelectorAll('.tab-panel').forEach((panel) => {
     panel.classList.toggle('active', panel.id === `tab-${tabName}`);
   });
+  const mainEl = document.querySelector('.main-content');
+  if (mainEl) mainEl.classList.toggle('workspace-wide', tabName === 'workspace');
 }
 
 // ---- Theme ----
@@ -717,7 +727,7 @@ function connectVnc(session) {
   const wsUrl = `${proto}//${location.host}/ws/vnc/${encodeURIComponent(session.session_id)}?token=${encodeURIComponent(session.vnc_ws_token)}`;
 
   const rfb = new RFB(stage, wsUrl, { wsProtocols: ['binary'] });
-  rfb.scaleViewport = true;
+  rfb.scaleViewport = state.scaleViewport;
   rfb.resizeSession = false;
   rfb.background = '#020617';
 
@@ -737,11 +747,125 @@ function connectVnc(session) {
   state.connectedSessionId = session.session_id;
 }
 
+function isSessionInteractive(s) {
+  return Boolean(s && ['starting', 'awaiting_login', 'callback_captured', 'exchanging', 'reconciling'].includes(s.status));
+}
+
+function updateSidebarControls() {
+  const canInteract = isSessionInteractive(state.activeSession);
+  if ($('wsPasteBtn')) $('wsPasteBtn').disabled = !canInteract;
+  if ($('wsCallbackBtn')) $('wsCallbackBtn').disabled = !canInteract;
+  if ($('totpFillBtn')) $('totpFillBtn').disabled = !(canInteract && state.totp.code);
+  if ($('totpCopyBtn')) $('totpCopyBtn').disabled = !state.totp.code;
+}
+
+function formatTotpDisplay(code) {
+  if (!code) return '--- ---';
+  if (code.length === 6) return `${code.slice(0, 3)} ${code.slice(3)}`;
+  if (code.length === 8) return `${code.slice(0, 4)} ${code.slice(4)}`;
+  return code;
+}
+
+function stopTotpTimer() {
+  if (state.totp.timer) {
+    clearInterval(state.totp.timer);
+    state.totp.timer = null;
+  }
+}
+
+function renderTotpBox() {
+  const { code, remaining, period } = state.totp;
+  $('totpCodeDisplay').textContent = formatTotpDisplay(code);
+  const cd = $('totpCountdown');
+  const bar = $('totpBar');
+  if (!code) {
+    cd.textContent = '--s';
+    cd.className = 'pill pill-muted';
+    bar.style.width = '0%';
+    bar.classList.remove('expiring');
+  } else {
+    const pct = Math.max(0, Math.min(100, Math.round((remaining / Math.max(1, period)) * 100)));
+    cd.textContent = `${remaining}s`;
+    const expiring = remaining <= 4;
+    cd.className = `pill ${expiring ? 'pill-warn' : 'pill-info'}`;
+    bar.style.width = `${pct}%`;
+    bar.classList.toggle('expiring', expiring);
+  }
+  updateSidebarControls();
+}
+
+async function refreshTotpCode() {
+  const secret = ($('totpSecretInput')?.value || '').trim();
+  const errEl = $('totpError');
+  if (!secret) {
+    stopTotpTimer();
+    state.totp.code = '';
+    state.totp.remaining = 0;
+    $('totpLabel').textContent = '等待输入 2FA 密钥';
+    errEl.classList.add('hidden');
+    renderTotpBox();
+    return;
+  }
+  if (state.totp.fetching) return;
+  state.totp.fetching = true;
+  try {
+    const data = await api('/api/tools/totp', { method: 'POST', body: { secret } });
+    errEl.classList.add('hidden');
+    state.totp.code = data.code;
+    state.totp.remaining = data.remaining_sec;
+    state.totp.period = data.period;
+    $('totpLabel').textContent = data.label || `${data.algorithm} · ${data.digits} 位`;
+    renderTotpBox();
+    if (!state.totp.timer) {
+      state.totp.timer = setInterval(() => {
+        if (!state.totp.code) {
+          stopTotpTimer();
+          return;
+        }
+        state.totp.remaining -= 1;
+        if (state.totp.remaining <= 0) {
+          refreshTotpCode();
+        } else {
+          renderTotpBox();
+        }
+      }, 1000);
+    }
+  } catch (err) {
+    stopTotpTimer();
+    state.totp.code = '';
+    state.totp.remaining = 0;
+    $('totpLabel').textContent = '密钥格式无效';
+    errEl.textContent = err.message;
+    errEl.classList.remove('hidden');
+    renderTotpBox();
+  } finally {
+    state.totp.fetching = false;
+  }
+}
+
+async function copyTextWithFallback(text) {
+  if (navigator.clipboard && window.isSecureContext) {
+    await navigator.clipboard.writeText(text);
+    return;
+  }
+  const ta = document.createElement('textarea');
+  ta.value = text;
+  ta.setAttribute('readonly', '');
+  ta.style.position = 'fixed';
+  ta.style.opacity = '0';
+  document.body.appendChild(ta);
+  ta.select();
+  const ok = document.execCommand('copy');
+  document.body.removeChild(ta);
+  if (!ok) throw new Error('浏览器拒绝复制，请手动选择验证码');
+}
+
 function renderWorkspace() {
   const s = state.activeSession;
   const activeStatuses = ['starting', 'awaiting_login', 'callback_captured', 'exchanging', 'reconciling', 'conflict'];
   const isActive = Boolean(s && activeStatuses.includes(s.status));
   $('activeSessionDot').classList.toggle('hidden', !isActive);
+  updateSidebarControls();
 
   if (!s) {
     $('workspaceEmpty').classList.remove('hidden');
@@ -927,6 +1051,7 @@ function bindEvents() {
     localStorage.removeItem(TOKEN_STORAGE_KEY);
     state.token = '';
     clearInterval(state.pollTimer);
+    stopTotpTimer();
     disconnectVnc();
     showAuthGate();
   });
@@ -959,6 +1084,23 @@ function bindEvents() {
   $('openYamlImportBtn').addEventListener('click', openYamlImportModal);
   $('openAddProxyBtn').addEventListener('click', () => openProxyEditModal(null));
 
+  $('wsScaleToggleBtn').addEventListener('click', () => {
+    state.scaleViewport = !state.scaleViewport;
+    $('wsScaleToggleBtn').textContent = state.scaleViewport ? '缩放: 自适应' : '缩放: 1:1';
+    if (state.rfb) {
+      state.rfb.scaleViewport = state.scaleViewport;
+    }
+  });
+
+  $('wsFullscreenBtn').addEventListener('click', () => {
+    const stage = $('vncContainer');
+    if (document.fullscreenElement) {
+      document.exitFullscreen().catch(() => {});
+    } else if (stage.requestFullscreen) {
+      stage.requestFullscreen().catch((e) => showToast(`全屏失败: ${e.message}`, true));
+    }
+  });
+
   $('wsReconnectBtn').addEventListener('click', () => {
     disconnectVnc();
     if (state.activeSession) connectVnc(state.activeSession);
@@ -976,14 +1118,57 @@ function bindEvents() {
   $('wsPasteForm').addEventListener('submit', async (e) => {
     e.preventDefault();
     const text = $('wsPasteInput').value;
+    const pressEnter = $('wsPasteEnter').checked;
     if (!text || !state.activeSession) return;
     try {
       await api(`/api/login/${encodeURIComponent(state.activeSession.session_id)}/paste`, {
         method: 'POST',
-        body: { text },
+        body: { text, press_enter: pressEnter },
       });
       $('wsPasteInput').value = '';
-      showToast('已发送文本到远程浏览器');
+      showToast(pressEnter ? '已发送文本并按回车' : '已发送文本到远程浏览器');
+    } catch (err) {
+      showToast(err.message, true);
+    }
+  });
+
+  let totpDebounce = null;
+  $('totpSecretInput').addEventListener('input', () => {
+    clearTimeout(totpDebounce);
+    totpDebounce = setTimeout(refreshTotpCode, 180);
+  });
+
+  $('totpToggleMaskBtn').addEventListener('click', () => {
+    const inp = $('totpSecretInput');
+    const isHidden = inp.type === 'password';
+    inp.type = isHidden ? 'text' : 'password';
+    $('totpToggleMaskBtn').textContent = isHidden ? '隐藏' : '显示';
+  });
+
+  $('totpClearBtn').addEventListener('click', () => {
+    $('totpSecretInput').value = '';
+    refreshTotpCode();
+  });
+
+  $('totpFillBtn').addEventListener('click', async () => {
+    if (!state.activeSession || !state.totp.code) return;
+    const pressEnter = $('wsPasteEnter').checked;
+    try {
+      await api(`/api/login/${encodeURIComponent(state.activeSession.session_id)}/paste`, {
+        method: 'POST',
+        body: { text: state.totp.code, press_enter: pressEnter },
+      });
+      showToast(`已将 2FA 验证码 ${state.totp.code} 填入浏览器${pressEnter ? '并回车' : ''}`);
+    } catch (err) {
+      showToast(err.message, true);
+    }
+  });
+
+  $('totpCopyBtn').addEventListener('click', async () => {
+    if (!state.totp.code) return;
+    try {
+      await copyTextWithFallback(state.totp.code);
+      showToast(`已复制 2FA 验证码：${state.totp.code}`);
     } catch (err) {
       showToast(err.message, true);
     }
