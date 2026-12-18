@@ -1,0 +1,386 @@
+"""Pydantic data models for CPA Clean Login."""
+
+from __future__ import annotations
+
+from datetime import datetime, timezone
+from typing import Any, Literal
+from urllib.parse import quote
+
+from pydantic import BaseModel, Field, field_validator
+
+
+def utc_now_iso() -> str:
+    """Return an ISO-8601 UTC timestamp string."""
+    return datetime.now(timezone.utc).isoformat()
+
+
+ProxyProtocol = Literal["http", "https", "socks5", "socks5h"]
+ProxySource = Literal["clash-range", "clash-yaml", "manual"]
+OsFamily = Literal["windows", "macos"]
+
+
+def validate_proxy_parts(
+    protocol: str,
+    host: str,
+    port: int,
+    username: str | None = None,
+    password: str | None = None,
+) -> tuple[ProxyProtocol, str, int, str | None, str | None]:
+    """Validate proxy components to match CPA v8 OAuth session proxy rules."""
+    proto = (protocol or "").strip().lower()
+    if proto not in ("http", "https", "socks5", "socks5h"):
+        raise ValueError(f"Unsupported proxy protocol: {protocol!r}")
+
+    clean_host = (host or "").strip()
+    if not clean_host:
+        raise ValueError("Proxy host must not be empty")
+    if any(c in clean_host for c in ("/", "?", "#", "@", " ", "\t", "\n", "\r")):
+        raise ValueError(f"Invalid proxy host: {clean_host!r}")
+    if clean_host.endswith(":"):
+        raise ValueError(f"Invalid proxy host: {clean_host!r}")
+
+    if not isinstance(port, int) or port < 1 or port > 65535:
+        raise ValueError(f"Proxy port must be between 1 and 65535, got {port!r}")
+
+    clean_user = username.strip() if isinstance(username, str) and username.strip() else None
+    clean_pass = password if isinstance(password, str) and password != "" else None
+    if clean_pass is not None and clean_user is None:
+        raise ValueError("Proxy password requires a username")
+
+    return proto, clean_host, port, clean_user, clean_pass  # type: ignore[return-value]
+
+
+def format_proxy_url(
+    protocol: str,
+    host: str,
+    port: int,
+    username: str | None = None,
+    password: str | None = None,
+    *,
+    redact: bool = False,
+) -> str:
+    """Format a validated proxy URL, optionally redacting credentials."""
+    proto, clean_host, clean_port, clean_user, clean_pass = validate_proxy_parts(
+        protocol, host, port, username, password
+    )
+    host_part = f"[{clean_host}]" if ":" in clean_host and not clean_host.startswith("[") else clean_host
+    auth_part = ""
+    if clean_user is not None:
+        user_enc = quote(clean_user, safe="")
+        if clean_pass is not None:
+            pass_enc = "***" if redact else quote(clean_pass, safe="")
+            auth_part = f"{user_enc}:{pass_enc}@"
+        else:
+            auth_part = f"{user_enc}@"
+    return f"{proto}://{auth_part}{host_part}:{clean_port}"
+
+
+def redact_proxy_secrets(text: str, proxies: list[ProxyEntry] | None = None) -> str:
+    """Scrub any raw proxy credentials from log or error messages."""
+    if not text:
+        return text
+    result = text
+    if proxies:
+        for proxy in proxies:
+            if proxy.password:
+                raw_url = proxy.build_url(redact=False)
+                redacted_url = proxy.build_url(redact=True)
+                result = result.replace(raw_url, redacted_url)
+                result = result.replace(proxy.password, "***")
+                result = result.replace(quote(proxy.password, safe=""), "***")
+    return result
+
+
+class AppConfig(BaseModel):
+    """Persistent application configuration."""
+
+    cpa_base_url: str = "http://127.0.0.1:8317"
+    cpa_management_key: str = ""
+    admin_token: str = ""
+    listen_host: str = "0.0.0.0"
+    listen_port: int = 8320
+    display_width: int = 1280
+    display_height: int = 820
+    default_os: OsFamily = "windows"
+    score_url: str = "https://ip.net.coffee/claude/"
+    identity_check_url: str = "https://who.1ms.dog"
+    score_timeout_sec: int = 90
+    identity_check_timeout_sec: int = 60
+    login_timeout_sec: int = 600
+    probe_url: str = "https://ipwho.is/"
+    openai_probe_url: str = "https://auth.openai.com/"
+
+    @field_validator("cpa_base_url")
+    @classmethod
+    def normalize_cpa_url(cls, v: str) -> str:
+        return v.strip().rstrip("/")
+
+
+class SettingsPublic(BaseModel):
+    """Redacted settings returned to the Web UI."""
+
+    cpa_base_url: str
+    cpa_management_key_set: bool
+    cpa_management_key_masked: str
+    listen_host: str
+    listen_port: int
+    display_width: int
+    display_height: int
+    default_os: OsFamily
+    score_url: str
+    identity_check_url: str
+    score_timeout_sec: int
+    identity_check_timeout_sec: int
+    login_timeout_sec: int
+    probe_url: str
+    openai_probe_url: str
+
+
+class SettingsUpdateRequest(BaseModel):
+    """Partial update payload for settings."""
+
+    cpa_base_url: str | None = None
+    cpa_management_key: str | None = None
+    display_width: int | None = Field(default=None, ge=800, le=3840)
+    display_height: int | None = Field(default=None, ge=600, le=2160)
+    default_os: OsFamily | None = None
+    score_url: str | None = None
+    identity_check_url: str | None = None
+    score_timeout_sec: int | None = Field(default=None, ge=15, le=300)
+    identity_check_timeout_sec: int | None = Field(default=None, ge=15, le=300)
+    login_timeout_sec: int | None = Field(default=None, ge=60, le=1800)
+    probe_url: str | None = None
+    openai_probe_url: str | None = None
+
+
+class ProxyProbeResult(BaseModel):
+    """Result of lightweight HTTP connectivity probe."""
+
+    ok: bool
+    exit_ip: str | None = None
+    country: str | None = None
+    asn: str | None = None
+    latency_ms: int | None = None
+    openai_ok: bool | None = None
+    error: str | None = None
+    checked_at: str = Field(default_factory=utc_now_iso)
+
+
+class ProxyScoreResult(BaseModel):
+    """Result of headless browser IP purity/trust check."""
+
+    status: Literal["done", "error", "timeout"]
+    score: float | None = None
+    label: str | None = None
+    exit_ip: str | None = None
+    claude_ip: str | None = None
+    raw_summary: str | None = None
+    error_code: str | None = None
+    error_message: str | None = None
+    checked_at: str = Field(default_factory=utc_now_iso)
+
+
+class ProxyEntry(BaseModel):
+    """Stored proxy definition (internal; may contain raw password)."""
+
+    id: str
+    label: str
+    protocol: ProxyProtocol = "http"
+    host: str
+    port: int
+    username: str | None = None
+    password: str | None = None
+    source: ProxySource = "manual"
+    created_at: str = Field(default_factory=utc_now_iso)
+    updated_at: str = Field(default_factory=utc_now_iso)
+    last_probe: ProxyProbeResult | None = None
+    last_score: ProxyScoreResult | None = None
+
+    def build_url(self, *, redact: bool = False) -> str:
+        return format_proxy_url(
+            self.protocol,
+            self.host,
+            self.port,
+            self.username,
+            self.password,
+            redact=redact,
+        )
+
+    def to_public(self, bound_accounts: list[dict[str, Any]] | None = None) -> ProxyPublic:
+        return ProxyPublic(
+            id=self.id,
+            label=self.label,
+            protocol=self.protocol,
+            host=self.host,
+            port=self.port,
+            username=self.username,
+            has_auth=bool(self.username),
+            display_url=self.build_url(redact=True),
+            source=self.source,
+            created_at=self.created_at,
+            updated_at=self.updated_at,
+            last_probe=self.last_probe,
+            last_score=self.last_score,
+            bound_accounts=bound_accounts or [],
+        )
+
+
+class ProxyPublic(BaseModel):
+    """Sanitized proxy payload exposed over HTTP API (never includes raw password)."""
+
+    id: str
+    label: str
+    protocol: ProxyProtocol
+    host: str
+    port: int
+    username: str | None = None
+    has_auth: bool = False
+    display_url: str
+    source: ProxySource
+    created_at: str
+    updated_at: str
+    last_probe: ProxyProbeResult | None = None
+    last_score: ProxyScoreResult | None = None
+    bound_accounts: list[dict[str, Any]] = Field(default_factory=list)
+
+
+class ProxyCreateRequest(BaseModel):
+    label: str
+    protocol: ProxyProtocol = "http"
+    host: str
+    port: int = Field(ge=1, le=65535)
+    username: str | None = None
+    password: str | None = None
+
+
+class ProxyUpdateRequest(BaseModel):
+    label: str | None = None
+    protocol: ProxyProtocol | None = None
+    host: str | None = None
+    port: int | None = Field(default=None, ge=1, le=65535)
+    username: str | None = None
+    password: str | None = None
+    clear_auth: bool = False
+
+
+class ProxyRangeImportRequest(BaseModel):
+    host: str = "127.0.0.1"
+    start_port: int = Field(ge=1, le=65535)
+    count: int = Field(ge=1, le=500)
+    protocol: ProxyProtocol = "http"
+    username: str | None = None
+    password: str | None = None
+    label_prefix: str = "clash"
+
+
+class ClashYamlImportRequest(BaseModel):
+    yaml_text: str
+    default_host: str = "127.0.0.1"
+
+
+class IdentityCheckResult(BaseModel):
+    """Structured result of headless fingerprint self-check."""
+
+    status: Literal["pass", "warn", "fail", "error"]
+    verdict_text: str | None = None
+    webdriver_clean: bool | None = None
+    webgl_match: bool | None = None
+    webrtc_leak: bool | None = None
+    timezone: str | None = None
+    exit_ip: str | None = None
+    details: dict[str, Any] = Field(default_factory=dict)
+    checked_at: str = Field(default_factory=utc_now_iso)
+
+
+class AccountRecord(BaseModel):
+    """Persistent binding between a CPA Codex credential and an isolated Camoucat identity."""
+
+    account_key: str
+    provider: str = "codex"
+    cpa_name: str
+    email: str | None = None
+    account_id: str | None = None
+    proxy_id: str | None = None
+    os_family: OsFamily = "windows"
+    created_at: str = Field(default_factory=utc_now_iso)
+    updated_at: str = Field(default_factory=utc_now_iso)
+    last_login_at: str | None = None
+    last_identity_check: IdentityCheckResult | None = None
+
+
+class AccountBindRequest(BaseModel):
+    proxy_id: str
+    os_family: OsFamily | None = None
+    force_shared_proxy: bool = False
+
+
+class RotateFingerprintRequest(BaseModel):
+    os_family: OsFamily | None = None
+    confirm: bool = False
+
+
+LoginMode = Literal["new", "relogin"]
+LoginStatus = Literal[
+    "starting",
+    "awaiting_login",
+    "callback_captured",
+    "exchanging",
+    "reconciling",
+    "done",
+    "conflict",
+    "error",
+    "cancelled",
+]
+
+
+class LoginStartRequest(BaseModel):
+    mode: LoginMode = "new"
+    proxy_id: str | None = None
+    cpa_name: str | None = None
+    os_family: OsFamily | None = None
+    force_shared_proxy: bool = False
+
+
+class LoginSessionState(BaseModel):
+    session_id: str
+    mode: LoginMode
+    status: LoginStatus
+    provider: str = "codex"
+    proxy_id: str
+    target_cpa_name: str | None = None
+    oauth_state: str | None = None
+    vnc_ws_token: str | None = None
+    pages: list[dict[str, Any]] = Field(default_factory=list)
+    error: str | None = None
+    result_account_key: str | None = None
+    result_cpa_name: str | None = None
+    conflict_existing_key: str | None = None
+    created_at: str = Field(default_factory=utc_now_iso)
+    updated_at: str = Field(default_factory=utc_now_iso)
+
+
+class LoginPasteRequest(BaseModel):
+    text: str = Field(min_length=1, max_length=4096)
+
+
+class LoginFocusRequest(BaseModel):
+    index: int = Field(ge=0)
+
+
+class LoginCallbackRequest(BaseModel):
+    redirect_url: str = Field(min_length=10, max_length=8192)
+
+
+class LoginConflictResolveRequest(BaseModel):
+    resolution: Literal["keep_existing", "replace_profile"]
+
+
+class BackgroundJobState(BaseModel):
+    job_id: str
+    kind: Literal["score", "identity_check"]
+    target_id: str
+    status: Literal["running", "done", "error"]
+    result: dict[str, Any] | None = None
+    error: str | None = None
+    created_at: str = Field(default_factory=utc_now_iso)
+    updated_at: str = Field(default_factory=utc_now_iso)

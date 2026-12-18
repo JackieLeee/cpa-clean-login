@@ -1,0 +1,252 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>CPA Clean Login · Codex 干净登录控制台</title>
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+  <div id="authGate" class="auth-gate hidden">
+    <div class="auth-card">
+      <h1>CPA Clean Login</h1>
+      <p class="muted">请输入服务启动时打印的 Admin Token（或环境变量 <code>CPA_CLEAN_LOGIN_ADMIN_TOKEN</code>）。</p>
+      <form id="authForm">
+        <label>
+          <span>Admin Token</span>
+          <input id="adminTokenInput" type="password" placeholder="粘贴 Admin Token" required autocomplete="off">
+        </label>
+        <div id="authError" class="error-text hidden"></div>
+        <button type="submit" class="btn btn-primary full-width">解锁控制台</button>
+      </form>
+    </div>
+  </div>
+
+  <div id="appShell" class="app-shell hidden">
+    <header class="topbar">
+      <div class="brand">
+        <span class="brand-dot"></span>
+        <div>
+          <div class="brand-title">CPA Clean Login</div>
+          <div class="brand-sub">Codex 一号一指纹一独立出口 · Ubuntu + noVNC</div>
+        </div>
+      </div>
+
+      <nav class="tabs" id="navTabs">
+        <button class="tab-btn active" data-tab="accounts">Codex 账号</button>
+        <button class="tab-btn" data-tab="proxies">Clash 代理池</button>
+        <button class="tab-btn" data-tab="workspace">
+          登录工作台 <span id="activeSessionDot" class="pill pill-warn hidden">进行中</span>
+        </button>
+        <button class="tab-btn" data-tab="settings">环境与设置</button>
+      </nav>
+
+      <div class="topbar-actions">
+        <button id="themeToggleBtn" class="btn btn-ghost" type="button" title="切换深浅色">主题</button>
+        <button id="logoutBtn" class="btn btn-ghost" type="button">退出</button>
+      </div>
+    </header>
+
+    <main class="main-content">
+      <div id="toast" class="toast hidden"></div>
+
+      <!-- Tab 1: Codex Accounts -->
+      <section id="tab-accounts" class="tab-panel active">
+        <div class="panel-header">
+          <div>
+            <h2>Codex 账号隔离管理</h2>
+            <p class="muted">每个账号绑定固定 Camoucat 指纹、持久 Profile 与专属 Clash 出口端口，三腿自动同步。</p>
+          </div>
+          <div class="btn-row">
+            <button id="refreshAccountsBtn" class="btn btn-secondary" type="button">刷新状态</button>
+            <button id="openNewLoginBtn" class="btn btn-primary" type="button">+ 新增干净登录</button>
+          </div>
+        </div>
+
+        <div id="cpaAlertBanner" class="alert alert-warn hidden"></div>
+
+        <div class="stats-grid" id="accountStats">
+          <div class="stat-card"><span class="stat-label">CPA Codex 账号</span><strong id="statTotal">0</strong></div>
+          <div class="stat-card"><span class="stat-label">已指纹隔离</span><strong id="statIsolated">0</strong></div>
+          <div class="stat-card"><span class="stat-label">代理漂移告警</span><strong id="statDrift">0</strong></div>
+          <div class="stat-card"><span class="stat-label">待重新登录</span><strong id="statRelogin">0</strong></div>
+        </div>
+
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>账号 / CPA 凭据</th>
+                <th>CPA 状态</th>
+                <th>绑定 Clash 出口</th>
+                <th>指纹 &amp; 自检</th>
+                <th>操作</th>
+              </tr>
+            </thead>
+            <tbody id="accountsTbody"></tbody>
+          </table>
+        </div>
+      </section>
+
+      <!-- Tab 2: Clash Proxies -->
+      <section id="tab-proxies" class="tab-panel">
+        <div class="panel-header">
+          <div>
+            <h2>Clash 代理池（50 端口管理）</h2>
+            <p class="muted">支持端口段批量生成与 Clash YAML <code>listeners</code> 导入，自动标出端口占用防止多号同 IP。</p>
+          </div>
+          <div class="btn-row">
+            <button id="probeAllBtn" class="btn btn-secondary" type="button">全量测活</button>
+            <button id="openRangeImportBtn" class="btn btn-secondary" type="button">批量导入端口段</button>
+            <button id="openYamlImportBtn" class="btn btn-secondary" type="button">导入 Clash YAML</button>
+            <button id="openAddProxyBtn" class="btn btn-primary" type="button">+ 手动添加</button>
+          </div>
+        </div>
+
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>标签 / 代理地址</th>
+                <th>出口 IP / 地区 / 延迟</th>
+                <th>OpenAI 连通</th>
+                <th>IP 纯净度评分</th>
+                <th>已绑定账号</th>
+                <th>操作</th>
+              </tr>
+            </thead>
+            <tbody id="proxiesTbody"></tbody>
+          </table>
+        </div>
+      </section>
+
+      <!-- Tab 3: Login Workspace (noVNC) -->
+      <section id="tab-workspace" class="tab-panel">
+        <div id="workspaceEmpty" class="empty-card">
+          <h3>当前没有进行中的登录窗口</h3>
+          <p class="muted">在「Codex 账号」页点击 <strong>+ 新增干净登录</strong> 或对已有账号点击 <strong>定向续登</strong>，隔离浏览器画面会直接呈现在这里。</p>
+          <button id="workspaceStartBtn" class="btn btn-primary" type="button">+ 开始新的干净登录</button>
+        </div>
+
+        <div id="workspaceActive" class="hidden">
+          <div class="workspace-bar">
+            <div class="workspace-meta">
+              <span id="wsStatusBadge" class="pill pill-info">启动中</span>
+              <span id="wsSessionMeta" class="muted"></span>
+            </div>
+            <div class="btn-row">
+              <button id="wsReconnectBtn" class="btn btn-secondary btn-sm" type="button">重连画面</button>
+              <button id="wsCancelBtn" class="btn btn-danger btn-sm" type="button">取消并关闭浏览器</button>
+            </div>
+          </div>
+
+          <div id="wsConflictBox" class="alert alert-warn hidden">
+            <div>
+              <strong>检测到同账号已存在隔离指纹：</strong>
+              <span id="wsConflictText"></span>
+            </div>
+            <div class="btn-row">
+              <button id="resolveKeepBtn" class="btn btn-secondary btn-sm" type="button">保留原有指纹与 Profile</button>
+              <button id="resolveReplaceBtn" class="btn btn-danger btn-sm" type="button">替换为本次新指纹与 Profile</button>
+            </div>
+          </div>
+
+          <div id="wsErrorBox" class="alert alert-danger hidden"></div>
+
+          <div class="workspace-tools">
+            <div class="tool-group">
+              <span class="muted">标签页：</span>
+              <div id="wsPageTabs" class="btn-row"></div>
+            </div>
+            <form id="wsPasteForm" class="paste-form">
+              <input id="wsPasteInput" type="text" placeholder="输入邮箱 / 密码 / 验证码，直接注入远程浏览器当前光标处">
+              <button type="submit" class="btn btn-secondary btn-sm">发送到浏览器</button>
+            </form>
+          </div>
+
+          <div id="vncContainer" class="vnc-stage">
+            <div id="vncOverlay" class="vnc-overlay">正在建立 noVNC 画面连接…</div>
+          </div>
+
+          <details class="manual-callback">
+            <summary>自动回调未触发？可手动粘贴 <code>http://localhost:1455/auth/callback?...</code> 提交</summary>
+            <form id="wsCallbackForm" class="paste-form" style="margin-top:10px;">
+              <input id="wsCallbackInput" type="url" placeholder="http://localhost:1455/auth/callback?code=...&state=...">
+              <button type="submit" class="btn btn-primary btn-sm">手动提交回调</button>
+            </form>
+          </details>
+        </div>
+      </section>
+
+      <!-- Tab 4: Environment & Settings -->
+      <section id="tab-settings" class="tab-panel">
+        <div class="panel-header">
+          <div>
+            <h2>运行环境自检 &amp; 系统设置</h2>
+            <p class="muted">检查 Ubuntu 虚拟桌面（Xvfb/x11vnc/Camoucat）与 CLIProxyAPI v8 连接状态。</p>
+          </div>
+          <div class="btn-row">
+            <button id="refreshHealthBtn" class="btn btn-secondary" type="button">重新自检</button>
+            <button id="testCpaBtn" class="btn btn-primary" type="button">测试 CPA 连接</button>
+          </div>
+        </div>
+
+        <div id="healthGrid" class="health-grid"></div>
+
+        <form id="settingsForm" class="settings-card">
+          <h3>CLIProxyAPI &amp; 浏览器参数</h3>
+          <div class="form-grid">
+            <label>
+              <span>CPA Base URL</span>
+              <input id="cfgCpaUrl" type="url" required placeholder="http://127.0.0.1:8317">
+            </label>
+            <label>
+              <span>CPA Management Key（留空则保持不变）</span>
+              <input id="cfgCpaKey" type="password" placeholder="已设置或输入新 Management Key" autocomplete="off">
+            </label>
+            <label>
+              <span>默认模拟系统指纹</span>
+              <select id="cfgDefaultOs">
+                <option value="windows">Windows</option>
+                <option value="macos">macOS</option>
+              </select>
+            </label>
+            <label>
+              <span>虚拟屏幕宽高</span>
+              <div class="inline-pair">
+                <input id="cfgWidth" type="number" min="800" max="3840">
+                <span>×</span>
+                <input id="cfgHeight" type="number" min="600" max="2160">
+              </div>
+            </label>
+            <label>
+              <span>IP 纯净度评分站点</span>
+              <input id="cfgScoreUrl" type="url">
+            </label>
+            <label>
+              <span>指纹自检站点</span>
+              <input id="cfgIdentityUrl" type="url">
+            </label>
+          </div>
+          <div class="form-footer">
+            <button type="submit" class="btn btn-primary">保存设置</button>
+          </div>
+        </form>
+      </section>
+    </main>
+  </div>
+
+  <!-- Generic Modal -->
+  <div id="modalBackdrop" class="modal-backdrop hidden">
+    <div class="modal-box">
+      <div class="modal-header">
+        <h3 id="modalTitle">操作</h3>
+        <button id="modalCloseBtn" class="btn btn-ghost btn-sm" type="button">✕</button>
+      </div>
+      <div id="modalBody" class="modal-body"></div>
+    </div>
+  </div>
+
+  <script type="module" src="/app.js"></script>
+</body>
+</html>

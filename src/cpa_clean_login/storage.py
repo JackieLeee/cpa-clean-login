@@ -1,0 +1,280 @@
+"""Atomic on-disk storage for config, proxies, and isolated account directories."""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import json
+import os
+import secrets
+import shutil
+import tempfile
+from pathlib import Path
+from typing import Any
+
+from .config import apply_env_overrides, resolve_data_dir
+from .models import AccountRecord, AppConfig, ProxyEntry, utc_now_iso
+
+
+def ensure_dir(path: Path, mode: int = 0o700) -> Path:
+    path.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(path, mode)
+    except OSError:
+        pass
+    return path
+
+
+def atomic_write_json(path: Path, payload: Any, mode: int = 0o600) -> None:
+    """Write JSON atomically via temp file + fsync + os.replace with restrictive permissions."""
+    ensure_dir(path.parent, 0o700)
+    raw = json.dumps(payload, ensure_ascii=False, indent=2) + "\n"
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(raw)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.chmod(tmp_path, mode)
+        os.replace(tmp_path, path)
+    except BaseException:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
+def read_json_if_exists(path: Path) -> Any | None:
+    if not path.exists():
+        return None
+    with path.open("r", encoding="utf-8") as fh:
+        return json.load(fh)
+
+
+def make_account_key(provider: str, identifier: str) -> str:
+    """Derive deterministic, filesystem-safe account directory key."""
+    norm = f"{provider.strip().lower()}:{identifier.strip().lower()}"
+    digest = hashlib.sha256(norm.encode("utf-8")).hexdigest()[:12]
+    return f"{provider.strip().lower()}_{digest}"
+
+
+class StateStore:
+    """Thread/async-safe persistent state store under DATA_DIR."""
+
+    def __init__(self, data_dir: str | Path | None = None) -> None:
+        self.data_dir = resolve_data_dir(data_dir)
+        ensure_dir(self.data_dir, 0o700)
+        ensure_dir(self.accounts_root, 0o700)
+        self.config_path = self.data_dir / "config.json"
+        self.proxies_path = self.data_dir / "proxies.json"
+        self._lock = asyncio.Lock()
+        self._admin_token_generated_on_boot: str | None = None
+        self._bootstrap_config()
+
+    @property
+    def accounts_root(self) -> Path:
+        return self.data_dir / "accounts"
+
+    @property
+    def generated_admin_token(self) -> str | None:
+        return self._admin_token_generated_on_boot
+
+    def _bootstrap_config(self) -> None:
+        raw = read_json_if_exists(self.config_path)
+        if raw is None:
+            cfg = apply_env_overrides(AppConfig())
+            if not cfg.admin_token:
+                token = secrets.token_urlsafe(32)
+                cfg = cfg.model_copy(update={"admin_token": token})
+                self._admin_token_generated_on_boot = token
+            atomic_write_json(self.config_path, cfg.model_dump(mode="json"))
+        else:
+            cfg = apply_env_overrides(AppConfig.model_validate(raw))
+            if not cfg.admin_token:
+                token = secrets.token_urlsafe(32)
+                cfg = cfg.model_copy(update={"admin_token": token})
+                self._admin_token_generated_on_boot = token
+                atomic_write_json(self.config_path, cfg.model_dump(mode="json"))
+
+        if not self.proxies_path.exists():
+            atomic_write_json(self.proxies_path, {"schema_version": 1, "proxies": []})
+
+    def get_config(self) -> AppConfig:
+        raw = read_json_if_exists(self.config_path) or {}
+        return apply_env_overrides(AppConfig.model_validate(raw))
+
+    async def save_config(self, cfg: AppConfig) -> AppConfig:
+        async with self._lock:
+            atomic_write_json(self.config_path, cfg.model_dump(mode="json"))
+            return apply_env_overrides(cfg)
+
+    # ---- Proxies ----
+
+    def list_proxies(self) -> list[ProxyEntry]:
+        raw = read_json_if_exists(self.proxies_path) or {"proxies": []}
+        items = raw.get("proxies", [])
+        return [ProxyEntry.model_validate(item) for item in items]
+
+    def get_proxy(self, proxy_id: str) -> ProxyEntry | None:
+        for proxy in self.list_proxies():
+            if proxy.id == proxy_id:
+                return proxy
+        return None
+
+    async def save_proxies(self, proxies: list[ProxyEntry]) -> None:
+        async with self._lock:
+            payload = {
+                "schema_version": 1,
+                "updated_at": utc_now_iso(),
+                "proxies": [p.model_dump(mode="json") for p in proxies],
+            }
+            atomic_write_json(self.proxies_path, payload)
+
+    async def upsert_proxy(self, entry: ProxyEntry) -> ProxyEntry:
+        async with self._lock:
+            proxies = self.list_proxies()
+            updated = False
+            for idx, existing in enumerate(proxies):
+                if existing.id == entry.id:
+                    proxies[idx] = entry
+                    updated = True
+                    break
+            if not updated:
+                proxies.append(entry)
+            payload = {
+                "schema_version": 1,
+                "updated_at": utc_now_iso(),
+                "proxies": [p.model_dump(mode="json") for p in proxies],
+            }
+            atomic_write_json(self.proxies_path, payload)
+            return entry
+
+    async def delete_proxy(self, proxy_id: str) -> bool:
+        async with self._lock:
+            proxies = self.list_proxies()
+            filtered = [p for p in proxies if p.id != proxy_id]
+            if len(filtered) == len(proxies):
+                return False
+            payload = {
+                "schema_version": 1,
+                "updated_at": utc_now_iso(),
+                "proxies": [p.model_dump(mode="json") for p in filtered],
+            }
+            atomic_write_json(self.proxies_path, payload)
+            return True
+
+    # ---- Accounts & Identities ----
+
+    def account_dir(self, account_key: str) -> Path:
+        return self.accounts_root / account_key
+
+    def staging_dir(self, session_id: str) -> Path:
+        return self.accounts_root / f"_pending_{session_id}"
+
+    def record_path(self, account_key: str) -> Path:
+        return self.account_dir(account_key) / "record.json"
+
+    def identity_path(self, account_key: str) -> Path:
+        return self.account_dir(account_key) / "identity.json"
+
+    def profile_dir(self, account_key: str) -> Path:
+        return self.account_dir(account_key) / "profile"
+
+    def list_accounts(self) -> list[AccountRecord]:
+        if not self.accounts_root.exists():
+            return []
+        records: list[AccountRecord] = []
+        for entry in sorted(self.accounts_root.iterdir()):
+            if not entry.is_dir() or entry.name.startswith("_pending_"):
+                continue
+            rec_path = entry / "record.json"
+            raw = read_json_if_exists(rec_path)
+            if raw:
+                records.append(AccountRecord.model_validate(raw))
+        return records
+
+    def get_account(self, account_key: str) -> AccountRecord | None:
+        raw = read_json_if_exists(self.record_path(account_key))
+        return AccountRecord.model_validate(raw) if raw else None
+
+    def find_account_by_cpa_name(self, cpa_name: str) -> AccountRecord | None:
+        for rec in self.list_accounts():
+            if rec.cpa_name == cpa_name:
+                return rec
+        return None
+
+    async def save_account(self, record: AccountRecord) -> AccountRecord:
+        async with self._lock:
+            acct_dir = ensure_dir(self.account_dir(record.account_key), 0o700)
+            ensure_dir(acct_dir / "profile", 0o700)
+            atomic_write_json(acct_dir / "record.json", record.model_dump(mode="json"))
+            return record
+
+    def get_identity(self, account_key: str) -> dict[str, Any] | None:
+        return read_json_if_exists(self.identity_path(account_key))
+
+    async def save_identity(self, account_key: str, identity: dict[str, Any]) -> None:
+        async with self._lock:
+            acct_dir = ensure_dir(self.account_dir(account_key), 0o700)
+            ensure_dir(acct_dir / "profile", 0o700)
+            atomic_write_json(acct_dir / "identity.json", identity)
+
+    async def rotate_identity_and_wipe_profile(
+        self, account_key: str, new_identity: dict[str, Any]
+    ) -> None:
+        """Replace pinned identity.json and wipe the persistent Firefox profile."""
+        async with self._lock:
+            acct_dir = ensure_dir(self.account_dir(account_key), 0o700)
+            prof_dir = acct_dir / "profile"
+            if prof_dir.exists():
+                shutil.rmtree(prof_dir)
+            ensure_dir(prof_dir, 0o700)
+            atomic_write_json(acct_dir / "identity.json", new_identity)
+
+    async def prepare_staging(self, session_id: str, identity: dict[str, Any]) -> Path:
+        async with self._lock:
+            sdir = self.staging_dir(session_id)
+            if sdir.exists():
+                shutil.rmtree(sdir)
+            ensure_dir(sdir, 0o700)
+            ensure_dir(sdir / "profile", 0o700)
+            atomic_write_json(sdir / "identity.json", identity)
+            return sdir
+
+    async def promote_staging(
+        self,
+        session_id: str,
+        record: AccountRecord,
+        *,
+        overwrite: bool = False,
+    ) -> AccountRecord:
+        """Move staging directory atomically into final accounts/<account_key>/."""
+        async with self._lock:
+            sdir = self.staging_dir(session_id)
+            target_dir = self.account_dir(record.account_key)
+            if not sdir.exists():
+                raise FileNotFoundError(f"Staging dir missing for session {session_id}")
+            if target_dir.exists():
+                if not overwrite:
+                    raise FileExistsError(f"Account {record.account_key} already exists")
+                shutil.rmtree(target_dir)
+            os.replace(sdir, target_dir)
+            ensure_dir(target_dir / "profile", 0o700)
+            atomic_write_json(target_dir / "record.json", record.model_dump(mode="json"))
+            return record
+
+    async def cleanup_staging(self, session_id: str) -> None:
+        async with self._lock:
+            sdir = self.staging_dir(session_id)
+            if sdir.exists():
+                shutil.rmtree(sdir, ignore_errors=True)
+
+    async def delete_account(self, account_key: str) -> bool:
+        async with self._lock:
+            target = self.account_dir(account_key)
+            if not target.exists():
+                return False
+            shutil.rmtree(target)
+            return True

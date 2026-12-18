@@ -1,0 +1,392 @@
+"""FastAPI application, REST endpoints, admin auth, and WebSocket noVNC RFB bridge."""
+
+from __future__ import annotations
+
+import asyncio
+import hmac
+from contextlib import asynccontextmanager
+from pathlib import Path
+from typing import Any
+
+from fastapi import Depends, FastAPI, Header, HTTPException, Query, WebSocket, WebSocketDisconnect
+from fastapi.responses import FileResponse, JSONResponse
+from fastapi.staticfiles import StaticFiles
+
+from .config import merge_settings_update, to_public_settings
+from .cpa_client import CPAClientError
+from .models import (
+    AccountBindRequest,
+    ClashYamlImportRequest,
+    LoginCallbackRequest,
+    LoginConflictResolveRequest,
+    LoginFocusRequest,
+    LoginPasteRequest,
+    LoginStartRequest,
+    ProxyCreateRequest,
+    ProxyRangeImportRequest,
+    ProxyUpdateRequest,
+    RotateFingerprintRequest,
+    SettingsUpdateRequest,
+)
+from .proxies import (
+    compute_proxy_occupancy,
+    create_proxy_entry,
+    import_clash_yaml,
+    import_port_range,
+    probe_proxies_batch,
+    update_proxy_entry,
+)
+from .session_manager import SessionError, SessionManager
+from .storage import StateStore
+
+STATIC_DIR = Path(__file__).resolve().parent / "static"
+
+
+def _extract_bearer_or_header(authorization: str | None, x_admin_token: str | None) -> str:
+    if authorization:
+        parts = authorization.strip().split(None, 1)
+        if len(parts) == 2 and parts[0].lower() == "bearer":
+            return parts[1].strip()
+    if x_admin_token:
+        return x_admin_token.strip()
+    return ""
+
+
+def create_app(
+    *,
+    store: StateStore | None = None,
+    session_manager: SessionManager | None = None,
+) -> FastAPI:
+    state_store = store or StateStore()
+    manager = session_manager or SessionManager(state_store)
+
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI):
+        try:
+            yield
+        finally:
+            await manager.shutdown()
+
+    app = FastAPI(title="CPA Clean Login", version="0.1.0", lifespan=lifespan)
+    app.state.store = state_store
+    app.state.manager = manager
+
+    @app.exception_handler(SessionError)
+    async def _session_error_handler(_request: Any, exc: SessionError) -> JSONResponse:
+        return JSONResponse(
+            status_code=exc.status_code,
+            content={"error": str(exc), "code": exc.code},
+        )
+
+    @app.exception_handler(CPAClientError)
+    async def _cpa_error_handler(_request: Any, exc: CPAClientError) -> JSONResponse:
+        return JSONResponse(
+            status_code=502,
+            content={"error": str(exc), "code": "cpa_error", "cpa_status": exc.status_code},
+        )
+
+    def require_admin(
+        authorization: str | None = Header(default=None),
+        x_admin_token: str | None = Header(default=None),
+    ) -> None:
+        expected = state_store.get_config().admin_token
+        provided = _extract_bearer_or_header(authorization, x_admin_token)
+        if not expected or not provided or not hmac.compare_digest(provided, expected):
+            raise HTTPException(status_code=401, detail="Invalid or missing admin token")
+
+    @app.get("/api/auth/status")
+    async def auth_status(
+        authorization: str | None = Header(default=None),
+        x_admin_token: str | None = Header(default=None),
+    ) -> dict[str, bool]:
+        expected = state_store.get_config().admin_token
+        provided = _extract_bearer_or_header(authorization, x_admin_token)
+        ok = bool(expected and provided and hmac.compare_digest(provided, expected))
+        return {"authenticated": ok}
+
+    @app.get("/api/health", dependencies=[Depends(require_admin)])
+    async def health() -> dict[str, Any]:
+        env = manager.environment_health()
+        cpa_status: dict[str, Any] = {"ok": False, "error": None}
+        try:
+            cpa_status = await manager.get_cpa_client().ping()
+        except Exception as exc:
+            cpa_status = {"ok": False, "error": str(exc)}
+        return {
+            "ok": True,
+            "data_dir": str(state_store.data_dir),
+            "cpa": cpa_status,
+            "environment": env,
+            "active_login": manager.get_active_login_state(),
+        }
+
+    # ---- Settings ----
+
+    @app.get("/api/settings", dependencies=[Depends(require_admin)])
+    async def get_settings() -> Any:
+        return to_public_settings(state_store.get_config())
+
+    @app.put("/api/settings", dependencies=[Depends(require_admin)])
+    async def put_settings(body: SettingsUpdateRequest) -> Any:
+        cfg = state_store.get_config()
+        updated = merge_settings_update(cfg, body)
+        saved = await state_store.save_config(updated)
+        return to_public_settings(saved)
+
+    @app.post("/api/settings/test-cpa", dependencies=[Depends(require_admin)])
+    async def test_cpa() -> dict[str, Any]:
+        res = await manager.get_cpa_client().ping()
+        creds = await manager.get_cpa_client().list_codex_credentials(include_proxy_url=False)
+        return {"ok": True, "server_id": res.get("server_id"), "codex_count": len(creds)}
+
+    # ---- Proxies ----
+
+    @app.get("/api/proxies", dependencies=[Depends(require_admin)])
+    async def list_proxies() -> dict[str, Any]:
+        proxies = state_store.list_proxies()
+        accounts = state_store.list_accounts()
+        cpa_creds: list[dict[str, Any]] = []
+        try:
+            cpa_creds = await manager.get_cpa_client().list_codex_credentials(include_proxy_url=True)
+        except Exception:
+            pass
+        occ = compute_proxy_occupancy(proxies, accounts, cpa_creds)
+        return {
+            "proxies": [p.to_public(bound_accounts=occ.get(p.id, [])).model_dump(mode="json") for p in proxies]
+        }
+
+    @app.post("/api/proxies", dependencies=[Depends(require_admin)])
+    async def create_proxy(body: ProxyCreateRequest) -> dict[str, Any]:
+        try:
+            entry = create_proxy_entry(body)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        await state_store.upsert_proxy(entry)
+        return {"proxy": entry.to_public().model_dump(mode="json")}
+
+    @app.post("/api/proxies/import-range", dependencies=[Depends(require_admin)])
+    async def api_import_range(body: ProxyRangeImportRequest) -> dict[str, Any]:
+        try:
+            return await import_port_range(state_store, body)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/proxies/import-clash", dependencies=[Depends(require_admin)])
+    async def api_import_clash(body: ClashYamlImportRequest) -> dict[str, Any]:
+        try:
+            return await import_clash_yaml(state_store, body)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.put("/api/proxies/{proxy_id}", dependencies=[Depends(require_admin)])
+    async def api_update_proxy(proxy_id: str, body: ProxyUpdateRequest) -> dict[str, Any]:
+        existing = state_store.get_proxy(proxy_id)
+        if not existing:
+            raise HTTPException(status_code=404, detail="Proxy not found")
+        try:
+            updated = update_proxy_entry(existing, body)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        await state_store.upsert_proxy(updated)
+        sync_res = await manager.sync_proxy_to_bound_accounts(proxy_id)
+        return {
+            "proxy": updated.to_public().model_dump(mode="json"),
+            "cpa_sync": sync_res,
+        }
+
+    @app.delete("/api/proxies/{proxy_id}", dependencies=[Depends(require_admin)])
+    async def api_delete_proxy(proxy_id: str) -> dict[str, Any]:
+        bound = [a for a in state_store.list_accounts() if a.proxy_id == proxy_id]
+        if bound:
+            raise HTTPException(
+                status_code=409,
+                detail=f"Proxy is still bound to {', '.join(a.cpa_name for a in bound)}. Rebind them first.",
+            )
+        deleted = await state_store.delete_proxy(proxy_id)
+        if not deleted:
+            raise HTTPException(status_code=404, detail="Proxy not found")
+        return {"deleted": True}
+
+    @app.post("/api/proxies/probe", dependencies=[Depends(require_admin)])
+    async def api_probe_proxies(body: dict[str, Any] | None = None) -> dict[str, Any]:
+        proxy_ids = (body or {}).get("proxy_ids")
+        if proxy_ids is not None and not isinstance(proxy_ids, list):
+            raise HTTPException(status_code=400, detail="proxy_ids must be a list")
+        updated = await probe_proxies_batch(state_store, proxy_ids=proxy_ids)
+        return {"probed_count": len(updated)}
+
+    @app.post("/api/proxies/{proxy_id}/score", dependencies=[Depends(require_admin)])
+    async def api_score_proxy(proxy_id: str) -> dict[str, Any]:
+        job = await manager.start_proxy_score_job(proxy_id)
+        return {"job": job.model_dump(mode="json")}
+
+    @app.get("/api/jobs/{job_id}", dependencies=[Depends(require_admin)])
+    async def api_get_job(job_id: str) -> dict[str, Any]:
+        job = manager.get_job(job_id)
+        if not job:
+            raise HTTPException(status_code=404, detail="Job not found")
+        return {"job": job.model_dump(mode="json")}
+
+    # ---- Accounts ----
+
+    @app.get("/api/accounts", dependencies=[Depends(require_admin)])
+    async def api_list_accounts() -> dict[str, Any]:
+        return await manager.list_merged_accounts()
+
+    @app.post("/api/accounts/{cpa_name}/bind", dependencies=[Depends(require_admin)])
+    async def api_bind_account(cpa_name: str, body: AccountBindRequest) -> dict[str, Any]:
+        rec = await manager.bind_account_proxy(cpa_name, body)
+        return {"account": rec.model_dump(mode="json")}
+
+    @app.post("/api/accounts/{account_key}/rotate-fingerprint", dependencies=[Depends(require_admin)])
+    async def api_rotate_fingerprint(account_key: str, body: RotateFingerprintRequest) -> dict[str, Any]:
+        return await manager.rotate_fingerprint(
+            account_key,
+            os_family=body.os_family,
+            confirm=body.confirm,
+        )
+
+    @app.post("/api/accounts/{account_key}/identity-check", dependencies=[Depends(require_admin)])
+    async def api_identity_check(account_key: str) -> dict[str, Any]:
+        job = await manager.start_identity_check_job(account_key)
+        return {"job": job.model_dump(mode="json")}
+
+    @app.delete("/api/accounts/{account_key}", dependencies=[Depends(require_admin)])
+    async def api_delete_local_isolation(account_key: str) -> dict[str, Any]:
+        deleted = await state_store.delete_account(account_key)
+        if not deleted:
+            raise HTTPException(status_code=404, detail="Account isolation record not found")
+        return {"deleted": True}
+
+    # ---- Login Sessions ----
+
+    @app.post("/api/login/start", dependencies=[Depends(require_admin)])
+    async def api_login_start(body: LoginStartRequest) -> dict[str, Any]:
+        session = await manager.start_login(
+            mode=body.mode,
+            proxy_id=body.proxy_id,
+            cpa_name=body.cpa_name,
+            os_family=body.os_family,
+            force_shared_proxy=body.force_shared_proxy,
+        )
+        return {"session": session.model_dump(mode="json")}
+
+    @app.get("/api/login/active", dependencies=[Depends(require_admin)])
+    async def api_login_active() -> dict[str, Any]:
+        state = manager.get_active_login_state()
+        return {"session": state.model_dump(mode="json") if state else None}
+
+    @app.get("/api/login/{session_id}", dependencies=[Depends(require_admin)])
+    async def api_login_get(session_id: str) -> dict[str, Any]:
+        state = manager.get_session_state(session_id)
+        if not state:
+            raise HTTPException(status_code=404, detail="Session not found")
+        return {"session": state.model_dump(mode="json")}
+
+    @app.post("/api/login/{session_id}/paste", dependencies=[Depends(require_admin)])
+    async def api_login_paste(session_id: str, body: LoginPasteRequest) -> dict[str, Any]:
+        await manager.send_worker_command(session_id, {"cmd": "paste_text", "text": body.text})
+        return {"ok": True}
+
+    @app.post("/api/login/{session_id}/focus", dependencies=[Depends(require_admin)])
+    async def api_login_focus(session_id: str, body: LoginFocusRequest) -> dict[str, Any]:
+        await manager.send_worker_command(session_id, {"cmd": "focus_page", "index": body.index})
+        return {"ok": True}
+
+    @app.post("/api/login/{session_id}/callback", dependencies=[Depends(require_admin)])
+    async def api_login_callback(session_id: str, body: LoginCallbackRequest) -> dict[str, Any]:
+        state = await manager.complete_oauth_callback(session_id, body.redirect_url)
+        return {"session": state.model_dump(mode="json")}
+
+    @app.post("/api/login/{session_id}/resolve-conflict", dependencies=[Depends(require_admin)])
+    async def api_login_resolve_conflict(session_id: str, body: LoginConflictResolveRequest) -> dict[str, Any]:
+        state = await manager.resolve_conflict(session_id, body.resolution)
+        return {"session": state.model_dump(mode="json")}
+
+    @app.post("/api/login/{session_id}/cancel", dependencies=[Depends(require_admin)])
+    async def api_login_cancel(session_id: str) -> dict[str, Any]:
+        state = await manager.cancel_login(session_id)
+        return {"session": state.model_dump(mode="json")}
+
+    # ---- WebSocket VNC RFB Bridge ----
+
+    @app.websocket("/ws/vnc/{session_id}")
+    async def ws_vnc_bridge(
+        websocket: WebSocket,
+        session_id: str,
+        token: str = Query(default=""),
+    ) -> None:
+        rt = manager.get_session_runtime(session_id)
+        if (
+            not rt
+            or not rt.state.vnc_ws_token
+            or not token
+            or not hmac.compare_digest(token, rt.state.vnc_ws_token)
+            or rt.vnc_port is None
+            or rt.state.status not in ("starting", "awaiting_login", "callback_captured", "exchanging")
+        ):
+            await websocket.close(code=1008)
+            return
+
+        # Negotiate 'binary' subprotocol if offered by noVNC RFB client
+        subproto = "binary" if "binary" in websocket.headers.get("sec-websocket-protocol", "") else None
+        await websocket.accept(subprotocol=subproto)
+
+        reader: asyncio.StreamReader | None = None
+        writer: asyncio.StreamWriter | None = None
+        try:
+            reader, writer = await asyncio.open_connection("127.0.0.1", rt.vnc_port)
+
+            async def ws_to_tcp() -> None:
+                assert writer is not None
+                try:
+                    while True:
+                        msg = await websocket.receive()
+                        if msg.get("type") == "websocket.disconnect":
+                            break
+                        data = msg.get("bytes")
+                        if data is None and msg.get("text") is not None:
+                            data = msg["text"].encode("utf-8")
+                        if data:
+                            writer.write(data)
+                            await writer.drain()
+                except WebSocketDisconnect:
+                    pass
+
+            async def tcp_to_ws() -> None:
+                assert reader is not None
+                while True:
+                    chunk = await reader.read(65536)
+                    if not chunk:
+                        break
+                    await websocket.send_bytes(chunk)
+
+            t1 = asyncio.create_task(ws_to_tcp())
+            t2 = asyncio.create_task(tcp_to_ws())
+            done, pending = await asyncio.wait({t1, t2}, return_when=asyncio.FIRST_COMPLETED)
+            for p in pending:
+                p.cancel()
+            for d in done:
+                _ = d.exception() if not d.cancelled() else None
+        except Exception:
+            pass
+        finally:
+            if writer is not None:
+                writer.close()
+                try:
+                    await writer.wait_closed()
+                except Exception:
+                    pass
+            try:
+                await websocket.close()
+            except Exception:
+                pass
+
+    # ---- Static Web UI ----
+
+    @app.get("/")
+    async def index_page() -> FileResponse:
+        return FileResponse(STATIC_DIR / "index.html")
+
+    app.mount("/", StaticFiles(directory=str(STATIC_DIR)), name="static")
+    return app

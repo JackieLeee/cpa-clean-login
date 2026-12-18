@@ -1,0 +1,17 @@
+[Unit]
+Description=CPA Clean Login Sidecar (Codex Camoucat + noVNC)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=__WORK_DIR__
+ExecStart=__VENV_DIR__/bin/cpa-clean-login --host 0.0.0.0 --port 8320
+Restart=on-failure
+RestartSec=3
+KillMode=control-group
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=default.target

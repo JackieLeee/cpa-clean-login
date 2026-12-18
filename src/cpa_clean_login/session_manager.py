@@ -1,0 +1,1071 @@
+"""Lifecycle orchestration for isolated login sessions, background checks, and CPA sync."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import secrets
+import signal
+import sys
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Callable
+
+from .browser_adapter import check_environment
+from .cpa_client import CPAClient, CPAClientError, diff_new_credential
+from .identity import generate_pinned_identity, summarize_identity
+from .models import (
+    AccountBindRequest,
+    AccountRecord,
+    BackgroundJobState,
+    IdentityCheckResult,
+    LoginMode,
+    LoginSessionState,
+    OsFamily,
+    ProxyScoreResult,
+    redact_proxy_secrets,
+    utc_now_iso,
+)
+from .proxies import compute_proxy_occupancy, normalize_proxy_url_key
+from .storage import StateStore, make_account_key
+
+
+class SessionError(Exception):
+    """Domain error with explicit HTTP status code."""
+
+    def __init__(self, message: str, status_code: int = 400, code: str = "bad_request") -> None:
+        super().__init__(message)
+        self.status_code = status_code
+        self.code = code
+
+
+@dataclass
+class ActiveLoginRuntime:
+    state: LoginSessionState
+    process: asyncio.subprocess.Process | None = None
+    vnc_port: int | None = None
+    proxy_url: str = ""
+    before_snapshot: list[dict[str, Any]] = field(default_factory=list)
+    os_family: OsFamily = "windows"
+    reader_task: asyncio.Task[None] | None = None
+    timeout_task: asyncio.Task[None] | None = None
+    ready_event: asyncio.Event = field(default_factory=asyncio.Event)
+    callback_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+
+
+class SessionManager:
+    """Coordinates CPA v8, proxy occupancy, isolated browser workers, and VNC sessions."""
+
+    def __init__(
+        self,
+        store: StateStore,
+        *,
+        cpa_client_factory: Callable[[str, str], CPAClient] | None = None,
+        identity_generator: Callable[..., dict[str, Any]] | None = None,
+        worker_command: list[str] | None = None,
+    ) -> None:
+        self.store = store
+        self._cpa_client_factory = cpa_client_factory or (
+            lambda base_url, key: CPAClient(base_url, key)
+        )
+        self._identity_generator = identity_generator or generate_pinned_identity
+        self._worker_command = worker_command or [sys.executable, "-m", "cpa_clean_login.worker"]
+        self._login_lock = asyncio.Lock()
+        self._bg_lock = asyncio.Lock()
+        self._bg_active = False
+        self._sessions: dict[str, ActiveLoginRuntime] = {}
+        self._active_session_id: str | None = None
+        self._jobs: dict[str, BackgroundJobState] = {}
+        self._bg_processes: set[asyncio.subprocess.Process] = set()
+
+    def get_cpa_client(self) -> CPAClient:
+        cfg = self.store.get_config()
+        return self._cpa_client_factory(cfg.cpa_base_url, cfg.cpa_management_key)
+
+    async def _kill_process_group(self, proc: asyncio.subprocess.Process | None) -> None:
+        if proc is None or proc.returncode is not None:
+            return
+        try:
+            if proc.stdin and not proc.stdin.is_closing():
+                try:
+                    proc.stdin.write((json.dumps({"cmd": "close"}) + "\n").encode("utf-8"))
+                    await proc.stdin.drain()
+                except Exception:
+                    pass
+                try:
+                    proc.stdin.close()
+                except Exception:
+                    pass
+            try:
+                await asyncio.wait_for(proc.wait(), timeout=2.5)
+                return
+            except asyncio.TimeoutError:
+                pass
+
+            if os.name == "posix":
+                try:
+                    os.killpg(proc.pid, signal.SIGTERM)
+                except ProcessLookupError:
+                    return
+                try:
+                    await asyncio.wait_for(proc.wait(), timeout=2.5)
+                    return
+                except asyncio.TimeoutError:
+                    try:
+                        os.killpg(proc.pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        return
+            else:
+                proc.kill()
+            await proc.wait()
+        except Exception:
+            pass
+
+    async def shutdown(self) -> None:
+        """Terminate all active worker processes and cancel pending OAuth sessions."""
+        for sid in list(self._sessions.keys()):
+            rt = self._sessions[sid]
+            if rt.timeout_task:
+                rt.timeout_task.cancel()
+            if rt.reader_task:
+                rt.reader_task.cancel()
+            await self._kill_process_group(rt.process)
+            if rt.state.oauth_state and rt.state.status in ("starting", "awaiting_login"):
+                try:
+                    await self.get_cpa_client().cancel_oauth_session(rt.state.oauth_state)
+                except Exception:
+                    pass
+            await self.store.cleanup_staging(sid)
+        for proc in list(self._bg_processes):
+            await self._kill_process_group(proc)
+
+    # ---- Accounts & CPA Sync ----
+
+    async def list_merged_accounts(self) -> dict[str, Any]:
+        """Merge live CPA Codex credentials with local Clean Login bindings."""
+        proxies = self.store.list_proxies()
+        proxy_by_id = {p.id: p for p in proxies}
+        proxy_by_url_key = {normalize_proxy_url_key(p.build_url(redact=False)): p for p in proxies}
+        local_accounts = self.store.list_accounts()
+        local_by_cpa = {a.cpa_name: a for a in local_accounts}
+
+        cpa_error: str | None = None
+        cpa_creds: list[dict[str, Any]] = []
+        try:
+            cpa_creds = await self.get_cpa_client().list_codex_credentials(include_proxy_url=True)
+        except Exception as exc:
+            cpa_error = str(exc)
+
+        merged: list[dict[str, Any]] = []
+        seen_cpa_names: set[str] = set()
+
+        for cred in cpa_creds:
+            cpa_name = cred["name"]
+            seen_cpa_names.add(cpa_name)
+            rec = local_by_cpa.get(cpa_name)
+            bound_proxy = proxy_by_id.get(rec.proxy_id) if (rec and rec.proxy_id) else None
+            cpa_proxy_url = cred.get("proxy_url")
+            cpa_proxy_key = normalize_proxy_url_key(cpa_proxy_url)
+
+            drift = False
+            if bound_proxy is not None:
+                expected_key = normalize_proxy_url_key(bound_proxy.build_url(redact=False))
+                drift = expected_key != cpa_proxy_key
+            elif cpa_proxy_key and cpa_proxy_key in proxy_by_url_key:
+                # CPA already points to a known Clash proxy even before local binding
+                matched_proxy = proxy_by_url_key[cpa_proxy_key]
+            else:
+                matched_proxy = None
+
+            identity_summary = None
+            if rec is not None:
+                identity_summary = summarize_identity(self.store.get_identity(rec.account_key))
+
+            merged.append(
+                {
+                    "cpa_name": cpa_name,
+                    "auth_index": cred.get("auth_index"),
+                    "email": cred.get("email") or (rec.email if rec else None),
+                    "account_id": cred.get("account_id") or (rec.account_id if rec else None),
+                    "plan_type": cred.get("plan_type"),
+                    "cpa_status": cred.get("status"),
+                    "cpa_status_message": cred.get("status_message"),
+                    "disabled": cred.get("disabled", False),
+                    "unavailable": cred.get("unavailable", False),
+                    "requires_sign_in": cred.get("requires_sign_in", False),
+                    "access_token_expires_at": cred.get("access_token_expires_at"),
+                    "last_refresh": cred.get("last_refresh"),
+                    "cpa_proxy_url_redacted": self._redact_url(cpa_proxy_url),
+                    "isolated": rec is not None,
+                    "account_key": rec.account_key if rec else None,
+                    "proxy_id": rec.proxy_id if rec else None,
+                    "proxy_label": bound_proxy.label if bound_proxy else (matched_proxy.label if not rec and matched_proxy else None),
+                    "proxy_drift": drift,
+                    "identity": identity_summary,
+                    "last_login_at": rec.last_login_at if rec else None,
+                    "last_identity_check": rec.last_identity_check.model_dump(mode="json") if (rec and rec.last_identity_check) else None,
+                    "missing_in_cpa": False,
+                }
+            )
+
+        for rec in local_accounts:
+            if rec.cpa_name in seen_cpa_names:
+                continue
+            bound_proxy = proxy_by_id.get(rec.proxy_id) if rec.proxy_id else None
+            merged.append(
+                {
+                    "cpa_name": rec.cpa_name,
+                    "auth_index": None,
+                    "email": rec.email,
+                    "account_id": rec.account_id,
+                    "plan_type": None,
+                    "cpa_status": "missing_in_cpa" if not cpa_error else "unknown",
+                    "cpa_status_message": None,
+                    "disabled": False,
+                    "unavailable": False,
+                    "requires_sign_in": False,
+                    "access_token_expires_at": None,
+                    "last_refresh": None,
+                    "cpa_proxy_url_redacted": None,
+                    "isolated": True,
+                    "account_key": rec.account_key,
+                    "proxy_id": rec.proxy_id,
+                    "proxy_label": bound_proxy.label if bound_proxy else None,
+                    "proxy_drift": False,
+                    "identity": summarize_identity(self.store.get_identity(rec.account_key)),
+                    "last_login_at": rec.last_login_at,
+                    "last_identity_check": rec.last_identity_check.model_dump(mode="json") if rec.last_identity_check else None,
+                    "missing_in_cpa": not bool(cpa_error),
+                }
+            )
+
+        return {
+            "accounts": merged,
+            "cpa_error": cpa_error,
+            "stats": {
+                "total": len(merged),
+                "isolated": sum(1 for a in merged if a["isolated"]),
+                "drift": sum(1 for a in merged if a["proxy_drift"]),
+                "requires_sign_in": sum(1 for a in merged if a["requires_sign_in"]),
+            },
+        }
+
+    @staticmethod
+    def _redact_url(raw_url: str | None) -> str | None:
+        if not raw_url:
+            return None
+        from urllib.parse import urlparse
+
+        parsed = urlparse(raw_url)
+        if not parsed.scheme or not parsed.hostname or not parsed.port:
+            return raw_url
+        if parsed.username:
+            return f"{parsed.scheme}://{parsed.username}:***@{parsed.hostname}:{parsed.port}"
+        return f"{parsed.scheme}://{parsed.hostname}:{parsed.port}"
+
+    async def bind_account_proxy(self, cpa_name: str, req: AccountBindRequest) -> AccountRecord:
+        """Bind or rebind an existing CPA Codex account to a Clash proxy and sync proxy_url to CPA."""
+        proxy = self.store.get_proxy(req.proxy_id)
+        if not proxy:
+            raise SessionError(f"Proxy {req.proxy_id} not found", status_code=404, code="proxy_not_found")
+
+        cpa = self.get_cpa_client()
+        creds = await cpa.list_codex_credentials(include_proxy_url=True)
+        cred = next((c for c in creds if c["name"] == cpa_name), None)
+        if not cred:
+            raise SessionError(f"CPA Codex credential {cpa_name!r} not found", status_code=404, code="cpa_account_not_found")
+
+        local_accounts = self.store.list_accounts()
+        occupancy = compute_proxy_occupancy(self.store.list_proxies(), local_accounts, creds)
+        occupants = [o for o in occupancy.get(proxy.id, []) if o["cpa_name"] != cpa_name]
+        if occupants and not req.force_shared_proxy:
+            raise SessionError(
+                f"Proxy {proxy.label} is already bound to {', '.join(o['cpa_name'] for o in occupants)}",
+                status_code=409,
+                code="proxy_occupied",
+            )
+
+        existing = self.store.find_account_by_cpa_name(cpa_name)
+        cfg = self.store.get_config()
+        os_family: OsFamily = req.os_family or (existing.os_family if existing else cfg.default_os)
+
+        if existing is None:
+            identifier = cred.get("email") or cred.get("account_id") or cpa_name
+            account_key = make_account_key("codex", identifier)
+            # Disambiguate if hash collides with a different cpa_name
+            if self.store.get_account(account_key) is not None:
+                account_key = make_account_key("codex", f"{identifier}:{cpa_name}")
+            identity = self._identity_generator(
+                os_family=os_family,
+                window=(cfg.display_width, cfg.display_height),
+            )
+            await self.store.save_identity(account_key, identity)
+            now = utc_now_iso()
+            record = AccountRecord(
+                account_key=account_key,
+                provider="codex",
+                cpa_name=cpa_name,
+                email=cred.get("email"),
+                account_id=cred.get("account_id"),
+                proxy_id=proxy.id,
+                os_family=os_family,
+                created_at=now,
+                updated_at=now,
+            )
+        else:
+            if self.store.get_identity(existing.account_key) is None:
+                identity = self._identity_generator(
+                    os_family=os_family,
+                    window=(cfg.display_width, cfg.display_height),
+                )
+                await self.store.save_identity(existing.account_key, identity)
+            record = existing.model_copy(
+                update={
+                    "proxy_id": proxy.id,
+                    "email": cred.get("email") or existing.email,
+                    "account_id": cred.get("account_id") or existing.account_id,
+                    "updated_at": utc_now_iso(),
+                }
+            )
+
+        # Push proxy_url to CPA first (or fail before persisting inconsistent binding)
+        await cpa.patch_credential_proxy(cpa_name, proxy.build_url(redact=False))
+        return await self.store.save_account(record)
+
+    async def sync_proxy_to_bound_accounts(self, proxy_id: str) -> dict[str, Any]:
+        """Propagate updated proxy_url to all CPA credentials bound to proxy_id."""
+        proxy = self.store.get_proxy(proxy_id)
+        if not proxy:
+            raise SessionError(f"Proxy {proxy_id} not found", status_code=404, code="proxy_not_found")
+        bound = [a for a in self.store.list_accounts() if a.proxy_id == proxy_id]
+        if not bound:
+            return {"synced": [], "failed": []}
+
+        cpa = self.get_cpa_client()
+        raw_url = proxy.build_url(redact=False)
+        synced: list[str] = []
+        failed: list[dict[str, str]] = []
+        for acct in bound:
+            try:
+                await cpa.patch_credential_proxy(acct.cpa_name, raw_url)
+                synced.append(acct.cpa_name)
+            except Exception as exc:
+                failed.append({"cpa_name": acct.cpa_name, "error": redact_proxy_secrets(str(exc), [proxy])})
+        return {"synced": synced, "failed": failed}
+
+    async def rotate_fingerprint(
+        self,
+        account_key: str,
+        *,
+        os_family: OsFamily | None = None,
+        confirm: bool = False,
+    ) -> dict[str, Any]:
+        """Safely rotate pinned fingerprint & wipe profile only after preflight checks pass."""
+        if not confirm:
+            raise SessionError("Explicit confirmation required to rotate fingerprint", status_code=400, code="confirm_required")
+        rec = self.store.get_account(account_key)
+        if not rec:
+            raise SessionError(f"Account {account_key} not found", status_code=404, code="account_not_found")
+
+        active = self.get_active_login_state()
+        if active and active.status in ("starting", "awaiting_login", "callback_captured", "exchanging", "reconciling"):
+            if active.target_cpa_name == rec.cpa_name:
+                raise SessionError("Cannot rotate fingerprint while login is active for this account", status_code=409, code="login_active")
+
+        cfg = self.store.get_config()
+        target_os: OsFamily = os_family or rec.os_family or cfg.default_os
+        # Generate new identity BEFORE deleting old profile so failures never damage existing identity
+        new_identity = self._identity_generator(
+            os_family=target_os,
+            window=(cfg.display_width, cfg.display_height),
+        )
+        await self.store.rotate_identity_and_wipe_profile(account_key, new_identity)
+        updated = rec.model_copy(
+            update={
+                "os_family": target_os,
+                "last_identity_check": None,
+                "updated_at": utc_now_iso(),
+            }
+        )
+        await self.store.save_account(updated)
+        return {"account": updated.model_dump(mode="json"), "identity": summarize_identity(new_identity)}
+
+    # ---- Interactive Login Sessions ----
+
+    def get_active_login_state(self) -> LoginSessionState | None:
+        if not self._active_session_id:
+            return None
+        rt = self._sessions.get(self._active_session_id)
+        return rt.state if rt else None
+
+    def get_session_state(self, session_id: str) -> LoginSessionState | None:
+        rt = self._sessions.get(session_id)
+        return rt.state if rt else None
+
+    def get_session_runtime(self, session_id: str) -> ActiveLoginRuntime | None:
+        return self._sessions.get(session_id)
+
+    async def start_login(
+        self,
+        *,
+        mode: LoginMode,
+        proxy_id: str | None = None,
+        cpa_name: str | None = None,
+        os_family: OsFamily | None = None,
+        force_shared_proxy: bool = False,
+    ) -> LoginSessionState:
+        """Start an isolated interactive Camoucat login session with 3-leg proxy consistency."""
+        async with self._login_lock:
+            existing_active = self.get_active_login_state()
+            if existing_active and existing_active.status in (
+                "starting",
+                "awaiting_login",
+                "callback_captured",
+                "exchanging",
+                "reconciling",
+                "conflict",
+            ):
+                raise SessionError(
+                    f"Login session {existing_active.session_id} is already active",
+                    status_code=409,
+                    code="login_busy",
+                )
+
+            cfg = self.store.get_config()
+            cpa = self.get_cpa_client()
+            cpa_creds = await cpa.list_codex_credentials(include_proxy_url=True)
+
+            target_rec: AccountRecord | None = None
+            resolved_proxy_id = proxy_id
+            if mode == "relogin":
+                if not cpa_name:
+                    raise SessionError("cpa_name is required for targeted re-login", status_code=400)
+                cred = next((c for c in cpa_creds if c["name"] == cpa_name), None)
+                if not cred:
+                    raise SessionError(f"CPA credential {cpa_name!r} not found", status_code=404, code="cpa_account_not_found")
+                target_rec = self.store.find_account_by_cpa_name(cpa_name)
+                if resolved_proxy_id is None and target_rec:
+                    resolved_proxy_id = target_rec.proxy_id
+                if resolved_proxy_id is None and cred.get("proxy_url"):
+                    cpa_key = normalize_proxy_url_key(cred["proxy_url"])
+                    for p in self.store.list_proxies():
+                        if normalize_proxy_url_key(p.build_url(redact=False)) == cpa_key:
+                            resolved_proxy_id = p.id
+                            break
+
+            if not resolved_proxy_id:
+                raise SessionError("A Clash proxy_id must be selected for clean login", status_code=400, code="proxy_required")
+
+            proxy = self.store.get_proxy(resolved_proxy_id)
+            if not proxy:
+                raise SessionError(f"Proxy {resolved_proxy_id} not found", status_code=404, code="proxy_not_found")
+
+            occupancy = compute_proxy_occupancy(self.store.list_proxies(), self.store.list_accounts(), cpa_creds)
+            occupants = [
+                o for o in occupancy.get(proxy.id, []) if not (mode == "relogin" and o["cpa_name"] == cpa_name)
+            ]
+            if occupants and not force_shared_proxy:
+                raise SessionError(
+                    f"Proxy {proxy.label} is already used by {', '.join(o['cpa_name'] for o in occupants)}",
+                    status_code=409,
+                    code="proxy_occupied",
+                )
+
+            session_id = f"sess_{secrets.token_hex(8)}"
+            target_os: OsFamily = os_family or (target_rec.os_family if target_rec else cfg.default_os)
+
+            # Prepare identity + profile dir BEFORE starting OAuth / worker
+            if mode == "relogin" and target_rec is not None:
+                identity = self.store.get_identity(target_rec.account_key)
+                if identity is None:
+                    identity = self._identity_generator(
+                        os_family=target_os,
+                        window=(cfg.display_width, cfg.display_height),
+                    )
+                    await self.store.save_identity(target_rec.account_key, identity)
+                user_data_dir = self.store.profile_dir(target_rec.account_key)
+            else:
+                identity = self._identity_generator(
+                    os_family=target_os,
+                    window=(cfg.display_width, cfg.display_height),
+                )
+                sdir = await self.store.prepare_staging(session_id, identity)
+                user_data_dir = sdir / "profile"
+
+            raw_proxy_url = proxy.build_url(redact=False)
+
+            try:
+                oauth_res = await cpa.start_codex_oauth(
+                    proxy_url=raw_proxy_url,
+                    target_name=cpa_name if mode == "relogin" else None,
+                )
+            except CPAClientError as exc:
+                if mode == "new" or target_rec is None:
+                    await self.store.cleanup_staging(session_id)
+                raise SessionError(redact_proxy_secrets(str(exc), [proxy]), status_code=502, code="cpa_oauth_failed") from exc
+
+            ws_token = secrets.token_urlsafe(32)
+            state = LoginSessionState(
+                session_id=session_id,
+                mode=mode,
+                status="starting",
+                provider="codex",
+                proxy_id=proxy.id,
+                target_cpa_name=cpa_name if mode == "relogin" else None,
+                oauth_state=oauth_res["state"],
+                vnc_ws_token=ws_token,
+            )
+            rt = ActiveLoginRuntime(
+                state=state,
+                proxy_url=raw_proxy_url,
+                before_snapshot=cpa_creds,
+                os_family=target_os,
+            )
+            self._sessions[session_id] = rt
+            self._active_session_id = session_id
+
+            launch_payload = {
+                "mode": "login",
+                "auth_url": oauth_res["url"],
+                "proxy_url": raw_proxy_url,
+                "user_data_dir": str(user_data_dir),
+                "identity": identity,
+                "display_width": cfg.display_width,
+                "display_height": cfg.display_height,
+            }
+
+            try:
+                proc = await asyncio.create_subprocess_exec(
+                    *self._worker_command,
+                    stdin=asyncio.subprocess.PIPE,
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.PIPE,
+                    start_new_session=True,
+                )
+                rt.process = proc
+                assert proc.stdin is not None
+                proc.stdin.write((json.dumps(launch_payload) + "\n").encode("utf-8"))
+                await proc.stdin.drain()
+
+                rt.reader_task = asyncio.create_task(self._read_login_worker_events(session_id))
+                await asyncio.wait_for(rt.ready_event.wait(), timeout=45.0)
+                if rt.state.status == "error":
+                    raise SessionError(rt.state.error or "Browser worker failed to start", status_code=502, code="worker_failed")
+
+                rt.timeout_task = asyncio.create_task(self._session_timeout_watchdog(session_id, cfg.login_timeout_sec))
+                return rt.state
+            except Exception as exc:
+                await self._cleanup_failed_session(session_id)
+                if isinstance(exc, SessionError):
+                    raise
+                raise SessionError(redact_proxy_secrets(str(exc), [proxy]), status_code=502, code="worker_launch_failed") from exc
+
+    async def _cleanup_failed_session(self, session_id: str) -> None:
+        rt = self._sessions.get(session_id)
+        if not rt:
+            return
+        if rt.timeout_task:
+            rt.timeout_task.cancel()
+        if rt.reader_task:
+            rt.reader_task.cancel()
+        await self._kill_process_group(rt.process)
+        if rt.state.oauth_state:
+            try:
+                await self.get_cpa_client().cancel_oauth_session(rt.state.oauth_state)
+            except Exception:
+                pass
+        if rt.state.mode == "new" or self.store.staging_dir(session_id).exists():
+            await self.store.cleanup_staging(session_id)
+        if rt.state.status not in ("done", "conflict", "cancelled"):
+            rt.state.status = "error"
+            rt.state.updated_at = utc_now_iso()
+
+    async def _session_timeout_watchdog(self, session_id: str, timeout_sec: int) -> None:
+        try:
+            await asyncio.sleep(timeout_sec)
+            rt = self._sessions.get(session_id)
+            if rt and rt.state.status in ("starting", "awaiting_login"):
+                rt.state.status = "error"
+                rt.state.error = f"Login session timed out after {timeout_sec}s"
+                rt.state.updated_at = utc_now_iso()
+                await self._kill_process_group(rt.process)
+                if rt.state.oauth_state:
+                    try:
+                        await self.get_cpa_client().cancel_oauth_session(rt.state.oauth_state)
+                    except Exception:
+                        pass
+                await self.store.cleanup_staging(session_id)
+        except asyncio.CancelledError:
+            return
+
+    async def _read_login_worker_events(self, session_id: str) -> None:
+        rt = self._sessions.get(session_id)
+        if not rt or not rt.process or not rt.process.stdout:
+            return
+        try:
+            while True:
+                line_bytes = await rt.process.stdout.readline()
+                if not line_bytes:
+                    break
+                line = line_bytes.decode("utf-8", errors="replace").strip()
+                if not line:
+                    continue
+                try:
+                    ev = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+
+                ev_name = ev.get("event")
+                if ev_name == "ready":
+                    rt.vnc_port = int(ev["vnc_port"])
+                    rt.state.status = "awaiting_login"
+                    rt.state.updated_at = utc_now_iso()
+                    rt.ready_event.set()
+                elif ev_name == "pages_updated":
+                    rt.state.pages = list(ev.get("pages") or [])
+                    rt.state.updated_at = utc_now_iso()
+                elif ev_name == "callback_captured":
+                    redirect_url = str(ev.get("redirect_url") or "")
+                    asyncio.create_task(self.complete_oauth_callback(session_id, redirect_url))
+                elif ev_name == "error":
+                    rt.state.status = "error"
+                    rt.state.error = str(ev.get("message") or "Browser worker error")
+                    rt.state.updated_at = utc_now_iso()
+                    rt.ready_event.set()
+        except asyncio.CancelledError:
+            return
+        finally:
+            rt.ready_event.set()
+            # If worker died unexpectedly while awaiting login
+            if rt.state.status in ("starting", "awaiting_login"):
+                rt.state.status = "error"
+                if not rt.state.error:
+                    stderr_tail = ""
+                    if rt.process and rt.process.stderr:
+                        try:
+                            raw_err = await asyncio.wait_for(rt.process.stderr.read(2000), timeout=0.5)
+                            stderr_tail = raw_err.decode("utf-8", errors="replace").strip()
+                        except Exception:
+                            pass
+                    rt.state.error = stderr_tail or "Browser worker exited unexpectedly"
+                rt.state.updated_at = utc_now_iso()
+                if rt.state.oauth_state:
+                    try:
+                        await self.get_cpa_client().cancel_oauth_session(rt.state.oauth_state)
+                    except Exception:
+                        pass
+                await self.store.cleanup_staging(session_id)
+
+    async def complete_oauth_callback(self, session_id: str, redirect_url: str) -> LoginSessionState:
+        """Submit captured OAuth redirect_url to CPA, poll until ok, and reconcile account storage."""
+        rt = self._sessions.get(session_id)
+        if not rt:
+            raise SessionError(f"Session {session_id} not found", status_code=404)
+
+        async with rt.callback_lock:
+            if rt.state.status in ("done", "conflict", "cancelled"):
+                return rt.state
+            if not rt.state.oauth_state:
+                raise SessionError("Missing OAuth state on session", status_code=400)
+
+            rt.state.status = "callback_captured"
+            rt.state.updated_at = utc_now_iso()
+            cpa = self.get_cpa_client()
+
+            try:
+                await cpa.submit_oauth_callback(redirect_url=redirect_url, provider="codex")
+                rt.state.status = "exchanging"
+                rt.state.updated_at = utc_now_iso()
+
+                deadline = asyncio.get_running_loop().time() + 60.0
+                while True:
+                    st = await cpa.get_oauth_status(rt.state.oauth_state)
+                    status_val = str(st.get("status") or "").lower()
+                    if status_val == "ok":
+                        break
+                    if status_val == "error":
+                        raise CPAClientError(str(st.get("error") or st.get("message") or "OAuth exchange failed"))
+                    if asyncio.get_running_loop().time() >= deadline:
+                        raise CPAClientError("Timed out polling CPA OAuth status")
+                    await asyncio.sleep(1.0)
+
+                rt.state.status = "reconciling"
+                rt.state.updated_at = utc_now_iso()
+                after_creds = await cpa.list_codex_credentials(include_proxy_url=True)
+
+                if rt.state.mode == "relogin":
+                    target_name = rt.state.target_cpa_name
+                    assert target_name is not None
+                    cred = next((c for c in after_creds if c["name"] == target_name), None)
+                    existing_rec = self.store.find_account_by_cpa_name(target_name)
+                    now = utc_now_iso()
+                    if existing_rec is not None:
+                        updated = existing_rec.model_copy(
+                            update={
+                                "proxy_id": rt.state.proxy_id,
+                                "email": (cred or {}).get("email") or existing_rec.email,
+                                "account_id": (cred or {}).get("account_id") or existing_rec.account_id,
+                                "last_login_at": now,
+                                "updated_at": now,
+                            }
+                        )
+                        await self.store.save_account(updated)
+                        final_key = updated.account_key
+                    else:
+                        # Relogin for an existing CPA credential that previously lacked local isolation
+                        identifier = (cred or {}).get("email") or (cred or {}).get("account_id") or target_name
+                        final_key = make_account_key("codex", identifier)
+                        if self.store.get_account(final_key) is not None:
+                            final_key = make_account_key("codex", f"{identifier}:{target_name}")
+                        rec = AccountRecord(
+                            account_key=final_key,
+                            provider="codex",
+                            cpa_name=target_name,
+                            email=(cred or {}).get("email"),
+                            account_id=(cred or {}).get("account_id"),
+                            proxy_id=rt.state.proxy_id,
+                            os_family=rt.os_family,
+                            created_at=now,
+                            updated_at=now,
+                            last_login_at=now,
+                        )
+                        await self.store.promote_staging(session_id, rec, overwrite=False)
+
+                    # Guarantee CPA credential has exact proxy_url persisted
+                    await cpa.patch_credential_proxy(target_name, rt.proxy_url)
+                    rt.state.result_account_key = final_key
+                    rt.state.result_cpa_name = target_name
+                    rt.state.status = "done"
+                    rt.state.updated_at = utc_now_iso()
+                else:
+                    matched = diff_new_credential(
+                        rt.before_snapshot,
+                        after_creds,
+                        expected_proxy_url=rt.proxy_url,
+                    )
+                    if not matched:
+                        raise SessionError(
+                            "OAuth succeeded in CPA, but could not identify the new Codex credential automatically",
+                            status_code=500,
+                            code="reconcile_failed",
+                        )
+
+                    cpa_name = matched["name"]
+                    identifier = matched.get("email") or matched.get("account_id") or cpa_name
+                    account_key = make_account_key("codex", identifier)
+                    existing_rec = self.store.get_account(account_key) or self.store.find_account_by_cpa_name(cpa_name)
+                    now = utc_now_iso()
+                    if existing_rec is not None:
+                        # Do not silently overwrite an existing pinned profile!
+                        rt.state.status = "conflict"
+                        rt.state.conflict_existing_key = existing_rec.account_key
+                        rt.state.result_cpa_name = cpa_name
+                        rt.state.updated_at = utc_now_iso()
+                        await self._kill_process_group(rt.process)
+                        return rt.state
+
+                    rec = AccountRecord(
+                        account_key=account_key,
+                        provider="codex",
+                        cpa_name=cpa_name,
+                        email=matched.get("email"),
+                        account_id=matched.get("account_id"),
+                        proxy_id=rt.state.proxy_id,
+                        os_family=rt.os_family,
+                        created_at=now,
+                        updated_at=now,
+                        last_login_at=now,
+                    )
+                    await self.store.promote_staging(session_id, rec, overwrite=False)
+                    # Belt-and-suspenders proxy sync
+                    if normalize_proxy_url_key(matched.get("proxy_url")) != normalize_proxy_url_key(rt.proxy_url):
+                        await cpa.patch_credential_proxy(cpa_name, rt.proxy_url)
+
+                    rt.state.result_account_key = account_key
+                    rt.state.result_cpa_name = cpa_name
+                    rt.state.status = "done"
+                    rt.state.updated_at = utc_now_iso()
+
+                if rt.timeout_task:
+                    rt.timeout_task.cancel()
+                await self._kill_process_group(rt.process)
+                return rt.state
+            except Exception as exc:
+                rt.state.status = "error"
+                rt.state.error = redact_proxy_secrets(str(exc))
+                rt.state.updated_at = utc_now_iso()
+                await self._kill_process_group(rt.process)
+                if rt.state.mode == "new":
+                    await self.store.cleanup_staging(session_id)
+                return rt.state
+
+    async def resolve_conflict(self, session_id: str, resolution: str) -> LoginSessionState:
+        """Resolve an account conflict when a 'new' login matched an already-tracked account."""
+        rt = self._sessions.get(session_id)
+        if not rt or rt.state.status != "conflict" or not rt.state.conflict_existing_key:
+            raise SessionError("Session is not in conflict state", status_code=400)
+
+        existing = self.store.get_account(rt.state.conflict_existing_key)
+        if not existing:
+            raise SessionError("Existing account record missing", status_code=404)
+
+        cpa = self.get_cpa_client()
+        now = utc_now_iso()
+        if resolution == "keep_existing":
+            await self.store.cleanup_staging(session_id)
+            updated = existing.model_copy(
+                update={
+                    "proxy_id": rt.state.proxy_id,
+                    "last_login_at": now,
+                    "updated_at": now,
+                }
+            )
+            await self.store.save_account(updated)
+            await cpa.patch_credential_proxy(updated.cpa_name, rt.proxy_url)
+            rt.state.result_account_key = updated.account_key
+            rt.state.result_cpa_name = updated.cpa_name
+            rt.state.status = "done"
+            rt.state.updated_at = now
+            return rt.state
+
+        if resolution == "replace_profile":
+            updated = existing.model_copy(
+                update={
+                    "proxy_id": rt.state.proxy_id,
+                    "os_family": rt.os_family,
+                    "last_login_at": now,
+                    "last_identity_check": None,
+                    "updated_at": now,
+                }
+            )
+            await self.store.promote_staging(session_id, updated, overwrite=True)
+            await cpa.patch_credential_proxy(updated.cpa_name, rt.proxy_url)
+            rt.state.result_account_key = updated.account_key
+            rt.state.result_cpa_name = updated.cpa_name
+            rt.state.status = "done"
+            rt.state.updated_at = now
+            return rt.state
+
+        raise SessionError(f"Unsupported resolution: {resolution}", status_code=400)
+
+    async def send_worker_command(self, session_id: str, cmd: dict[str, Any]) -> None:
+        rt = self._sessions.get(session_id)
+        if not rt or not rt.process or rt.process.returncode is not None or not rt.process.stdin:
+            raise SessionError("Login browser is not running", status_code=409)
+        rt.process.stdin.write((json.dumps(cmd) + "\n").encode("utf-8"))
+        await rt.process.stdin.drain()
+
+    async def cancel_login(self, session_id: str) -> LoginSessionState:
+        rt = self._sessions.get(session_id)
+        if not rt:
+            raise SessionError(f"Session {session_id} not found", status_code=404)
+        if rt.timeout_task:
+            rt.timeout_task.cancel()
+        if rt.state.oauth_state and rt.state.status in ("starting", "awaiting_login"):
+            try:
+                await self.get_cpa_client().cancel_oauth_session(rt.state.oauth_state)
+            except Exception:
+                pass
+        await self._kill_process_group(rt.process)
+        await self.store.cleanup_staging(session_id)
+        rt.state.status = "cancelled"
+        rt.state.updated_at = utc_now_iso()
+        return rt.state
+
+    # ---- Headless Background Browser Jobs (Score & Identity Check) ----
+
+    def get_job(self, job_id: str) -> BackgroundJobState | None:
+        return self._jobs.get(job_id)
+
+    async def start_proxy_score_job(self, proxy_id: str) -> BackgroundJobState:
+        proxy = self.store.get_proxy(proxy_id)
+        if not proxy:
+            raise SessionError(f"Proxy {proxy_id} not found", status_code=404, code="proxy_not_found")
+        if self._bg_active or self._bg_lock.locked():
+            raise SessionError("Another background browser check is already running", status_code=409, code="bg_busy")
+
+        self._bg_active = True
+        job_id = f"job_{secrets.token_hex(6)}"
+        job = BackgroundJobState(job_id=job_id, kind="score", target_id=proxy_id, status="running")
+        self._jobs[job_id] = job
+        asyncio.create_task(self._run_proxy_score_task(job_id, proxy_id))
+        return job
+
+    async def _run_proxy_score_task(self, job_id: str, proxy_id: str) -> None:
+        job = self._jobs[job_id]
+        try:
+            async with self._bg_lock:
+                proxy = self.store.get_proxy(proxy_id)
+                if not proxy:
+                    job.status = "error"
+                    job.error = "Proxy deleted"
+                    job.updated_at = utc_now_iso()
+                    return
+                cfg = self.store.get_config()
+                try:
+                    identity = self._identity_generator(
+                        os_family=cfg.default_os,
+                        window=(cfg.display_width, cfg.display_height),
+                    )
+                    payload = {
+                        "mode": "score",
+                        "proxy_url": proxy.build_url(redact=False),
+                        "identity": identity,
+                        "score_url": cfg.score_url,
+                        "timeout_sec": cfg.score_timeout_sec,
+                    }
+                    ev = await self._run_oneshot_worker(payload, timeout=float(cfg.score_timeout_sec + 30))
+                    score_res = ProxyScoreResult(
+                        status=ev.get("status") if ev.get("status") in ("done", "timeout", "error") else "error",
+                        score=ev.get("score"),
+                        label=ev.get("label"),
+                        exit_ip=ev.get("exit_ip"),
+                        claude_ip=ev.get("claude_ip"),
+                        raw_summary=ev.get("raw_summary"),
+                        error_code=ev.get("error_code"),
+                        error_message=ev.get("error_message"),
+                    )
+                    latest_proxy = self.store.get_proxy(proxy_id)
+                    if latest_proxy:
+                        await self.store.upsert_proxy(latest_proxy.model_copy(update={"last_score": score_res}))
+                    job.status = "done"
+                    job.result = score_res.model_dump(mode="json")
+                except Exception as exc:
+                    err_msg = redact_proxy_secrets(str(exc), [proxy])
+                    score_res = ProxyScoreResult(status="error", error_code="worker_error", error_message=err_msg)
+                    latest_proxy = self.store.get_proxy(proxy_id)
+                    if latest_proxy:
+                        await self.store.upsert_proxy(latest_proxy.model_copy(update={"last_score": score_res}))
+                    job.status = "error"
+                    job.error = err_msg
+                job.updated_at = utc_now_iso()
+        finally:
+            self._bg_active = False
+
+    async def start_identity_check_job(self, account_key: str) -> BackgroundJobState:
+        rec = self.store.get_account(account_key)
+        if not rec:
+            raise SessionError(f"Account {account_key} not found", status_code=404, code="account_not_found")
+        if not rec.proxy_id:
+            raise SessionError("Account has no bound proxy", status_code=400, code="proxy_required")
+        proxy = self.store.get_proxy(rec.proxy_id)
+        if not proxy:
+            raise SessionError("Bound proxy not found", status_code=404, code="proxy_not_found")
+        identity = self.store.get_identity(account_key)
+        if not identity:
+            raise SessionError("Account has no pinned identity.json", status_code=400, code="identity_missing")
+        if self._bg_active or self._bg_lock.locked():
+            raise SessionError("Another background browser check is already running", status_code=409, code="bg_busy")
+
+        self._bg_active = True
+        job_id = f"job_{secrets.token_hex(6)}"
+        job = BackgroundJobState(job_id=job_id, kind="identity_check", target_id=account_key, status="running")
+        self._jobs[job_id] = job
+        asyncio.create_task(self._run_identity_check_task(job_id, account_key))
+        return job
+
+    async def _run_identity_check_task(self, job_id: str, account_key: str) -> None:
+        job = self._jobs[job_id]
+        try:
+            async with self._bg_lock:
+                rec = self.store.get_account(account_key)
+                proxy = self.store.get_proxy(rec.proxy_id) if (rec and rec.proxy_id) else None
+                identity = self.store.get_identity(account_key) if rec else None
+                if not rec or not proxy or not identity:
+                    job.status = "error"
+                    job.error = "Account, proxy, or identity missing"
+                    job.updated_at = utc_now_iso()
+                    return
+
+                cfg = self.store.get_config()
+                try:
+                    payload = {
+                        "mode": "identity_check",
+                        "proxy_url": proxy.build_url(redact=False),
+                        "identity": identity,
+                        "identity_check_url": cfg.identity_check_url,
+                        "timeout_sec": cfg.identity_check_timeout_sec,
+                    }
+                    ev = await self._run_oneshot_worker(payload, timeout=float(cfg.identity_check_timeout_sec + 30))
+                    check_res = IdentityCheckResult(
+                        status=ev.get("status") if ev.get("status") in ("pass", "warn", "fail", "error") else "error",
+                        verdict_text=ev.get("verdict_text"),
+                        webdriver_clean=ev.get("webdriver_clean"),
+                        webgl_match=ev.get("webgl_match"),
+                        webrtc_leak=ev.get("webrtc_leak"),
+                        timezone=ev.get("timezone"),
+                        exit_ip=ev.get("exit_ip"),
+                        details=ev.get("details") or {},
+                    )
+                    latest_rec = self.store.get_account(account_key)
+                    if latest_rec:
+                        await self.store.save_account(
+                            latest_rec.model_copy(
+                                update={"last_identity_check": check_res, "updated_at": utc_now_iso()}
+                            )
+                        )
+                    job.status = "done"
+                    job.result = check_res.model_dump(mode="json")
+                except Exception as exc:
+                    err_msg = redact_proxy_secrets(str(exc), [proxy])
+                    check_res = IdentityCheckResult(status="error", details={"error": err_msg})
+                    latest_rec = self.store.get_account(account_key)
+                    if latest_rec:
+                        await self.store.save_account(
+                            latest_rec.model_copy(
+                                update={"last_identity_check": check_res, "updated_at": utc_now_iso()}
+                            )
+                        )
+                    job.status = "error"
+                    job.error = err_msg
+                job.updated_at = utc_now_iso()
+        finally:
+            self._bg_active = False
+
+    async def _run_oneshot_worker(self, payload: dict[str, Any], *, timeout: float) -> dict[str, Any]:
+        proc = await asyncio.create_subprocess_exec(
+            *self._worker_command,
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+            start_new_session=True,
+        )
+        self._bg_processes.add(proc)
+        try:
+            assert proc.stdin is not None and proc.stdout is not None
+            proc.stdin.write((json.dumps(payload) + "\n").encode("utf-8"))
+            await proc.stdin.drain()
+
+            deadline = asyncio.get_running_loop().time() + timeout
+            result_ev: dict[str, Any] | None = None
+            while True:
+                remaining = deadline - asyncio.get_running_loop().time()
+                if remaining <= 0:
+                    raise TimeoutError(f"Worker exceeded {timeout}s timeout")
+                line_bytes = await asyncio.wait_for(proc.stdout.readline(), timeout=remaining)
+                if not line_bytes:
+                    break
+                text = line_bytes.decode("utf-8", errors="replace").strip()
+                if not text:
+                    continue
+                try:
+                    ev = json.loads(text)
+                except json.JSONDecodeError:
+                    continue
+                if ev.get("event") in ("score_result", "identity_result"):
+                    result_ev = ev
+                    break
+                if ev.get("event") == "error":
+                    raise RuntimeError(str(ev.get("message") or "Worker error"))
+
+            if result_ev is None:
+                err_raw = await proc.stderr.read(2000) if proc.stderr else b""
+                raise RuntimeError(err_raw.decode("utf-8", errors="replace").strip() or "Worker exited without result")
+            return result_ev
+        finally:
+            self._bg_processes.discard(proc)
+            await self._kill_process_group(proc)
+
+    def environment_health(self) -> dict[str, Any]:
+        return check_environment()
