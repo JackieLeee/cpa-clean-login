@@ -278,6 +278,11 @@ class ClashYamlImportRequest(BaseModel):
     default_host: str = "127.0.0.1"
 
 
+class LocalClashImportRequest(BaseModel):
+    path: str | None = None
+    default_host: str = "127.0.0.1"
+
+
 class IdentityCheckResult(BaseModel):
     """Structured result of headless fingerprint self-check."""
 

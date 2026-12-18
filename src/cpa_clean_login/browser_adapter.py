@@ -154,14 +154,23 @@ def check_environment() -> dict[str, Any]:
             details.append(f"browser binary check failed: {exc}")
 
         try:
-            geoip_mod = importlib.import_module(f"{pkg_name}.locale")
-            # Attempt to locate mmdb via pkgman cache dir or geoip module
-            install_dir = getattr(pkgman, "INSTALL_DIR", None)
-            if install_dir and Path(install_dir).exists():
-                mmdb_hits = list(Path(install_dir).rglob("*.mmdb"))
-                geoip_ok = len(mmdb_hits) > 0
-            if not geoip_ok and hasattr(geoip_mod, "GEOIP_MMDB_PATH"):
-                geoip_ok = Path(getattr(geoip_mod, "GEOIP_MMDB_PATH")).exists()
+            try:
+                from camoucore.geolocation import get_mmdb_path, load_geoip_config
+
+                mmdb_path = get_mmdb_path(config=load_geoip_config())
+                if mmdb_path and Path(mmdb_path).exists():
+                    geoip_ok = True
+            except Exception:
+                pass
+
+            if not geoip_ok:
+                geoip_mod = importlib.import_module(f"{pkg_name}.locale")
+                install_dir = getattr(pkgman, "INSTALL_DIR", None)
+                if install_dir and Path(install_dir).exists():
+                    mmdb_hits = list(Path(install_dir).rglob("*.mmdb"))
+                    geoip_ok = len(mmdb_hits) > 0
+                if not geoip_ok and hasattr(geoip_mod, "GEOIP_MMDB_PATH"):
+                    geoip_ok = Path(getattr(geoip_mod, "GEOIP_MMDB_PATH")).exists()
         except Exception:
             # GeoIP may also download lazily or sit in user cache
             pass

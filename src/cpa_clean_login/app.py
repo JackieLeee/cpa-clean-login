@@ -17,6 +17,7 @@ from .cpa_client import CPAClientError
 from .models import (
     AccountBindRequest,
     ClashYamlImportRequest,
+    LocalClashImportRequest,
     LoginCallbackRequest,
     LoginConflictResolveRequest,
     LoginFocusRequest,
@@ -31,7 +32,9 @@ from .models import (
 from .proxies import (
     compute_proxy_occupancy,
     create_proxy_entry,
+    discover_local_clash_configs,
     import_clash_yaml,
+    import_local_clash_file,
     import_port_range,
     probe_proxies_batch,
     update_proxy_entry,
@@ -175,6 +178,17 @@ def create_app(
     async def api_import_clash(body: ClashYamlImportRequest) -> dict[str, Any]:
         try:
             return await import_clash_yaml(state_store, body)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.get("/api/proxies/discover-clash", dependencies=[Depends(require_admin)])
+    async def api_discover_clash() -> dict[str, Any]:
+        return {"candidates": discover_local_clash_configs()}
+
+    @app.post("/api/proxies/import-local-clash", dependencies=[Depends(require_admin)])
+    async def api_import_local_clash(body: LocalClashImportRequest) -> dict[str, Any]:
+        try:
+            return await import_local_clash_file(state_store, body)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -384,7 +398,7 @@ def create_app(
 
     # ---- Static Web UI ----
 
-    @app.get("/")
+    @app.api_route("/", methods=["GET", "HEAD"])
     async def index_page() -> FileResponse:
         return FileResponse(STATIC_DIR / "index.html")
 

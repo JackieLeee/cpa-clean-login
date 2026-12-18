@@ -286,9 +286,16 @@ function openBindModal(acct) {
 function openBindOrLoginModal(mode, acct = null) {
   const title = mode === 'relogin' ? `定向续登 — ${acct.cpa_name}` : '新增 Codex 干净登录';
   const defaultProxy = acct?.proxy_id || (state.proxies.find((p) => (p.bound_accounts || []).length === 0)?.id || '');
+  const emptyProxyBanner = !state.proxies.length
+    ? `<div class="alert alert-warn" style="margin-bottom:4px;">
+        <span>尚未导入 Clash 代理端口，请先一键识别本机 Clash 配置或导入端口段。</span>
+        <button type="button" class="btn btn-primary btn-sm" id="gotoClashDiscoverBtn">去识别本机 Clash</button>
+      </div>`
+    : '';
   openModal(
     title,
     `<form id="startLoginForm">
+      ${emptyProxyBanner}
       <label><span>选择专属 Clash 出口端口（优先选 [空闲]）</span>
         <select id="loginProxySelect" required>${proxyOptionsHtml(defaultProxy)}</select>
       </label>
@@ -304,20 +311,35 @@ function openBindOrLoginModal(mode, acct = null) {
       </label>
       <div class="btn-row" style="justify-content:flex-end;margin-top:12px;">
         <button type="button" class="btn btn-secondary" id="loginModalCancel">取消</button>
-        <button type="submit" class="btn btn-primary">启动隔离浏览器</button>
+        <button type="submit" class="btn btn-primary" id="loginModalSubmit">启动隔离浏览器</button>
       </div>
     </form>`,
     (root) => {
+      const gotoBtn = root.querySelector('#gotoClashDiscoverBtn');
+      if (gotoBtn) {
+        gotoBtn.addEventListener('click', () => {
+          closeModal();
+          switchTab('proxies');
+          openDiscoverClashModal();
+        });
+      }
       root.querySelector('#loginModalCancel').addEventListener('click', closeModal);
       root.querySelector('#startLoginForm').addEventListener('submit', async (e) => {
         e.preventDefault();
+        const proxyId = root.querySelector('#loginProxySelect').value;
+        if (!proxyId) {
+          showToast('请先在「Clash 代理池」导入至少一个代理端口', true);
+          return;
+        }
+        const osFamily = root.querySelector('#loginOsSelect').value;
+        const forceShared = root.querySelector('#loginForceShared').checked;
         closeModal();
         await startLoginFlow({
           mode,
           cpa_name: acct?.cpa_name || null,
-          proxy_id: root.querySelector('#loginProxySelect').value,
-          os_family: root.querySelector('#loginOsSelect').value,
-          force_shared_proxy: root.querySelector('#loginForceShared').checked,
+          proxy_id: proxyId,
+          os_family: osFamily,
+          force_shared_proxy: forceShared,
         });
       });
     }
@@ -514,6 +536,88 @@ function openYamlImportModal() {
           closeModal();
           showToast(`YAML 导入完成：新增 ${res.added_count} 条，跳过 ${res.skipped_count} 条`);
           await loadProxies();
+        } catch (err) {
+          showToast(err.message, true);
+        }
+      });
+    }
+  );
+}
+
+async function openDiscoverClashModal() {
+  openModal(
+    '一键识别本机 Clash / Mihomo 配置',
+    `<div id="dcBody" class="muted">正在扫描运行中的 Clash/Mihomo 进程及常见配置路径…</div>`,
+    async (root) => {
+      let candidates = [];
+      try {
+        const res = await api('/api/proxies/discover-clash');
+        candidates = res.candidates || [];
+      } catch (err) {
+        root.innerHTML = `<div class="alert alert-danger">${escapeHtml(err.message)}</div>`;
+        return;
+      }
+
+      const best = candidates.find((c) => c.readable && c.listener_count > 0) || candidates[0] || null;
+      const listHtml = candidates.length
+        ? candidates
+            .map((c, idx) => {
+              const srcBadge = c.source === 'process'
+                ? '<span class="pill pill-ok">运行中进程</span>'
+                : '<span class="pill pill-muted">常见路径</span>';
+              const statBadge = !c.readable
+                ? '<span class="pill pill-danger">无读取权限</span>'
+                : c.listener_count > 0
+                ? `<span class="pill pill-info">${c.listener_count} 个端口</span>`
+                : '<span class="pill pill-warn">0 个 listeners</span>';
+              return `
+                <button type="button" class="btn btn-secondary" data-dc-idx="${idx}"
+                  style="text-align:left;display:flex;justify-content:space-between;align-items:center;gap:8px;width:100%;">
+                  <span style="overflow:hidden;text-overflow:ellipsis;"><code>${escapeHtml(c.path)}</code></span>
+                  <span class="btn-row">${srcBadge}${statBadge}</span>
+                </button>`;
+            })
+            .join('')
+        : '<div class="muted">未在常见路径或运行进程中自动发现配置文件，可在下方手动填写本机路径。</div>';
+
+      root.innerHTML = `
+        <form id="discoverClashForm">
+          <div style="display:flex;flex-direction:column;gap:8px;margin-bottom:12px;">
+            <span class="muted" style="font-size:12px;">已发现的配置文件（点击即可填入路径）：</span>
+            ${listHtml}
+          </div>
+          <label><span>本机 Clash 配置文件路径（留空则自动选用最佳可读取配置）</span>
+            <input id="dcPath" value="${escapeHtml(best?.path || '')}" placeholder="/etc/mihomo/config.yaml">
+          </label>
+          <label><span>默认监听 Host（当 listen 为 0.0.0.0 或 :: 时替换）</span>
+            <input id="dcHost" value="127.0.0.1" required>
+          </label>
+          <div class="btn-row" style="justify-content:flex-end;margin-top:12px;">
+            <button type="button" class="btn btn-secondary" id="dcCancel">取消</button>
+            <button type="submit" class="btn btn-primary" id="dcSubmit">读取并导入全部端口</button>
+          </div>
+        </form>`;
+
+      root.querySelectorAll('button[data-dc-idx]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          const item = candidates[Number(btn.dataset.dcIdx)];
+          if (item) root.querySelector('#dcPath').value = item.path;
+        });
+      });
+
+      root.querySelector('#dcCancel').addEventListener('click', closeModal);
+      root.querySelector('#discoverClashForm').addEventListener('submit', async (e) => {
+        e.preventDefault();
+        const pathVal = root.querySelector('#dcPath').value.trim() || null;
+        const defaultHost = root.querySelector('#dcHost').value.trim() || '127.0.0.1';
+        try {
+          const res = await api('/api/proxies/import-local-clash', {
+            method: 'POST',
+            body: { path: pathVal, default_host: defaultHost },
+          });
+          closeModal();
+          showToast(`已从 ${res.config_path} 导入：新增 ${res.added_count} 条，跳过重复 ${res.skipped_count} 条`);
+          await Promise.all([loadProxies(), loadAccounts()]);
         } catch (err) {
           showToast(err.message, true);
         }
@@ -850,6 +954,7 @@ function bindEvents() {
       showToast(err.message, true);
     }
   });
+  $('discoverClashBtn').addEventListener('click', openDiscoverClashModal);
   $('openRangeImportBtn').addEventListener('click', openRangeImportModal);
   $('openYamlImportBtn').addEventListener('click', openYamlImportModal);
   $('openAddProxyBtn').addEventListener('click', () => openProxyEditModal(null));

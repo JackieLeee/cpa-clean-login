@@ -2,19 +2,24 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import httpx
 import pytest
 
 from cpa_clean_login.models import (
     AccountRecord,
     ClashYamlImportRequest,
+    LocalClashImportRequest,
     ProxyCreateRequest,
     ProxyRangeImportRequest,
 )
 from cpa_clean_login.proxies import (
     compute_proxy_occupancy,
     create_proxy_entry,
+    discover_local_clash_configs,
     import_clash_yaml,
+    import_local_clash_file,
     import_port_range,
     probe_proxy,
 )
@@ -128,3 +133,55 @@ async def test_compute_proxy_occupancy(tmp_store: StateStore) -> None:
     assert occ[proxies[0].id][0]["source"] == "bound"
     assert len(occ[proxies[1].id]) == 1
     assert occ[proxies[1].id][0]["source"] == "cpa_only"
+
+
+@pytest.mark.asyncio
+async def test_discover_and_import_local_clash_configs(tmp_path: Path, tmp_store: StateStore) -> None:
+    # Create mock /proc tree with -f and -d flags
+    proc_root = tmp_path / "proc"
+    cfg_a = tmp_path / "mihomo-a.yaml"
+    cfg_a.write_text(
+        "listeners:\n  - name: p1\n    type: mixed\n    port: 7910\n    proxy: Node-1\n  - name: p2\n    type: mixed\n    port: 7911\n    proxy: Node-2\n",
+        encoding="utf-8",
+    )
+    dir_b = tmp_path / "clash-dir"
+    dir_b.mkdir()
+    (dir_b / "config.yaml").write_text("mixed-port: 7890\n", encoding="utf-8")
+
+    pid1 = proc_root / "101"
+    pid1.mkdir(parents=True)
+    (pid1 / "cmdline").write_bytes(f"/usr/local/bin/mihomo\x00-f\x00{cfg_a}\x00".encode("utf-8"))
+
+    pid2 = proc_root / "102"
+    pid2.mkdir(parents=True)
+    (pid2 / "cmdline").write_bytes(f"/usr/bin/clash\x00-d\x00{dir_b}\x00".encode("utf-8"))
+
+    candidates = discover_local_clash_configs(proc_root=proc_root)
+    paths = [c["path"] for c in candidates]
+    assert str(cfg_a.resolve()) in paths
+    assert str((dir_b / "config.yaml").resolve()) in paths
+    # Process with 2 listeners should sort before 1 listener
+    assert candidates[0]["path"] == str(cfg_a.resolve())
+    assert candidates[0]["source"] == "process"
+    assert candidates[0]["listener_count"] == 2
+
+    # Auto-pick import
+    res_auto = await import_local_clash_file(
+        tmp_store, LocalClashImportRequest(), proc_root=proc_root
+    )
+    assert res_auto["added_count"] == 2
+    assert res_auto["config_path"] == str(cfg_a.resolve())
+
+    # Explicit path import
+    res_explicit = await import_local_clash_file(
+        tmp_store,
+        LocalClashImportRequest(path=str(dir_b / "config.yaml")),
+        proc_root=proc_root,
+    )
+    assert res_explicit["added_count"] == 1
+
+    # Missing explicit path raises ValueError
+    with pytest.raises(ValueError, match="not found"):
+        await import_local_clash_file(
+            tmp_store, LocalClashImportRequest(path=str(tmp_path / "nope.yaml")), proc_root=proc_root
+        )

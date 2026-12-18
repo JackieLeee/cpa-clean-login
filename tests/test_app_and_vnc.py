@@ -285,8 +285,42 @@ def test_novnc_static_assets_and_index_served(tmp_store: StateStore) -> None:
     app = create_app(store=tmp_store)
     with TestClient(app) as client:
         assert client.get("/").status_code == 200
+        assert client.head("/").status_code == 200
         rfb_resp = client.get("/vendor/novnc/core/rfb.js")
         assert rfb_resp.status_code == 200
         assert "RFB" in rfb_resp.text
         inflate_resp = client.get("/vendor/novnc/vendor/pako/lib/zlib/inflate.js")
         assert inflate_resp.status_code == 200
+
+        # Regression: openBindOrLoginModal must read #loginProxySelect BEFORE calling closeModal()
+        app_js = client.get("/app.js").text
+        start_idx = app_js.index("function openBindOrLoginModal")
+        submit_idx = app_js.index("#startLoginForm", start_idx)
+        read_idx = app_js.index("#loginProxySelect", submit_idx)
+        close_idx = app_js.index("closeModal()", submit_idx)
+        assert read_idx < close_idx
+
+
+def test_discover_and_import_local_clash_endpoints(tmp_store: StateStore, tmp_path: Path) -> None:
+    cfg_file = tmp_path / "clash.yaml"
+    cfg_file.write_text(
+        "listeners:\n  - name: us-1\n    type: mixed\n    port: 7950\n    listen: 0.0.0.0\n    proxy: US-Node\n",
+        encoding="utf-8",
+    )
+    app = create_app(store=tmp_store)
+    with TestClient(app) as client:
+        disc = client.get("/api/proxies/discover-clash", headers=_headers())
+        assert disc.status_code == 200
+        assert "candidates" in disc.json()
+
+        imp = client.post(
+            "/api/proxies/import-local-clash",
+            headers=_headers(),
+            json={"path": str(cfg_file), "default_host": "127.0.0.1"},
+        )
+        assert imp.status_code == 200
+        assert imp.json()["added_count"] == 1
+        assert imp.json()["config_path"] == str(cfg_file)
+
+        proxies = client.get("/api/proxies", headers=_headers()).json()["proxies"]
+        assert any(p["port"] == 7950 and p["label"] == "us-1 (US-Node)" for p in proxies)

@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+import os
 import secrets
 import time
+from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
@@ -14,6 +16,7 @@ import yaml
 from .models import (
     AccountRecord,
     ClashYamlImportRequest,
+    LocalClashImportRequest,
     ProxyCreateRequest,
     ProxyEntry,
     ProxyProbeResult,
@@ -256,6 +259,193 @@ async def import_clash_yaml(store: StateStore, req: ClashYamlImportRequest) -> d
         "skipped_count": skipped,
         "added_ids": [p.id for p in added],
     }
+
+
+def _common_clash_config_paths() -> list[Path]:
+    home = Path.home()
+    return [
+        home / ".config" / "mihomo" / "config.yaml",
+        home / ".config" / "mihomo" / "config.yml",
+        home / ".config" / "clash" / "config.yaml",
+        home / ".config" / "clash" / "config.yml",
+        Path("/etc/mihomo/config.yaml"),
+        Path("/etc/mihomo/config.yml"),
+        Path("/etc/clash/config.yaml"),
+        Path("/etc/clash/config.yml"),
+        Path("/opt/mihomo/config.yaml"),
+        Path("/opt/mihomo/config.yml"),
+        Path("/opt/clash/config.yaml"),
+        Path("/opt/clash/config.yml"),
+        home / "mihomo" / "config.yaml",
+        home / "clash" / "config.yaml",
+    ]
+
+
+def _extract_clash_paths_from_proc(proc_root: Path) -> list[Path]:
+    """Scan Linux /proc/<pid>/cmdline for running clash/mihomo processes and extract -f / -d configs."""
+    if not proc_root.exists():
+        return []
+    found: list[Path] = []
+    for entry in proc_root.iterdir():
+        if not entry.name.isdigit():
+            continue
+        cmdline_path = entry / "cmdline"
+        try:
+            raw = cmdline_path.read_bytes()
+        except OSError:
+            continue
+        if not raw:
+            continue
+        args = [a for a in raw.decode("utf-8", errors="ignore").split("\x00") if a]
+        if not args:
+            continue
+        exe_name = Path(args[0]).name.lower()
+        if not any(tok in exe_name for tok in ("clash", "mihomo")):
+            continue
+
+        try:
+            cwd = (entry / "cwd").resolve()
+        except OSError:
+            cwd = Path("/")
+
+        def resolve_arg(p_str: str) -> Path:
+            p = Path(p_str)
+            return p if p.is_absolute() else (cwd / p)
+
+        explicit_file: Path | None = None
+        config_dir: Path | None = None
+        idx = 1
+        while idx < len(args):
+            arg = args[idx]
+            if arg in ("-f", "--config") and idx + 1 < len(args):
+                explicit_file = resolve_arg(args[idx + 1])
+                idx += 2
+                continue
+            if arg.startswith("-f") and len(arg) > 2:
+                explicit_file = resolve_arg(arg[2:])
+            elif arg.startswith("--config="):
+                explicit_file = resolve_arg(arg.split("=", 1)[1])
+            elif arg in ("-d", "--dir") and idx + 1 < len(args):
+                config_dir = resolve_arg(args[idx + 1])
+                idx += 2
+                continue
+            elif arg.startswith("-d") and len(arg) > 2:
+                config_dir = resolve_arg(arg[2:])
+            elif arg.startswith("--dir="):
+                config_dir = resolve_arg(arg.split("=", 1)[1])
+            idx += 1
+
+        if explicit_file is not None:
+            found.append(explicit_file)
+        elif config_dir is not None:
+            for name in ("config.yaml", "config.yml"):
+                candidate = config_dir / name
+                if candidate.exists():
+                    found.append(candidate)
+    return found
+
+
+def discover_local_clash_configs(
+    proc_root: Path = Path("/proc"),
+    extra_paths: list[Path] | None = None,
+) -> list[dict[str, Any]]:
+    """Discover Clash/Mihomo config files on the local host and inspect listener counts."""
+    raw_candidates: list[tuple[Path, str]] = []
+    for p in _extract_clash_paths_from_proc(proc_root):
+        raw_candidates.append((p, "process"))
+    for p in extra_paths or []:
+        raw_candidates.append((p, "common_path"))
+    for p in _common_clash_config_paths():
+        raw_candidates.append((p, "common_path"))
+
+    results: list[dict[str, Any]] = []
+    seen_resolved: set[str] = set()
+
+    for path_obj, source in raw_candidates:
+        try:
+            resolved = str(path_obj.expanduser().resolve())
+        except OSError:
+            resolved = str(path_obj)
+        if resolved in seen_resolved:
+            continue
+        if not path_obj.exists() or not path_obj.is_file():
+            continue
+        seen_resolved.add(resolved)
+
+        readable = os.access(path_obj, os.R_OK)
+        listener_count = 0
+        error: str | None = None
+        if not readable:
+            error = "Permission denied (cannot read config file)"
+        else:
+            try:
+                text = path_obj.read_text(encoding="utf-8", errors="replace")
+                listeners = _parse_clash_listeners_from_yaml(text, "127.0.0.1")
+                listener_count = len(listeners)
+            except Exception as exc:
+                error = str(exc)[:200]
+
+        results.append(
+            {
+                "path": resolved,
+                "source": source,
+                "readable": readable,
+                "listener_count": listener_count,
+                "error": error,
+            }
+        )
+
+    results.sort(
+        key=lambda item: (
+            0 if (item["readable"] and item["listener_count"] > 0) else 1,
+            0 if item["source"] == "process" else 1,
+            -int(item["listener_count"]),
+            item["path"],
+        )
+    )
+    return results
+
+
+async def import_local_clash_file(
+    store: StateStore,
+    req: LocalClashImportRequest,
+    *,
+    proc_root: Path = Path("/proc"),
+    extra_paths: list[Path] | None = None,
+) -> dict[str, Any]:
+    """Read a local Clash/Mihomo YAML config (explicit or auto-discovered) and import listeners."""
+    chosen: Path | None = None
+    if req.path and req.path.strip():
+        chosen = Path(req.path.strip()).expanduser()
+        if not chosen.exists() or not chosen.is_file():
+            raise ValueError(f"Clash config file not found: {chosen}")
+    else:
+        candidates = discover_local_clash_configs(proc_root=proc_root, extra_paths=extra_paths)
+        usable = [c for c in candidates if c["readable"] and c["listener_count"] > 0]
+        if not usable:
+            unreadable = [c["path"] for c in candidates if not c["readable"]]
+            if unreadable:
+                raise ValueError(
+                    f"Found Clash config(s) but cannot read without permissions: {', '.join(unreadable)}"
+                )
+            raise ValueError(
+                "No local Clash/Mihomo config with supported listeners found; specify the file path or paste YAML manually."
+            )
+        chosen = Path(usable[0]["path"])
+
+    try:
+        yaml_text = chosen.read_text(encoding="utf-8")
+    except OSError as exc:
+        raise ValueError(f"Failed to read Clash config {chosen}: {exc}") from exc
+
+    res = await import_clash_yaml(
+        store,
+        ClashYamlImportRequest(
+            yaml_text=yaml_text,
+            default_host=req.default_host.strip() or "127.0.0.1",
+        ),
+    )
+    return {**res, "config_path": str(chosen)}
 
 
 def _parse_geo_response(data: Any) -> tuple[str | None, str | None, str | None]:

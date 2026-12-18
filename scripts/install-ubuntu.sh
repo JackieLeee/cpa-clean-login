@@ -50,6 +50,10 @@ else
   "$VENV_DIR/bin/python" -m camoucat fetch
 fi
 
+if [ -x "$VENV_DIR/bin/fpgen" ]; then
+  "$VENV_DIR/bin/fpgen" fetch
+fi
+
 echo "[4/4] 生成用户级 systemd 服务文件模板..."
 mkdir -p "$SYSTEMD_USER_DIR"
 sed \
