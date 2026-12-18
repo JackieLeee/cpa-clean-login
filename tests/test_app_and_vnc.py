@@ -293,8 +293,16 @@ def test_admin_auth_and_proxy_cpa_sync_flow(
 def test_novnc_static_assets_and_index_served(tmp_store: StateStore) -> None:
     app = create_app(store=tmp_store)
     with TestClient(app) as client:
-        assert client.get("/").status_code == 200
+        idx_resp = client.get("/")
+        assert idx_resp.status_code == 200
+        assert "/favicon.svg" in idx_resp.text
         assert client.head("/").status_code == 200
+
+        fav_resp = client.get("/favicon.svg")
+        assert fav_resp.status_code == 200
+        assert "image/svg+xml" in fav_resp.headers.get("content-type", "")
+        assert "<svg" in fav_resp.text
+
         rfb_resp = client.get("/vendor/novnc/core/rfb.js")
         assert rfb_resp.status_code == 200
         assert "RFB" in rfb_resp.text

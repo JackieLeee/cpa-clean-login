@@ -154,11 +154,78 @@ def write_openbox_maximize_rc() -> Path:
     return path
 
 
+_XWININFO_GEOM_RE = re.compile(r"\s(\d+)x(\d+)\+(-?\d+)\+(-?\d+)(?:\s|$)")
+
+
+def parse_xwininfo_largest_window(
+    tree_output: str,
+    max_w: int,
+    max_h: int,
+) -> tuple[int, int, int, int] | None:
+    """Parse `xwininfo -root -tree` output and return largest browser window (w, h, x, y)."""
+    best: tuple[int, int, int, int] | None = None
+    best_area = 0
+    for line in (tree_output or "").splitlines():
+        if "root window" in line.lower():
+            continue
+        m = _XWININFO_GEOM_RE.search(line)
+        if not m:
+            continue
+        w, h, raw_x, raw_y = int(m.group(1)), int(m.group(2)), int(m.group(3)), int(m.group(4))
+        if w < 300 or h < 200:
+            continue
+        x = max(0, min(raw_x, max_w - 1))
+        y = max(0, min(raw_y, max_h - 1))
+        clamped_w = min(w, max_w - x)
+        clamped_h = min(h, max_h - y)
+        if clamped_w < 300 or clamped_h < 200:
+            continue
+        area = clamped_w * clamped_h
+        if area > best_area:
+            best_area = area
+            best = (clamped_w, clamped_h, x, y)
+    return best
+
+
+def detect_browser_window_geometry(
+    display: str,
+    max_w: int,
+    max_h: int,
+    timeout: float = 4.0,
+) -> tuple[int, int, int, int] | None:
+    """Poll `xwininfo -display <display> -root -tree` until the browser window geometry stabilizes."""
+    xwininfo_bin = shutil.which("xwininfo")
+    if not xwininfo_bin:
+        return None
+    deadline = time.monotonic() + timeout
+    last_geom: tuple[int, int, int, int] | None = None
+    while time.monotonic() < deadline:
+        try:
+            proc = subprocess.run(
+                [xwininfo_bin, "-display", display, "-root", "-tree"],
+                capture_output=True,
+                text=True,
+                timeout=1.5,
+            )
+            if proc.returncode == 0:
+                geom = parse_xwininfo_largest_window(proc.stdout, max_w, max_h)
+                if geom is not None:
+                    if geom == last_geom:
+                        return geom
+                    last_geom = geom
+        except Exception:
+            pass
+        time.sleep(0.15)
+    return last_geom
+
+
 def _run_login_mode(payload: dict[str, Any], stop_event: threading.Event, cmd_queue: list[dict[str, Any]], cmd_lock: threading.Lock) -> None:
     display_num = find_free_display()
     display_str = f":{display_num}"
     width = int(payload.get("display_width", 1280))
     height = int(payload.get("display_height", 820))
+    xvfb_w = max(width, 1920)
+    xvfb_h = max(height, 1200)
     vnc_port = find_free_loopback_port()
 
     xvfb_bin = shutil.which("Xvfb")
@@ -174,7 +241,7 @@ def _run_login_mode(payload: dict[str, Any], stop_event: threading.Event, cmd_qu
 
     try:
         xvfb_proc = subprocess.Popen(
-            [xvfb_bin, display_str, "-screen", "0", f"{width}x{height}x24", "-nolisten", "tcp", "-ac"],
+            [xvfb_bin, display_str, "-screen", "0", f"{xvfb_w}x{xvfb_h}x24", "-nolisten", "tcp", "-ac"],
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
         )
@@ -191,25 +258,7 @@ def _run_login_mode(payload: dict[str, Any], stop_event: threading.Event, cmd_qu
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
             )
-
-        vnc_proc = subprocess.Popen(
-            [
-                x11vnc_bin,
-                "-display",
-                display_str,
-                "-localhost",
-                "-rfbport",
-                str(vnc_port),
-                "-forever",
-                "-shared",
-                "-nopw",
-                "-quiet",
-            ],
-            env=child_env,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        )
-        wait_for_tcp_port(vnc_port)
+            time.sleep(0.25)
 
         camou_cls, launch_options_fn, _ = import_camou_sync_api()
         user_data_dir = Path(payload["user_data_dir"])
@@ -286,8 +335,33 @@ def _run_login_mode(payload: dict[str, Any], stop_event: threading.Event, cmd_qu
 
             page.on("load", lambda _p: publish_pages())
             page.goto(payload["auth_url"], wait_until="domcontentloaded", timeout=60_000)
+
+            geom = detect_browser_window_geometry(display_str, xvfb_w, xvfb_h)
+            win_w, win_h, win_x, win_y = geom if geom else (width, height, 0, 0)
+
+            vnc_proc = subprocess.Popen(
+                [
+                    x11vnc_bin,
+                    "-display",
+                    display_str,
+                    "-localhost",
+                    "-rfbport",
+                    str(vnc_port),
+                    "-clip",
+                    f"{win_w}x{win_h}+{win_x}+{win_y}",
+                    "-forever",
+                    "-shared",
+                    "-nopw",
+                    "-quiet",
+                ],
+                env=child_env,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            wait_for_tcp_port(vnc_port)
+
             publish_pages()
-            emit_event("ready", display=display_str, vnc_port=vnc_port)
+            emit_event("ready", display=display_str, vnc_port=vnc_port, window_size=[win_w, win_h])
 
             while not stop_event.is_set():
                 pending: list[dict[str, Any]] = []

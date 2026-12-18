@@ -4,12 +4,17 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>CPA Clean Login · Codex 干净登录控制台</title>
+  <link rel="icon" type="image/svg+xml" href="/favicon.svg">
+  <link rel="apple-touch-icon" href="/favicon.svg">
   <link rel="stylesheet" href="/styles.css">
 </head>
 <body>
   <div id="authGate" class="auth-gate hidden">
     <div class="auth-card">
-      <h1>CPA Clean Login</h1>
+      <div class="auth-brand">
+        <img src="/favicon.svg" class="brand-icon" alt="CPA Clean Login">
+        <h1>CPA Clean Login</h1>
+      </div>
       <p class="muted">请输入服务启动时打印的 Admin Token（或环境变量 <code>CPA_CLEAN_LOGIN_ADMIN_TOKEN</code>）。</p>
       <form id="authForm">
         <label>
@@ -25,7 +30,7 @@
   <div id="appShell" class="app-shell hidden">
     <header class="topbar">
       <div class="brand">
-        <span class="brand-dot"></span>
+        <img src="/favicon.svg" class="brand-icon" alt="CPA Clean Login">
         <div>
           <div class="brand-title">CPA Clean Login</div>
           <div class="brand-sub">Codex 一号一指纹一独立出口 · Ubuntu + noVNC</div>
@@ -139,7 +144,11 @@
                   <div id="wsPageTabs" class="btn-row"></div>
                 </div>
                 <div class="btn-row">
-                  <button id="wsScaleToggleBtn" class="btn btn-secondary btn-sm" type="button" title="切换自适应缩放或 1:1 原始像素">缩放: 自适应</button>
+                  <div class="zoom-group" title="自由缩放（也支持 Ctrl/Cmd + 滚轮）">
+                    <button id="wsZoomOutBtn" class="btn btn-secondary btn-sm" type="button">−</button>
+                    <button id="wsZoomModeBtn" class="btn btn-secondary btn-sm" type="button">铺满</button>
+                    <button id="wsZoomInBtn" class="btn btn-secondary btn-sm" type="button">+</button>
+                  </div>
                   <button id="wsFullscreenBtn" class="btn btn-secondary btn-sm" type="button">全屏</button>
                   <button id="wsReconnectBtn" class="btn btn-secondary btn-sm" type="button">重连</button>
                   <button id="wsCancelBtn" class="btn btn-danger btn-sm" type="button">取消并关闭</button>
@@ -159,8 +168,9 @@
 
               <div id="wsErrorBox" class="alert alert-danger hidden"></div>
 
-              <div id="vncContainer" class="vnc-stage">
-                <div id="vncOverlay" class="vnc-overlay">正在建立 noVNC 画面连接…</div>
+              <div id="vncContainer" class="vnc-stage mode-fit">
+                <div id="vncViewport" class="vnc-viewport"></div>
+                <div id="vncOverlay" class="vnc-overlay"></div>
               </div>
             </div>
           </div>

@@ -62,6 +62,23 @@ def test_write_openbox_maximize_rc() -> None:
         rc_path.unlink(missing_ok=True)
 
 
+def test_parse_xwininfo_largest_window() -> None:
+    sample = """
+xwininfo: Window id: 0x1e5 (the root window) (has no name)
+
+  Root window id: 0x1e5 (the root window) (has no name)
+  Parent window id: 0x0 (none)
+     7 children:
+     0x400001 "Openbox": ("openbox" "Openbox")  10x10+0+0  +0+0
+     0x600003 "helper": ("camoucat" "camoucat")  120x40+10+10  +10+10
+     0x800003 "Welcome back - OpenAI — Camoucat": ("Navigator" "camoucat")  1024x768+0+0  +0+0
+     0x800009 (has no name): ()  1x1+-1+-1  +-1+-1
+"""
+    geom = parse_xwininfo_largest_window(sample, 1920, 1200)
+    assert geom == (1024, 768, 0, 0)
+    assert parse_xwininfo_largest_window("Root window id: 0x1e5\n 0x1: () 50x50+0+0", 1920, 1200) is None
+
+
 @pytest.mark.asyncio
 async def test_worker_stdin_eof_watchdog_exits_cleanly() -> None:
     """Verify the real worker module exits cleanly when stdin closes (parent death watchdog)."""

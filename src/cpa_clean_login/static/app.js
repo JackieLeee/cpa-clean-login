@@ -9,10 +9,19 @@ const state = {
   proxies: [],
   settings: null,
   activeSession: null,
+  launching: null,
   rfb: null,
-  scaleViewport: true,
+  zoomMode: 'fit',
+  zoomPct: 100,
   connectedSessionId: null,
   pollTimer: null,
+  busy: {
+    probeAll: false,
+    probingIds: new Set(),
+    scoringProxyId: null,
+    checkingAccountKey: null,
+    testingCpa: false,
+  },
   totp: {
     code: '',
     remaining: 0,
@@ -135,6 +144,10 @@ async function loadAccounts() {
     banner.classList.add('hidden');
   }
 
+  renderAccounts();
+}
+
+function renderAccounts() {
   const tbody = $('accountsTbody');
   if (!state.accounts.length) {
     tbody.innerHTML = `<tr><td colspan="5" class="muted">暂无 Codex 账号。先在「Clash 代理池」导入 50 个端口，再点击右上角「+ 新增干净登录」。</td></tr>`;
@@ -158,10 +171,13 @@ async function loadAccounts() {
         ? `<div class="muted">${escapeHtml(a.cpa_proxy_url_redacted)}</div><div class="pill pill-muted">仅 CPA 侧</div>`
         : '<span class="pill pill-warn">未绑定 Clash 出口</span>';
 
+      const isChecking = Boolean(a.account_key && state.busy.checkingAccountKey === a.account_key);
       let fpHtml = '<span class="pill pill-muted">未生成指纹</span>';
       if (a.isolated && a.identity) {
         const chk = a.last_identity_check;
-        const chkBadge = !chk
+        const chkBadge = isChecking
+          ? '<span class="pill pill-info btn-inline"><span class="spinner-sm"></span>自检中…</span>'
+          : !chk
           ? '<span class="pill pill-muted">未自检</span>'
           : chk.status === 'pass'
           ? '<span class="pill pill-ok">自检通过</span>'
@@ -188,8 +204,10 @@ async function loadAccounts() {
               <button class="btn btn-primary btn-sm" data-act="relogin" data-name="${escapeHtml(a.cpa_name)}">定向续登</button>
               <button class="btn btn-secondary btn-sm" data-act="bind" data-name="${escapeHtml(a.cpa_name)}">${a.proxy_drift ? '同步/改绑代理' : '绑定代理'}</button>
               ${a.isolated ? `
-                <button class="btn btn-secondary btn-sm" data-act="idcheck" data-key="${escapeHtml(a.account_key)}">指纹自检</button>
-                <button class="btn btn-danger btn-sm" data-act="rotate" data-key="${escapeHtml(a.account_key)}">换指纹</button>
+                <button class="btn btn-secondary btn-sm btn-inline" data-act="idcheck" data-key="${escapeHtml(a.account_key)}" ${state.busy.checkingAccountKey || state.busy.scoringProxyId ? 'disabled' : ''}>
+                  ${isChecking ? '<span class="spinner-sm"></span>自检中…' : '指纹自检'}
+                </button>
+                <button class="btn btn-danger btn-sm" data-act="rotate" data-key="${escapeHtml(a.account_key)}" ${isChecking ? 'disabled' : ''}>换指纹</button>
               ` : ''}
             </div>
           </td>
@@ -215,15 +233,21 @@ async function handleAccountAction(act, cpaName, accountKey) {
     const acct = state.accounts.find((a) => a.cpa_name === cpaName);
     openBindModal(acct);
   } else if (act === 'idcheck') {
+    state.busy.checkingAccountKey = accountKey;
+    renderAccounts();
+    renderProxies();
     try {
       const res = await api(`/api/accounts/${encodeURIComponent(accountKey)}/identity-check`, { method: 'POST' });
       showToast('已启动无头指纹自检，请稍候…');
       const doneJob = await pollJobUntilDone(res.job.job_id);
-      await loadAccounts();
       const r = doneJob.result || {};
       showToast(`指纹自检完成：${r.status || 'done'}（WebRTC 泄漏：${r.webrtc_leak ? '是' : '否'}）`, r.status === 'fail');
     } catch (err) {
       showToast(err.message, true);
+    } finally {
+      state.busy.checkingAccountKey = null;
+      await loadAccounts();
+      renderProxies();
     }
   } else if (act === 'rotate') {
     if (!confirm('确认要安全轮换该账号的指纹并清空旧浏览器 Profile 吗？（下次登录需重新输入账号密码）')) return;
@@ -360,36 +384,50 @@ function openBindOrLoginModal(mode, acct = null) {
 async function loadProxies() {
   const data = await api('/api/proxies');
   state.proxies = data.proxies || [];
+  renderProxies();
+}
+
+function renderProxies() {
   const tbody = $('proxiesTbody');
   if (!state.proxies.length) {
-    tbody.innerHTML = `<tr><td colspan="6" class="muted">暂无代理。点击上方「批量导入端口段」一键生成 Clash 的 50 个端口，或直接粘贴 Clash YAML。</td></tr>`;
+    tbody.innerHTML = `<tr><td colspan="6" class="muted">暂无代理。点击上方「一键识别本机 Clash」或「批量导入端口段」。</td></tr>`;
     return;
   }
 
+  const anyBgBusy = Boolean(state.busy.scoringProxyId || state.busy.checkingAccountKey);
+
   tbody.innerHTML = state.proxies
     .map((p) => {
+      const isProbing = state.busy.probeAll || state.busy.probingIds.has(p.id);
+      const isScoring = state.busy.scoringProxyId === p.id;
       const probe = p.last_probe;
-      const probeHtml = !probe
+      const probeHtml = isProbing
+        ? '<span class="pill pill-info btn-inline"><span class="spinner-sm"></span>测活中…</span>'
+        : !probe
         ? '<span class="pill pill-muted">未测活</span>'
         : probe.ok
         ? `<div><strong>${escapeHtml(probe.exit_ip || '-')}</strong> <span class="pill pill-ok">${escapeHtml(probe.country || '?')}</span></div>
            <div class="muted" style="font-size:12px;">${escapeHtml(probe.asn || '')} · ${probe.latency_ms ?? '-'}ms</div>`
         : `<span class="pill pill-danger">不可用</span> <span class="muted" style="font-size:12px;">${escapeHtml(probe.error || '')}</span>`;
 
-      const openaiHtml = !probe
+      const openaiHtml = isProbing
+        ? '<span class="muted">…</span>'
+        : !probe
         ? '-'
         : probe.openai_ok
         ? '<span class="pill pill-ok">可达</span>'
         : '<span class="pill pill-danger">失败</span>';
 
       const sc = p.last_score;
-      let scoreHtml = `<button class="btn btn-secondary btn-sm" data-pact="score" data-id="${escapeHtml(p.id)}">测纯净度</button>`;
-      if (sc) {
+      let scoreHtml = `<button class="btn btn-secondary btn-sm btn-inline" data-pact="score" data-id="${escapeHtml(p.id)}" ${anyBgBusy ? 'disabled' : ''}>${isScoring ? '<span class="spinner-sm"></span>评分中…' : '测纯净度'}</button>`;
+      if (isScoring) {
+        scoreHtml = `<span class="pill pill-info btn-inline"><span class="spinner-sm"></span>浏览器测分中…</span>`;
+      } else if (sc) {
         if (sc.status === 'done' && sc.score != null) {
           const cls = sc.score >= 80 ? 'pill-ok' : sc.score >= 50 ? 'pill-warn' : 'pill-danger';
-          scoreHtml = `<span class="pill ${cls}">${sc.score} 分</span> <button class="btn btn-ghost btn-sm" data-pact="score" data-id="${escapeHtml(p.id)}">重测</button>`;
+          scoreHtml = `<span class="pill ${cls}">${sc.score} 分</span> <button class="btn btn-ghost btn-sm" data-pact="score" data-id="${escapeHtml(p.id)}" ${anyBgBusy ? 'disabled' : ''}>重测</button>`;
         } else {
-          scoreHtml = `<span class="pill pill-warn">${escapeHtml(sc.error_code || sc.status)}</span> <button class="btn btn-ghost btn-sm" data-pact="score" data-id="${escapeHtml(p.id)}">重测</button>`;
+          scoreHtml = `<span class="pill pill-warn">${escapeHtml(sc.error_code || sc.status)}</span> <button class="btn btn-ghost btn-sm" data-pact="score" data-id="${escapeHtml(p.id)}" ${anyBgBusy ? 'disabled' : ''}>重测</button>`;
         }
       }
 
@@ -412,7 +450,9 @@ async function loadProxies() {
           <td>${boundHtml}</td>
           <td>
             <div class="btn-row">
-              <button class="btn btn-secondary btn-sm" data-pact="probe" data-id="${escapeHtml(p.id)}">测活</button>
+              <button class="btn btn-secondary btn-sm btn-inline" data-pact="probe" data-id="${escapeHtml(p.id)}" ${isProbing ? 'disabled' : ''}>
+                ${isProbing ? '<span class="spinner-sm"></span>测活中' : '测活'}
+              </button>
               <button class="btn btn-secondary btn-sm" data-pact="edit" data-id="${escapeHtml(p.id)}">编辑</button>
               <button class="btn btn-danger btn-sm" data-pact="del" data-id="${escapeHtml(p.id)}">删除</button>
             </div>
@@ -430,16 +470,26 @@ async function handleProxyAction(act, proxyId) {
   const proxy = state.proxies.find((p) => p.id === proxyId);
   if (!proxy) return;
   if (act === 'probe') {
-    showToast(`正在测活 ${proxy.label}…`);
-    await api('/api/proxies/probe', { method: 'POST', body: { proxy_ids: [proxyId] } });
-    await loadProxies();
-    showToast(`${proxy.label} 测活完成`);
+    state.busy.probingIds.add(proxyId);
+    renderProxies();
+    try {
+      showToast(`正在测活 ${proxy.label}…`);
+      await api('/api/proxies/probe', { method: 'POST', body: { proxy_ids: [proxyId] } });
+      showToast(`${proxy.label} 测活完成`);
+    } catch (err) {
+      showToast(err.message, true);
+    } finally {
+      state.busy.probingIds.delete(proxyId);
+      await loadProxies();
+    }
   } else if (act === 'score') {
+    state.busy.scoringProxyId = proxyId;
+    renderProxies();
+    renderAccounts();
     try {
       const res = await api(`/api/proxies/${encodeURIComponent(proxyId)}/score`, { method: 'POST' });
-      showToast(`已启动 ${proxy.label} IP 纯净度评分（无头浏览器检测约需 10-40 秒）…`);
+      showToast(`已启动 ${proxy.label} IP 纯净度评分（约需 10-40 秒）…`);
       const job = await pollJobUntilDone(res.job.job_id);
-      await loadProxies();
       const r = job.result || {};
       if (r.score != null) {
         showToast(`${proxy.label} 纯净度评分：${r.score} 分`);
@@ -448,6 +498,10 @@ async function handleProxyAction(act, proxyId) {
       }
     } catch (err) {
       showToast(err.message, true);
+    } finally {
+      state.busy.scoringProxyId = null;
+      await loadProxies();
+      renderAccounts();
     }
   } else if (act === 'edit') {
     openProxyEditModal(proxy);
@@ -692,15 +746,99 @@ function openProxyEditModal(proxy = null) {
 }
 
 // ---- Login Workspace & noVNC ----
+function setOverlayLoading(title, activeStep = 1) {
+  const overlay = $('vncOverlay');
+  if (!overlay) return;
+  const steps = [
+    '1. 向 CPA 申请隔离代理 OAuth 会话',
+    '2. 启动 Xvfb 虚拟显示与 Camoucat 指纹内核',
+    '3. 建立 noVNC 实时浏览器画面流',
+  ];
+  overlay.innerHTML = `
+    <div class="spinner-lg"></div>
+    <div style="font-size:15px;font-weight:600;">${escapeHtml(title)}</div>
+    <ul class="launch-steps">
+      ${steps
+        .map((txt, idx) => {
+          const stepNum = idx + 1;
+          const cls = stepNum < activeStep ? 'done' : stepNum === activeStep ? 'active' : '';
+          const icon = stepNum < activeStep ? '✓' : stepNum === activeStep ? '●' : '○';
+          return `<li class="${cls}">${icon} ${escapeHtml(txt)}</li>`;
+        })
+        .join('')}
+    </ul>`;
+  overlay.classList.remove('hidden');
+}
+
+function setOverlayMessage(msg) {
+  const overlay = $('vncOverlay');
+  if (!overlay) return;
+  overlay.innerHTML = `<div>${escapeHtml(msg)}</div>`;
+  overlay.classList.remove('hidden');
+}
+
+function applyVncZoom() {
+  const stage = $('vncContainer');
+  const viewport = $('vncViewport');
+  const modeBtn = $('wsZoomModeBtn');
+  if (!stage || !viewport || !modeBtn) return;
+
+  if (state.zoomMode === 'fit') {
+    stage.classList.add('mode-fit');
+    stage.classList.remove('mode-zoom');
+    viewport.style.zoom = '';
+    viewport.style.transform = '';
+    modeBtn.textContent = '铺满';
+    if (state.rfb) state.rfb.scaleViewport = true;
+  } else {
+    stage.classList.remove('mode-fit');
+    stage.classList.add('mode-zoom');
+    const factor = state.zoomPct / 100;
+    if ('zoom' in viewport.style) {
+      viewport.style.zoom = String(factor);
+      viewport.style.transform = '';
+    } else {
+      viewport.style.transform = `scale(${factor})`;
+    }
+    modeBtn.textContent = `${state.zoomPct}%`;
+    if (state.rfb) state.rfb.scaleViewport = false;
+  }
+}
+
+function adjustZoom(deltaPct) {
+  if (state.zoomMode === 'fit') {
+    state.zoomMode = 'manual';
+    state.zoomPct = Math.max(50, Math.min(250, 100 + deltaPct));
+  } else {
+    state.zoomPct = Math.max(50, Math.min(250, state.zoomPct + deltaPct));
+  }
+  applyVncZoom();
+}
+
 async function startLoginFlow(payload) {
+  const proxyObj = state.proxies.find((p) => p.id === payload.proxy_id);
+  state.launching = {
+    mode: payload.mode,
+    cpaName: payload.cpa_name || null,
+    proxyLabel: proxyObj ? proxyObj.label : payload.proxy_id,
+    error: null,
+  };
+  switchTab('workspace');
+  renderWorkspace();
+  setOverlayLoading('正在启动隔离浏览器与虚拟显示…', 2);
+
   try {
-    showToast('正在初始化隔离浏览器与虚拟显示…');
     const res = await api('/api/login/start', { method: 'POST', body: payload });
+    state.launching = null;
     state.activeSession = res.session;
-    switchTab('workspace');
     renderWorkspace();
     startSessionPolling();
   } catch (err) {
+    state.launching = {
+      ...state.launching,
+      error: err.message,
+    };
+    renderWorkspace();
     showToast(err.message, true);
   }
 }
@@ -718,26 +856,26 @@ function connectVnc(session) {
   if (state.connectedSessionId === session.session_id && state.rfb) return;
   disconnectVnc();
 
-  const stage = $('vncContainer');
+  const viewport = $('vncViewport');
   const overlay = $('vncOverlay');
-  overlay.textContent = '正在建立 noVNC 画面连接…';
-  overlay.classList.remove('hidden');
+  viewport.innerHTML = '';
+  setOverlayLoading('正在连接 noVNC 浏览器画面…', 3);
 
   const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
   const wsUrl = `${proto}//${location.host}/ws/vnc/${encodeURIComponent(session.session_id)}?token=${encodeURIComponent(session.vnc_ws_token)}`;
 
-  const rfb = new RFB(stage, wsUrl, { wsProtocols: ['binary'] });
-  rfb.scaleViewport = state.scaleViewport;
+  const rfb = new RFB(viewport, wsUrl, { wsProtocols: ['binary'] });
+  rfb.scaleViewport = state.zoomMode === 'fit';
   rfb.resizeSession = false;
   rfb.background = '#020617';
 
   rfb.addEventListener('connect', () => {
     overlay.classList.add('hidden');
+    applyVncZoom();
   });
   rfb.addEventListener('disconnect', (ev) => {
     if (state.activeSession && ['awaiting_login', 'starting'].includes(state.activeSession.status)) {
-      overlay.textContent = ev.detail?.clean ? 'noVNC 连接已断开，点击右上角「重连画面」恢复' : 'noVNC 连接中断，可点击「重连画面」';
-      overlay.classList.remove('hidden');
+      setOverlayMessage(ev.detail?.clean ? 'noVNC 连接已断开，点击右上角「重连」恢复' : 'noVNC 连接中断，可点击「重连」恢复');
     }
     state.connectedSessionId = null;
     state.rfb = null;
@@ -745,6 +883,7 @@ function connectVnc(session) {
 
   state.rfb = rfb;
   state.connectedSessionId = session.session_id;
+  applyVncZoom();
 }
 
 function isSessionInteractive(s) {
@@ -862,10 +1001,31 @@ async function copyTextWithFallback(text) {
 
 function renderWorkspace() {
   const s = state.activeSession;
+  const launching = state.launching;
   const activeStatuses = ['starting', 'awaiting_login', 'callback_captured', 'exchanging', 'reconciling', 'conflict'];
-  const isActive = Boolean(s && activeStatuses.includes(s.status));
+  const isActive = Boolean((s && activeStatuses.includes(s.status)) || (launching && !launching.error));
   $('activeSessionDot').classList.toggle('hidden', !isActive);
   updateSidebarControls();
+
+  if (launching) {
+    $('workspaceEmpty').classList.add('hidden');
+    $('workspaceActive').classList.remove('hidden');
+    const badge = $('wsStatusBadge');
+    badge.textContent = launching.error ? '启动失败' : '启动中';
+    badge.className = `pill ${launching.error ? 'pill-danger' : 'pill-info'}`;
+    $('wsSessionMeta').textContent = `模式：${launching.mode === 'relogin' ? `定向续登 (${launching.cpaName})` : '新增干净登录'} · 出口：${launching.proxyLabel}`;
+    $('wsConflictBox').classList.add('hidden');
+    $('wsPageTabs').innerHTML = '';
+    const errBox = $('wsErrorBox');
+    if (launching.error) {
+      errBox.textContent = launching.error;
+      errBox.classList.remove('hidden');
+      setOverlayMessage(`启动失败：${launching.error}`);
+    } else {
+      errBox.classList.add('hidden');
+    }
+    return;
+  }
 
   if (!s) {
     $('workspaceEmpty').classList.remove('hidden');
@@ -932,8 +1092,7 @@ function renderWorkspace() {
     connectVnc(s);
   } else if (['done', 'error', 'cancelled', 'conflict'].includes(s.status)) {
     disconnectVnc();
-    $('vncOverlay').textContent = label;
-    $('vncOverlay').classList.remove('hidden');
+    setOverlayMessage(label);
   }
 }
 
@@ -1070,13 +1229,23 @@ function bindEvents() {
   $('workspaceStartBtn').addEventListener('click', () => openBindOrLoginModal('new'));
 
   $('probeAllBtn').addEventListener('click', async () => {
+    if (state.busy.probeAll) return;
+    const btn = $('probeAllBtn');
+    state.busy.probeAll = true;
+    btn.disabled = true;
+    btn.innerHTML = '<span class="spinner-sm"></span> 全量测活中…';
+    renderProxies();
     showToast('正在批量测活所有 Clash 端口…');
     try {
       const res = await api('/api/proxies/probe', { method: 'POST', body: {} });
-      await loadProxies();
       showToast(`批量测活完成，共探测 ${res.probed_count} 条`);
     } catch (err) {
       showToast(err.message, true);
+    } finally {
+      state.busy.probeAll = false;
+      btn.disabled = false;
+      btn.textContent = '全量测活';
+      await loadProxies();
     }
   });
   $('discoverClashBtn').addEventListener('click', openDiscoverClashModal);
@@ -1084,13 +1253,26 @@ function bindEvents() {
   $('openYamlImportBtn').addEventListener('click', openYamlImportModal);
   $('openAddProxyBtn').addEventListener('click', () => openProxyEditModal(null));
 
-  $('wsScaleToggleBtn').addEventListener('click', () => {
-    state.scaleViewport = !state.scaleViewport;
-    $('wsScaleToggleBtn').textContent = state.scaleViewport ? '缩放: 自适应' : '缩放: 1:1';
-    if (state.rfb) {
-      state.rfb.scaleViewport = state.scaleViewport;
+  $('wsZoomOutBtn').addEventListener('click', () => adjustZoom(-10));
+  $('wsZoomInBtn').addEventListener('click', () => adjustZoom(10));
+  $('wsZoomModeBtn').addEventListener('click', () => {
+    if (state.zoomMode === 'fit') {
+      state.zoomMode = 'manual';
+      state.zoomPct = 100;
+    } else {
+      state.zoomMode = 'fit';
     }
+    applyVncZoom();
   });
+  $('vncContainer').addEventListener(
+    'wheel',
+    (e) => {
+      if (!(e.ctrlKey || e.metaKey)) return;
+      e.preventDefault();
+      adjustZoom(e.deltaY < 0 ? 10 : -10);
+    },
+    { passive: false }
+  );
 
   $('wsFullscreenBtn').addEventListener('click', () => {
     const stage = $('vncContainer');
@@ -1107,6 +1289,11 @@ function bindEvents() {
   });
 
   $('wsCancelBtn').addEventListener('click', async () => {
+    if (state.launching && !state.activeSession) {
+      state.launching = null;
+      renderWorkspace();
+      return;
+    }
     if (!state.activeSession) return;
     const res = await api(`/api/login/${encodeURIComponent(state.activeSession.session_id)}/cancel`, { method: 'POST' });
     state.activeSession = res.session;
@@ -1217,11 +1404,20 @@ function bindEvents() {
 
   $('refreshHealthBtn').addEventListener('click', () => loadHealthAndSettings().then(() => showToast('环境状态已刷新')));
   $('testCpaBtn').addEventListener('click', async () => {
+    if (state.busy.testingCpa) return;
+    const btn = $('testCpaBtn');
+    state.busy.testingCpa = true;
+    btn.disabled = true;
+    btn.innerHTML = '<span class="spinner-sm"></span> 测试中…';
     try {
       const res = await api('/api/settings/test-cpa', { method: 'POST' });
       showToast(`CPA 连接正常！当前共 ${res.codex_count} 个 Codex 凭据`);
     } catch (err) {
       showToast(err.message, true);
+    } finally {
+      state.busy.testingCpa = false;
+      btn.disabled = false;
+      btn.textContent = '测试 CPA 连接';
     }
   });
 
