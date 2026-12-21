@@ -51,12 +51,7 @@ func parseConfigYAML(raw []byte) pluginConfig {
 		}
 		key := strings.TrimSpace(trimmed[:idx])
 		val := strings.TrimSpace(trimmed[idx+1:])
-		// Strip trailing inline comment when not wrapped in quotes
-		if len(val) > 0 && val[0] != '"' && val[0] != '\'' {
-			if cIdx := strings.Index(val, " #"); cIdx >= 0 {
-				val = strings.TrimSpace(val[:cIdx])
-			}
-		}
+		val = stripInlineYAMLComment(val)
 		val = stripYAMLQuotes(val)
 		switch key {
 		case "sidecar_url":
@@ -72,6 +67,45 @@ func parseConfigYAML(raw []byte) pluginConfig {
 		}
 	}
 	return cfg
+}
+
+func stripInlineYAMLComment(val string) string {
+	if val == "" {
+		return val
+	}
+	if val[0] == '"' {
+		escaped := false
+		for i := 1; i < len(val); i++ {
+			if escaped {
+				escaped = false
+				continue
+			}
+			if val[i] == '\\' {
+				escaped = true
+				continue
+			}
+			if val[i] == '"' {
+				return strings.TrimSpace(val[:i+1])
+			}
+		}
+		return val
+	}
+	if val[0] == '\'' {
+		for i := 1; i < len(val); i++ {
+			if val[i] == '\'' {
+				if i+1 < len(val) && val[i+1] == '\'' {
+					i++
+					continue
+				}
+				return strings.TrimSpace(val[:i+1])
+			}
+		}
+		return val
+	}
+	if cIdx := strings.Index(val, " #"); cIdx >= 0 {
+		return strings.TrimSpace(val[:cIdx])
+	}
+	return val
 }
 
 func stripYAMLQuotes(val string) string {

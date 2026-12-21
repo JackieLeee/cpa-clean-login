@@ -25,6 +25,16 @@ menu_title: "Clean Login 控制台" # inline comment
 	if got := cfg.effectiveHealthURL(); got != "http://127.0.0.1:8320/api/auth/status" {
 		t.Fatalf("unexpected effectiveHealthURL: %q", got)
 	}
+
+	// Preserve '#' inside quoted values while still stripping trailing comments
+	quotedHash := parseConfigYAML([]byte(`menu_title: "Clean #1 Login" # trailing`))
+	if quotedHash.MenuTitle != "Clean #1 Login" {
+		t.Fatalf("unexpected quoted hash menu_title: %q", quotedHash.MenuTitle)
+	}
+	singleQuoted := parseConfigYAML([]byte(`menu_title: 'Clean #2' # trailing`))
+	if singleQuoted.MenuTitle != "Clean #2" {
+		t.Fatalf("unexpected single-quoted menu_title: %q", singleQuoted.MenuTitle)
+	}
 }
 
 func TestRenderEmbedHTML(t *testing.T) {
