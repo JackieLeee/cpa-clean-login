@@ -100,6 +100,23 @@
           <div id="guardLogsDisabledHint" class="alert alert-warn hidden" style="margin:10px 0 0;padding:8px 12px;font-size:12px;">
             <span>检测到 CPA 未开启文件日志（<code>logging-to-file: false</code>），当前仅通过凭据状态兜底识别 529。建议在 CPA <code>config.yaml</code> 中开启 <code>observability.logs.logging-to-file: true</code> 与 <code>routing.strategy: "weighted-round-robin"</code> 并重启 CPA。</span>
           </div>
+          <div class="guard-divider"></div>
+          <div class="guard-head" id="healthEngineBar">
+            <div class="guard-info">
+              <label class="toggle-wrap" for="healthEnabledToggle">
+                <input id="healthEnabledToggle" type="checkbox" class="toggle-input">
+                <span class="toggle-track"><span class="toggle-thumb"></span></span>
+                <strong class="guard-title">健康巡检引擎</strong>
+              </label>
+              <span id="healthStatusBadge" class="pill pill-muted">未开启</span>
+              <span id="healthSummaryText" class="muted guard-summary">整合 gpt-6.3-astra 音频探针 + 糖果 1+2 复测 + ntfy/Bark 告警（可替代 crontab）。</span>
+            </div>
+            <div class="btn-row" style="flex-shrink:0;">
+              <button id="healthAudioBtn" class="btn btn-secondary btn-sm btn-inline" type="button">仅测音频</button>
+              <button id="healthRunBtn" class="btn btn-secondary btn-sm btn-inline" type="button">立即巡检</button>
+              <button id="healthConfigBtn" class="btn btn-ghost btn-sm" type="button">巡检与通知</button>
+            </div>
+          </div>
         </div>
 
         <div class="accounts-toolbar">
@@ -107,6 +124,7 @@
             <button type="button" class="filter-pill active" data-filter="all">全部 <span id="fcAll">0</span></button>
             <button type="button" class="filter-pill" data-filter="relogin">需续登 <span id="fcRelogin">0</span></button>
             <button type="button" class="filter-pill" data-filter="degraded">529/降权 <span id="fcDegraded">0</span></button>
+            <button type="button" class="filter-pill" data-filter="health_bad">降智/无音频 <span id="fcHealthBad">0</span></button>
             <button type="button" class="filter-pill" data-filter="drift">代理漂移 <span id="fcDrift">0</span></button>
             <button type="button" class="filter-pill" data-filter="fp_warn">指纹异常 <span id="fcFpWarn">0</span></button>
             <button type="button" class="filter-pill" data-filter="unchecked">未自检 <span id="fcUnchecked">0</span></button>

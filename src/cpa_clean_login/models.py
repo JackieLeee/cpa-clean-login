@@ -347,7 +347,7 @@ class RotateFingerprintRequest(BaseModel):
     confirm: bool = False
 
 
-LoginMode = Literal["new", "relogin"]
+LoginMode = Literal["new", "relogin", "siwc_bind"]
 LoginStatus = Literal[
     "starting",
     "awaiting_login",
@@ -386,6 +386,7 @@ class LoginSessionState(BaseModel):
     result_account_key: str | None = None
     result_cpa_name: str | None = None
     conflict_existing_key: str | None = None
+    siwc_status: str | None = None
     created_at: str = Field(default_factory=utc_now_iso)
     updated_at: str = Field(default_factory=utc_now_iso)
 
@@ -590,3 +591,121 @@ class VaultPatchRequest(BaseModel):
 class EmailCodeFetchRequest(BaseModel):
     url: str = Field(min_length=8, max_length=4096)
     proxy_id: str | None = None
+
+
+# ---- Unified Health & Inspection Engine (Candy Eval + Audio Probe + Notifications) ----
+
+AudioProbeStatus = Literal["ok", "unavailable", "error"]
+HealthVerdict = Literal["healthy", "degraded", "unknown", "free_skipped"]
+
+
+class NotificationConfig(BaseModel):
+    """Outbound alert settings (ntfy & Bark)."""
+
+    ntfy_server: str = "https://ntfy.sh"
+    ntfy_topic: str = ""
+    ntfy_username: str = ""
+    ntfy_password: str = ""
+    bark_url: str = ""
+
+
+class NotificationConfigUpdate(BaseModel):
+    ntfy_server: str | None = None
+    ntfy_topic: str | None = None
+    ntfy_username: str | None = None
+    ntfy_password: str | None = None
+    clear_ntfy_password: bool = False
+    bark_url: str | None = None
+    clear_bark_url: bool = False
+
+
+class HealthEnginePolicy(BaseModel):
+    """Unified policy for scheduled candy eval + input_audio probe + priority routing."""
+
+    enabled: bool = False
+    interval_minutes: int = Field(default=180, ge=10, le=1440)
+    model: str = "gpt-6.3-astra"
+    effort: Literal["none", "low", "medium", "high", "xhigh", "max"] = "low"
+    skip_free: bool = True
+    enable_audio_probe: bool = True
+    enable_candy_eval: bool = True
+    audio_probe_url: str = "https://chatgpt.com/backend-api/codex/responses"
+    audio_probe_concurrency: int = Field(default=3, ge=1, le=10)
+    candy_recovery_delay_sec: int = Field(default=240, ge=0, le=1800)
+    candy_max_wait_minutes: int = Field(default=30, ge=2, le=120)
+    adjust_priority: bool = True
+    normal_priority: int = Field(default=100, ge=-1000, le=100000)
+    normal_weight: int = Field(default=10, ge=0, le=1000000)
+    degraded_priority: int = Field(default=0, ge=-1000, le=100000)
+    degraded_weight: int = Field(default=0, ge=0, le=1000000)
+    sync_weight: bool = True
+    clear_affinity_on_degrade: bool = True
+    include_patterns: list[str] = Field(default_factory=list)
+    exclude_patterns: list[str] = Field(default_factory=list)
+    notifications: NotificationConfig = Field(default_factory=NotificationConfig)
+
+
+class HealthEnginePolicyUpdate(BaseModel):
+    enabled: bool | None = None
+    interval_minutes: int | None = Field(default=None, ge=10, le=1440)
+    model: str | None = None
+    effort: Literal["none", "low", "medium", "high", "xhigh", "max"] | None = None
+    skip_free: bool | None = None
+    enable_audio_probe: bool | None = None
+    enable_candy_eval: bool | None = None
+    audio_probe_url: str | None = None
+    audio_probe_concurrency: int | None = Field(default=None, ge=1, le=10)
+    candy_recovery_delay_sec: int | None = Field(default=None, ge=0, le=1800)
+    candy_max_wait_minutes: int | None = Field(default=None, ge=2, le=120)
+    adjust_priority: bool | None = None
+    normal_priority: int | None = Field(default=None, ge=-1000, le=100000)
+    normal_weight: int | None = Field(default=None, ge=0, le=1000000)
+    degraded_priority: int | None = Field(default=None, ge=-1000, le=100000)
+    degraded_weight: int | None = Field(default=None, ge=0, le=1000000)
+    sync_weight: bool | None = None
+    clear_affinity_on_degrade: bool | None = None
+    include_patterns: list[str] | None = None
+    exclude_patterns: list[str] | None = None
+    notifications: NotificationConfigUpdate | None = None
+
+
+class AccountHealthRecord(BaseModel):
+    """Per-account latest audio probe and candy eval verdict."""
+
+    cpa_name: str
+    audio_status: AudioProbeStatus | None = None
+    audio_http_status: int | None = None
+    audio_message: str | None = None
+    audio_checked_at: str | None = None
+    candy_status: Literal["pass", "degraded", "inconclusive"] | None = None
+    candy_message: str | None = None
+    candy_checked_at: str | None = None
+    health_verdict: HealthVerdict = "unknown"
+    last_transition_at: str | None = None
+
+
+class HealthEngineEvent(BaseModel):
+    timestamp: str = Field(default_factory=utc_now_iso)
+    cpa_name: str | None = None
+    kind: Literal["audio_ok", "audio_unavailable", "candy_pass", "candy_degraded", "adjusted", "recovered", "run", "notify", "error"]
+    message: str
+
+
+class HealthEngineState(BaseModel):
+    policy: HealthEnginePolicy = Field(default_factory=HealthEnginePolicy)
+    last_run_at: str | None = None
+    last_run_summary: str | None = None
+    last_error: str | None = None
+    candy_plugin_available: bool | None = None
+    accounts: dict[str, AccountHealthRecord] = Field(default_factory=dict)
+    recent_events: list[HealthEngineEvent] = Field(default_factory=list)
+
+
+class HealthRunRequest(BaseModel):
+    cpa_names: list[str] | None = None
+    mode: Literal["full", "audio_only", "candy_only"] = "full"
+
+
+class NotificationTestRequest(BaseModel):
+    title: str = "CPA Clean Login 测试通知"
+    message: str = "如果你收到这条消息，说明 ntfy / Bark 通知配置正常。"

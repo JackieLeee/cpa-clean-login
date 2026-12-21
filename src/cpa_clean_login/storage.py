@@ -13,7 +13,15 @@ from pathlib import Path
 from typing import Any
 
 from .config import apply_env_overrides, resolve_data_dir
-from .models import AccountRecord, AppConfig, PriorityGuardState, ProxyEntry, SavedAccountCredential, utc_now_iso
+from .models import (
+    AccountRecord,
+    AppConfig,
+    HealthEngineState,
+    PriorityGuardState,
+    ProxyEntry,
+    SavedAccountCredential,
+    utc_now_iso,
+)
 
 
 def ensure_dir(path: Path, mode: int = 0o700) -> Path:
@@ -70,6 +78,7 @@ class StateStore:
         self.config_path = self.data_dir / "config.json"
         self.proxies_path = self.data_dir / "proxies.json"
         self.priority_guard_path = self.data_dir / "priority_guard.json"
+        self.health_engine_path = self.data_dir / "health_engine.json"
         self.vault_path = self.data_dir / "account_vault.json"
         self._lock = asyncio.Lock()
         self._admin_token_generated_on_boot: str | None = None
@@ -292,6 +301,19 @@ class StateStore:
     async def save_priority_guard_state(self, state: PriorityGuardState) -> PriorityGuardState:
         async with self._lock:
             atomic_write_json(self.priority_guard_path, state.model_dump(mode="json"))
+            return state
+
+    # ---- Unified Health & Inspection Engine ----
+
+    def get_health_engine_state(self) -> HealthEngineState:
+        raw = read_json_if_exists(self.health_engine_path)
+        if not raw:
+            return HealthEngineState()
+        return HealthEngineState.model_validate(raw)
+
+    async def save_health_engine_state(self, state: HealthEngineState) -> HealthEngineState:
+        async with self._lock:
+            atomic_write_json(self.health_engine_path, state.model_dump(mode="json"), mode=0o600)
             return state
 
     # ---- Account Credential Vault ----

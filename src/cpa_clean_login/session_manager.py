@@ -15,6 +15,7 @@ from typing import Any, Callable
 from .browser_adapter import check_environment
 from .cpa_client import CPAClient, CPAClientError, diff_new_credential
 from .identity import generate_pinned_identity, summarize_identity
+from .inspection_engine import HealthEngineService
 from .models import (
     AccountBindRequest,
     AccountRecord,
@@ -66,6 +67,7 @@ class SessionManager:
         identity_generator: Callable[..., dict[str, Any]] | None = None,
         worker_command: list[str] | None = None,
         priority_guard: PriorityGuardService | None = None,
+        health_engine: HealthEngineService | None = None,
         enable_prewarm: bool | None = None,
         auto_probe_enabled: bool = True,
     ) -> None:
@@ -91,6 +93,7 @@ class SessionManager:
         self._standby_task: asyncio.Task[None] | None = None
         self._shutting_down: bool = False
         self.priority_guard = priority_guard or PriorityGuardService(store, self.get_cpa_client)
+        self.health_engine = health_engine or HealthEngineService(store, self.get_cpa_client)
 
     def get_cpa_client(self) -> CPAClient:
         cfg = self.store.get_config()
@@ -351,6 +354,7 @@ class SessionManager:
             cpa_error = str(exc)
 
         guard_metrics = self.priority_guard.get_account_metrics_map()
+        health_map = self.health_engine.get_account_health_map()
         merged: list[dict[str, Any]] = []
         seen_cpa_names: set[str] = set()
         protected_name = self._active_login_target_cpa_name()
@@ -378,6 +382,7 @@ class SessionManager:
             if rec is not None:
                 identity_summary = summarize_identity(self.store.get_identity(rec.account_key))
             gm = guard_metrics.get(cpa_name, {})
+            hm = health_map.get(cpa_name, {})
             email_val = cred.get("email") or (rec.email if rec else None)
 
             merged.append(
@@ -397,6 +402,14 @@ class SessionManager:
                     "hits_529_24h": gm.get("hits_24h", 0),
                     "last_529_at": gm.get("last_hit_at"),
                     "routing_locked": gm.get("locked", False),
+                    "audio_status": hm.get("audio_status"),
+                    "audio_http_status": hm.get("audio_http_status"),
+                    "audio_message": hm.get("audio_message"),
+                    "audio_checked_at": hm.get("audio_checked_at"),
+                    "candy_status": hm.get("candy_status"),
+                    "candy_message": hm.get("candy_message"),
+                    "candy_checked_at": hm.get("candy_checked_at"),
+                    "health_verdict": hm.get("health_verdict", "unknown"),
                     "disabled": cred.get("disabled", False),
                     "unavailable": cred.get("unavailable", False),
                     "requires_sign_in": cred.get("requires_sign_in", False),
@@ -424,6 +437,7 @@ class SessionManager:
                     continue
             bound_proxy = proxy_by_id.get(rec.proxy_id) if rec.proxy_id else None
             gm = guard_metrics.get(rec.cpa_name, {})
+            hm = health_map.get(rec.cpa_name, {})
             merged.append(
                 {
                     "cpa_name": rec.cpa_name,
@@ -441,6 +455,14 @@ class SessionManager:
                     "hits_529_24h": gm.get("hits_24h", 0),
                     "last_529_at": gm.get("last_hit_at"),
                     "routing_locked": gm.get("locked", False),
+                    "audio_status": hm.get("audio_status"),
+                    "audio_http_status": hm.get("audio_http_status"),
+                    "audio_message": hm.get("audio_message"),
+                    "audio_checked_at": hm.get("audio_checked_at"),
+                    "candy_status": hm.get("candy_status"),
+                    "candy_message": hm.get("candy_message"),
+                    "candy_checked_at": hm.get("candy_checked_at"),
+                    "health_verdict": hm.get("health_verdict", "unknown"),
                     "disabled": False,
                     "unavailable": False,
                     "requires_sign_in": False,
@@ -468,6 +490,7 @@ class SessionManager:
                 "drift": sum(1 for a in merged if a["proxy_drift"]),
                 "requires_sign_in": sum(1 for a in merged if a["requires_sign_in"]),
                 "degraded_529": sum(1 for a in merged if a["hits_529_window"] > 0),
+                "health_degraded": sum(1 for a in merged if a.get("health_verdict") == "degraded" or a.get("audio_status") == "unavailable"),
                 "missing_in_cpa": sum(1 for a in merged if a["missing_in_cpa"]),
                 "auto_pruned": auto_pruned_count,
             },
@@ -660,9 +683,10 @@ class SessionManager:
 
             target_rec: AccountRecord | None = None
             resolved_proxy_id = proxy_id
-            if mode == "relogin":
+            if mode in ("relogin", "siwc_bind"):
                 if not cpa_name:
-                    raise SessionError("cpa_name is required for targeted re-login", status_code=400)
+                    label = "SIWC bind" if mode == "siwc_bind" else "targeted re-login"
+                    raise SessionError(f"cpa_name is required for {label}", status_code=400)
                 cred = next((c for c in cpa_creds if c["name"] == cpa_name), None)
                 if not cred:
                     raise SessionError(f"CPA credential {cpa_name!r} not found", status_code=404, code="cpa_account_not_found")
@@ -685,7 +709,7 @@ class SessionManager:
 
             occupancy = compute_proxy_occupancy(self.store.list_proxies(), self.store.list_accounts(), cpa_creds)
             occupants = [
-                o for o in occupancy.get(proxy.id, []) if not (mode == "relogin" and o["cpa_name"] == cpa_name)
+                o for o in occupancy.get(proxy.id, []) if not (mode in ("relogin", "siwc_bind") and o["cpa_name"] == cpa_name)
             ]
             if occupants and not force_shared_proxy:
                 raise SessionError(
@@ -698,7 +722,7 @@ class SessionManager:
             target_os: OsFamily = os_family or (target_rec.os_family if target_rec else cfg.default_os)
 
             # Prepare identity + profile dir BEFORE starting OAuth / worker
-            if mode == "relogin" and target_rec is not None:
+            if mode in ("relogin", "siwc_bind") and target_rec is not None:
                 identity = self.store.get_identity(target_rec.account_key)
                 if identity is None:
                     identity = self._identity_generator(
@@ -718,10 +742,14 @@ class SessionManager:
             raw_proxy_url = proxy.build_url(redact=False)
 
             try:
-                oauth_res = await cpa.start_codex_oauth(
-                    proxy_url=raw_proxy_url,
-                    target_name=cpa_name if mode == "relogin" else None,
-                )
+                if mode == "siwc_bind":
+                    assert cpa_name is not None
+                    oauth_res = await cpa.start_siwc_bind(name=cpa_name)
+                else:
+                    oauth_res = await cpa.start_codex_oauth(
+                        proxy_url=raw_proxy_url,
+                        target_name=cpa_name if mode == "relogin" else None,
+                    )
             except CPAClientError as exc:
                 if mode == "new" or target_rec is None:
                     await self.store.cleanup_staging(session_id)
@@ -734,7 +762,7 @@ class SessionManager:
                 status="starting",
                 provider="codex",
                 proxy_id=proxy.id,
-                target_cpa_name=cpa_name if mode == "relogin" else None,
+                target_cpa_name=cpa_name if mode in ("relogin", "siwc_bind") else None,
                 oauth_state=oauth_res["state"],
                 vnc_ws_token=ws_token,
                 os_family=target_os,
@@ -1025,7 +1053,22 @@ class SessionManager:
                 rt.state.updated_at = utc_now_iso()
                 after_creds = await cpa.list_codex_credentials(include_proxy_url=True)
 
-                if rt.state.mode == "relogin":
+                if rt.state.mode == "siwc_bind":
+                    target_name = rt.state.target_cpa_name
+                    assert target_name is not None
+                    existing_rec = self.store.find_account_by_cpa_name(target_name)
+                    if existing_rec is None:
+                        await self.store.cleanup_staging(session_id)
+                    try:
+                        siwc_info = await cpa.get_siwc_status(target_name)
+                        rt.state.siwc_status = str(siwc_info.get("status") or siwc_info.get("siwc_status") or "valid")
+                    except Exception:
+                        rt.state.siwc_status = "unknown"
+                    rt.state.result_account_key = existing_rec.account_key if existing_rec else None
+                    rt.state.result_cpa_name = target_name
+                    rt.state.status = "done"
+                    rt.state.updated_at = utc_now_iso()
+                elif rt.state.mode == "relogin":
                     target_name = rt.state.target_cpa_name
                     assert target_name is not None
                     cred = next((c for c in after_creds if c["name"] == target_name), None)

@@ -12,6 +12,8 @@ const state = {
   lastEmailCode: '',
   settings: null,
   priorityGuard: null,
+  healthEngine: null,
+  healthPollTimer: null,
   activeSession: null,
   launching: null,
   rfb: null,
@@ -46,6 +48,8 @@ const state = {
     checkingAccountKey: null,
     testingCpa: false,
     pollingGuard: false,
+    runningHealth: false,
+    probingAudioName: null,
     rotatingWorkspaceFp: false,
     fetchingEmailCode: false,
   },
@@ -164,10 +168,15 @@ function isDegradedAccount(a) {
   return Boolean((a.hits_529_window ?? 0) > 0 || (a.cpa_priority !== null && a.cpa_priority !== undefined && a.cpa_priority < 100 && a.cpa_priority > 0));
 }
 
+function isHealthBadAccount(a) {
+  return Boolean(a.audio_status === 'unavailable' || a.candy_status === 'degraded' || a.health_verdict === 'degraded');
+}
+
 function accountMatchesFilter(a, filter) {
   if (filter === 'all') return true;
   if (filter === 'relogin') return Boolean(a.requires_sign_in);
   if (filter === 'degraded') return isDegradedAccount(a);
+  if (filter === 'health_bad') return isHealthBadAccount(a);
   if (filter === 'drift') return Boolean(a.proxy_drift);
   if (filter === 'fp_warn') return isFpWarnAccount(a);
   if (filter === 'unchecked') return Boolean(a.isolated && !a.last_identity_check && !a.missing_in_cpa);
@@ -202,17 +211,23 @@ function getFilteredSortedAccounts() {
 
 // ---- Render Accounts & 529 Priority Guard ----
 async function loadAccounts() {
-  const [data, guardData] = await Promise.all([
+  const [data, guardData, healthData] = await Promise.all([
     api('/api/accounts'),
     api('/api/priority-guard').catch(() => null),
+    api('/api/health-engine').catch(() => null),
   ]);
   state.accounts = data.accounts || [];
   if (guardData) {
     state.priorityGuard = guardData;
   }
+  if (healthData) {
+    state.healthEngine = healthData;
+    if (healthData.running) scheduleHealthPolling();
+  }
   const stats = data.stats || {};
   const fpWarnCount = state.accounts.filter(isFpWarnAccount).length;
   const degradedCount = state.accounts.filter(isDegradedAccount).length;
+  const healthBadCount = state.accounts.filter(isHealthBadAccount).length;
   const uncheckedCount = state.accounts.filter((a) => accountMatchesFilter(a, 'unchecked')).length;
   const missingCount = stats.missing_in_cpa ?? state.accounts.filter((a) => a.missing_in_cpa).length;
 
@@ -226,6 +241,7 @@ async function loadAccounts() {
   setCount('fcAll', state.accounts.length);
   setCount('fcRelogin', stats.requires_sign_in ?? state.accounts.filter((a) => a.requires_sign_in).length);
   setCount('fcDegraded', degradedCount);
+  setCount('fcHealthBad', healthBadCount);
   setCount('fcDrift', stats.drift ?? state.accounts.filter((a) => a.proxy_drift).length);
   setCount('fcFpWarn', fpWarnCount);
   setCount('fcUnchecked', uncheckedCount);
@@ -246,6 +262,7 @@ async function loadAccounts() {
   }
 
   renderPriorityGuard();
+  renderHealthEngine();
   renderAccounts();
   if (state.drawer.cpaName) {
     if (state.accounts.some((a) => a.cpa_name === state.drawer.cpaName)) {
@@ -304,6 +321,76 @@ function renderPriorityGuard() {
   logsHint.classList.toggle('hidden', !g.logs_disabled);
 }
 
+function scheduleHealthPolling() {
+  if (state.healthPollTimer) return;
+  state.healthPollTimer = setInterval(async () => {
+    try {
+      const snap = await api('/api/health-engine');
+      state.healthEngine = snap;
+      renderHealthEngine();
+      if (!snap.running) {
+        clearInterval(state.healthPollTimer);
+        state.healthPollTimer = null;
+        showToast(snap.last_run_summary || '健康巡检已完成');
+        await loadAccounts();
+      }
+    } catch {
+      clearInterval(state.healthPollTimer);
+      state.healthPollTimer = null;
+    }
+  }, 2500);
+}
+
+function renderHealthEngine() {
+  const h = state.healthEngine;
+  const toggle = $('healthEnabledToggle');
+  const badge = $('healthStatusBadge');
+  const summary = $('healthSummaryText');
+  const runBtn = $('healthRunBtn');
+  const audioBtn = $('healthAudioBtn');
+  if (!toggle || !badge || !summary || !runBtn || !audioBtn) return;
+
+  if (!h) {
+    toggle.checked = false;
+    badge.className = 'pill pill-muted';
+    badge.textContent = '未就绪';
+    return;
+  }
+
+  const p = h.policy || {};
+  toggle.checked = Boolean(p.enabled);
+  const isRunning = Boolean(h.running || state.busy.runningHealth);
+
+  if (isRunning) {
+    badge.className = 'pill pill-info btn-inline';
+    badge.innerHTML = `<span class="spinner-sm"></span>${escapeHtml(h.current_phase || '巡检中')}…`;
+    runBtn.disabled = true;
+    audioBtn.disabled = true;
+  } else {
+    runBtn.disabled = false;
+    audioBtn.disabled = false;
+    if (h.last_error) {
+      badge.className = 'pill pill-warn';
+      badge.textContent = '部分异常';
+    } else if (p.enabled) {
+      badge.className = 'pill pill-ok';
+      badge.textContent = `定时 ${p.interval_minutes ?? 180}m`;
+    } else {
+      badge.className = 'pill pill-muted';
+      badge.textContent = '手动模式';
+    }
+  }
+
+  const lastRun = h.last_run_at ? new Date(h.last_run_at).toLocaleTimeString() : '尚未巡检';
+  const c = h.counts || {};
+  const notifLabel = h.notifications_configured ? '通知已配' : '未配通知';
+  const candyLabel = h.candy_plugin_available === false ? '糖果插件未装' : p.enable_candy_eval ? '糖果1+2' : '糖果关';
+  const audioLabel = p.enable_audio_probe ? '音频探针' : '音频关';
+  const errNote = h.last_error ? ` · ${h.last_error}` : '';
+  summary.textContent =
+    `${p.model || 'gpt-6.3-astra'} · ${audioLabel} + ${candyLabel} · 健康 ${c.healthy ?? 0} / 异常 ${c.degraded ?? 0}（无音频 ${c.audio_unavailable ?? 0}） · ${notifLabel} · 最近: ${lastRun}${errNote}`;
+}
+
 function renderAccounts() {
   const tbody = $('accountsTbody');
   if (!state.accounts.length) {
@@ -349,12 +436,17 @@ function renderAccounts() {
       const lockBadge = a.routing_locked
         ? '<span class="pill pill-info pill-xs" title="已锁定，不参与自动降权">锁</span>'
         : '';
+      const healthBadge = a.audio_status === 'unavailable'
+        ? `<span class="pill pill-danger pill-xs" title="${escapeHtml(a.audio_message || '音频探针拒收 input_audio')}">无音频</span>`
+        : a.candy_status === 'degraded'
+        ? `<span class="pill pill-danger pill-xs" title="${escapeHtml(a.candy_message || '糖果三次答错')}">降智</span>`
+        : '';
       const routingHtml = `
         <div class="routing-inline">
           <strong>P:${escapeHtml(a.cpa_priority ?? 0)}</strong>
           <span class="muted">W:${escapeHtml(a.cpa_weight ?? 1)}</span>
           <span class="pill ${hitsCls} pill-xs" title="${escapeHtml(lastHitTitle)}">529:${hitsW}</span>
-          ${lockBadge}
+          ${healthBadge}${lockBadge}
         </div>`;
 
       const isChecking = Boolean(a.account_key && state.busy.checkingAccountKey === a.account_key);
@@ -459,6 +551,8 @@ function openRowMenu(anchorBtn, cpaName) {
     <button type="button" class="action-menu-item" data-mact="edit_vault">编辑凭据 (密码/2FA)</button>
     <button type="button" class="action-menu-item" data-mact="clear_affinity">清粘性会话</button>
     <div class="action-menu-sep"></div>
+    <button type="button" class="action-menu-item" data-mact="audio_probe" ${state.busy.probingAudioName ? 'disabled' : ''}>${state.busy.probingAudioName === cpaName ? '探针检测中…' : '测音频探针'}</button>
+    <button type="button" class="action-menu-item" data-mact="siwc_bind">绑定 SIWC</button>
     <button type="button" class="action-menu-item" data-mact="siwc">查询 SIWC 状态</button>
     ${acct.isolated && acct.account_key ? `
       <button type="button" class="action-menu-item" data-mact="idcheck" ${bgBusy ? 'disabled' : ''}>${isChecking ? '自检中…' : '指纹自检'}</button>
@@ -601,6 +695,21 @@ function renderAccountDrawer() {
            <span>检测到 CPA <code>proxy_url</code> 与本地绑定不一致，建议同步代理。</span>
          </div>`
       : '';
+    const audioBadge = acct.audio_status === 'ok'
+      ? '<span class="pill pill-ok pill-xs">接受 input_audio</span>'
+      : acct.audio_status === 'unavailable'
+      ? '<span class="pill pill-danger pill-xs">拒收音频</span>'
+      : acct.audio_status === 'error'
+      ? '<span class="pill pill-warn pill-xs">探针异常</span>'
+      : '<span class="pill pill-muted pill-xs">未测</span>';
+    const candyBadge = acct.candy_status === 'pass'
+      ? '<span class="pill pill-ok pill-xs">通过</span>'
+      : acct.candy_status === 'degraded'
+      ? '<span class="pill pill-danger pill-xs">降智</span>'
+      : acct.candy_status === 'inconclusive'
+      ? '<span class="pill pill-warn pill-xs">无定论</span>'
+      : '<span class="pill pill-muted pill-xs">未测</span>';
+    const isProbingThis = state.busy.probingAudioName === acct.cpa_name;
     body.innerHTML = `
       <div class="drawer-section">
         <h4>出口代理与快捷操作</h4>
@@ -614,11 +723,18 @@ function renderAccountDrawer() {
           <div class="kv-v">${acct.cpa_websockets === true ? '<span class="pill pill-ok pill-xs">已开启</span>' : '<span class="pill pill-muted pill-xs">未开启</span>'}</div>
           <div class="kv-k">近窗口 529</div>
           <div class="kv-v"><strong>${acct.hits_529_window ?? 0}</strong> 次（24h 共 ${acct.hits_529_24h ?? 0} 次）</div>
+          <div class="kv-k">音频探针</div>
+          <div class="kv-v">${audioBadge}${acct.audio_message ? ` <span class="muted" style="font-size:11px;">${escapeHtml(acct.audio_message)}</span>` : ''}</div>
+          <div class="kv-k">糖果巡检</div>
+          <div class="kv-v">${candyBadge}${acct.candy_message ? ` <span class="muted" style="font-size:11px;">${escapeHtml(acct.candy_message)}</span>` : ''}</div>
         </div>
         <div class="btn-row">
           ${acct.missing_in_cpa ? '' : `
             <button type="button" class="btn btn-primary btn-sm" id="drReloginBtn">定向续登</button>
             <button type="button" class="btn btn-secondary btn-sm" id="drBindBtn">绑定代理</button>
+            <button type="button" class="btn btn-secondary btn-sm btn-inline" id="drAudioProbeBtn" ${isProbingThis ? 'disabled' : ''}>
+              ${isProbingThis ? '<span class="spinner-sm"></span>探测中…' : '测音频探针'}
+            </button>
             <button type="button" class="btn btn-secondary btn-sm" id="drClearAffinityBtn">清粘性会话</button>
             <button type="button" class="btn btn-ghost btn-sm" id="drReset529Btn">重置 529</button>
           `}
@@ -651,6 +767,7 @@ function renderAccountDrawer() {
       handleAccountAction('relogin', acct.cpa_name, acct.account_key);
     });
     body.querySelector('#drBindBtn')?.addEventListener('click', () => openBindModal(acct));
+    body.querySelector('#drAudioProbeBtn')?.addEventListener('click', () => handleAccountAction('audio_probe', acct.cpa_name, acct.account_key));
     body.querySelector('#drClearAffinityBtn')?.addEventListener('click', () => handleAccountAction('clear_affinity', acct.cpa_name, acct.account_key));
     body.querySelector('#drReset529Btn')?.addEventListener('click', async () => {
       try {
@@ -839,12 +956,17 @@ function renderAccountDrawer() {
         <h4>SIWC 绑定状态</h4>
         ${siwcHtml}
         <div class="btn-row">
+          ${acct.missing_in_cpa ? '' : `<button type="button" class="btn btn-primary btn-sm" id="drBindSiwcBtn">绑定 / 重绑 SIWC</button>`}
           <button type="button" class="btn btn-secondary btn-sm" id="drRefreshSiwcBtn" ${state.drawer.siwcLoading ? 'disabled' : ''}>刷新 SIWC 状态</button>
         </div>
       </div>`;
 
     body.querySelector('#drIdCheckBtn')?.addEventListener('click', () => handleAccountAction('idcheck', acct.cpa_name, acct.account_key));
     body.querySelector('#drRotateBtn')?.addEventListener('click', () => handleAccountAction('rotate', acct.cpa_name, acct.account_key));
+    body.querySelector('#drBindSiwcBtn')?.addEventListener('click', () => {
+      closeAccountDrawer();
+      handleAccountAction('siwc_bind', acct.cpa_name, acct.account_key);
+    });
     body.querySelector('#drRefreshSiwcBtn')?.addEventListener('click', () => fetchDrawerSiwcStatus(acct.cpa_name));
   } else if (tab === 'events') {
     const events = (state.priorityGuard?.recent_events || []).filter((ev) => ev.cpa_name === acct.cpa_name);
@@ -899,6 +1021,41 @@ async function handleAccountAction(act, cpaName, accountKey) {
       showToast(`已清理粘性会话 ${res.removed ?? 0} 条`);
     } catch (err) {
       showToast(err.message, true);
+    }
+  } else if (act === 'audio_probe') {
+    state.busy.probingAudioName = cpaName;
+    if (state.drawer.cpaName === cpaName) renderAccountDrawer();
+    showToast(`正在对 ${cpaName} 发送 input_audio 探针…`);
+    try {
+      const snap = await api('/api/health-engine/run?sync=true', {
+        method: 'POST',
+        body: { cpa_names: [cpaName], mode: 'audio_only' },
+      });
+      state.healthEngine = snap;
+      const rec = snap.accounts?.[cpaName];
+      const msg = rec?.audio_status === 'ok'
+        ? `音频探针通过：${cpaName}`
+        : rec?.audio_status === 'unavailable'
+        ? `音频探针拒收（已标记异常）：${cpaName}`
+        : `音频探针无定论：${rec?.audio_message || 'error'}`;
+      showToast(msg, rec?.audio_status !== 'ok');
+    } catch (err) {
+      showToast(err.message, true);
+    } finally {
+      state.busy.probingAudioName = null;
+      await loadAccounts();
+    }
+  } else if (act === 'siwc_bind') {
+    const acct = state.accounts.find((a) => a.cpa_name === cpaName);
+    if (!acct) return;
+    if (acct.has_vault && acct.email) {
+      loadVaultEntryIntoWorkspace(acct.email).catch(() => {});
+    }
+    if (acct.proxy_id) {
+      await startLoginFlow({ mode: 'siwc_bind', cpa_name: cpaName, proxy_id: acct.proxy_id });
+    } else {
+      showToast('请先为该账号绑定一个 Clash 出口代理后再绑定 SIWC', true);
+      openBindModal(acct);
     }
   } else if (act === 'idcheck') {
     state.busy.checkingAccountKey = accountKey;
@@ -1120,6 +1277,162 @@ function openPriorityGuardModal() {
           closeModal();
           showToast('529 降权策略已保存');
           await loadAccounts();
+        } catch (err) {
+          showToast(err.message, true);
+        }
+      });
+    }
+  );
+}
+
+function openHealthEngineModal() {
+  const h = state.healthEngine || {};
+  const p = h.policy || {};
+  const n = p.notifications || {};
+  const events = h.recent_events || [];
+  const eventsHtml = events.length
+    ? events
+        .slice(0, 20)
+        .map(
+          (ev) => `
+        <div class="event-item">
+          <div class="event-meta">
+            <span class="pill ${ev.kind.includes('unavailable') || ev.kind.includes('degraded') || ev.kind === 'error' ? 'pill-danger' : ev.kind === 'adjusted' ? 'pill-warn' : 'pill-ok'}">${escapeHtml(ev.kind)}</span>
+            ${ev.cpa_name ? `<strong>${escapeHtml(ev.cpa_name)}</strong>` : ''}
+            <span class="muted">${escapeHtml(new Date(ev.timestamp).toLocaleTimeString())}</span>
+          </div>
+          <div class="muted" style="font-size:12px;">${escapeHtml(ev.message)}</div>
+        </div>`
+        )
+        .join('')
+    : '<div class="muted" style="font-size:12px;">暂无健康巡检事件记录。</div>';
+
+  openModal(
+    '健康巡检引擎 & 通知配置（音频探针 + 糖果 1+2）',
+    `<form id="healthPolicyForm" class="assistant-stack">
+      <div class="inline-pair">
+        <label style="flex:1;"><span>定时周期（分钟）</span>
+          <input id="hpInterval" type="number" min="10" max="1440" value="${p.interval_minutes ?? 180}" required>
+        </label>
+        <label style="flex:1;"><span>测试模型</span>
+          <input id="hpModel" type="text" value="${escapeHtml(p.model || 'gpt-6.3-astra')}" required>
+        </label>
+        <label style="flex:1;"><span>推理强度</span>
+          <select id="hpEffort">
+            ${['none', 'low', 'medium', 'high', 'xhigh', 'max']
+              .map((ef) => `<option value="${ef}" ${(p.effort || 'low') === ef ? 'selected' : ''}>${ef}</option>`)
+              .join('')}
+          </select>
+        </label>
+      </div>
+      <div class="inline-pair">
+        <label style="flex:1;"><span>正常 Priority</span>
+          <input id="hpNormPrio" type="number" min="-1000" max="100000" value="${p.normal_priority ?? 100}">
+        </label>
+        <label style="flex:1;"><span>正常 Weight</span>
+          <input id="hpNormWeight" type="number" min="0" max="1000000" value="${p.normal_weight ?? 10}">
+        </label>
+        <label style="flex:1;"><span>降智 Priority</span>
+          <input id="hpDegPrio" type="number" min="-1000" max="100000" value="${p.degraded_priority ?? 0}">
+        </label>
+        <label style="flex:1;"><span>降智 Weight</span>
+          <input id="hpDegWeight" type="number" min="0" max="1000000" value="${p.degraded_weight ?? 0}">
+        </label>
+      </div>
+      <label><span>糖果恢复复测等待（秒）</span>
+        <input id="hpRecDelay" type="number" min="0" max="1800" value="${p.candy_recovery_delay_sec ?? 240}">
+      </label>
+      <div class="settings-toggles" style="margin-top:4px;padding-top:8px;">
+        <label class="inline-check"><input id="hpAudio" type="checkbox" ${p.enable_audio_probe !== false ? 'checked' : ''}><span>启用 input_audio 音频探针</span></label>
+        <label class="inline-check"><input id="hpCandy" type="checkbox" ${p.enable_candy_eval !== false ? 'checked' : ''}><span>启用糖果 1+2 复测（/v8 插件）</span></label>
+        <label class="inline-check"><input id="hpSkipFree" type="checkbox" ${p.skip_free !== false ? 'checked' : ''}><span>跳过 Free 订阅账号</span></label>
+        <label class="inline-check"><input id="hpAdjust" type="checkbox" ${p.adjust_priority !== false ? 'checked' : ''}><span>自动调整 Priority</span></label>
+        <label class="inline-check"><input id="hpSyncW" type="checkbox" ${p.sync_weight !== false ? 'checked' : ''}><span>同步调整 Weight</span></label>
+        <label class="inline-check"><input id="hpClearAff" type="checkbox" ${p.clear_affinity_on_degrade !== false ? 'checked' : ''}><span>降权时自动清理粘性会话</span></label>
+      </div>
+      <div class="modal-section-title">通知渠道（ntfy / Bark）</div>
+      <div class="inline-pair">
+        <label style="flex:1;"><span>ntfy Server</span>
+          <input id="hpNtfyServer" type="url" value="${escapeHtml(n.ntfy_server || 'https://ntfy.sh')}">
+        </label>
+        <label style="flex:1;"><span>ntfy Topic（留空不发送）</span>
+          <input id="hpNtfyTopic" type="text" value="${escapeHtml(n.ntfy_topic || '')}" placeholder="my-cpa-alerts">
+        </label>
+      </div>
+      <div class="inline-pair">
+        <label style="flex:1;"><span>ntfy 用户名（可选）</span>
+          <input id="hpNtfyUser" type="text" value="${escapeHtml(n.ntfy_username || '')}">
+        </label>
+        <label style="flex:1;"><span>ntfy 密码 / Token</span>
+          <input id="hpNtfyPass" type="password" autocomplete="new-password" placeholder="${n.ntfy_password_set ? `已配置 (${n.ntfy_password_masked})，留空不变` : '可选'}">
+        </label>
+      </div>
+      ${n.ntfy_password_set ? '<label class="inline-check"><input id="hpClearNtfyPass" type="checkbox"><span>清空已保存 ntfy 密码</span></label>' : ''}
+      <label><span>Bark 推送 URL（留空不变或填写新地址）</span>
+        <input id="hpBarkUrl" type="url" placeholder="${n.bark_url_set ? `已配置 (${n.bark_url_masked})，留空不变` : 'https://api.day.app/<your-key>'}">
+      </label>
+      ${n.bark_url_set ? '<label class="inline-check"><input id="hpClearBark" type="checkbox"><span>清空已保存 Bark URL</span></label>' : ''}
+      <div class="btn-row" style="justify-content:space-between;margin-top:8px;">
+        <button type="button" class="btn btn-secondary btn-sm" id="hpTestNotifBtn">发送测试通知</button>
+        <div class="btn-row">
+          <button type="button" class="btn btn-secondary" id="hpCancel">关闭</button>
+          <button type="submit" class="btn btn-primary">保存配置</button>
+        </div>
+      </div>
+    </form>
+    <div style="border-top:1px solid var(--border);padding-top:10px;margin-top:6px;">
+      <strong style="font-size:13px;">最近巡检事件（最多 20 条）</strong>
+      <div class="events-list">${eventsHtml}</div>
+    </div>`,
+    (root) => {
+      root.querySelector('#hpCancel').addEventListener('click', closeModal);
+      root.querySelector('#hpTestNotifBtn').addEventListener('click', async () => {
+        try {
+          const res = await api('/api/health-engine/test-notification', { method: 'POST', body: {} });
+          if (res.ok) {
+            showToast(`测试通知发送成功：${(res.sent || []).join(', ')}`);
+          } else {
+            showToast(`测试通知失败：${(res.errors || []).join('; ')}`, true);
+          }
+        } catch (err) {
+          showToast(err.message, true);
+        }
+      });
+      root.querySelector('#healthPolicyForm').addEventListener('submit', async (e) => {
+        e.preventDefault();
+        try {
+          const snap = await api('/api/health-engine/policy', {
+            method: 'PUT',
+            body: {
+              interval_minutes: Number(root.querySelector('#hpInterval').value),
+              model: root.querySelector('#hpModel').value.trim(),
+              effort: root.querySelector('#hpEffort').value,
+              normal_priority: Number(root.querySelector('#hpNormPrio').value),
+              normal_weight: Number(root.querySelector('#hpNormWeight').value),
+              degraded_priority: Number(root.querySelector('#hpDegPrio').value),
+              degraded_weight: Number(root.querySelector('#hpDegWeight').value),
+              candy_recovery_delay_sec: Number(root.querySelector('#hpRecDelay').value),
+              enable_audio_probe: root.querySelector('#hpAudio').checked,
+              enable_candy_eval: root.querySelector('#hpCandy').checked,
+              skip_free: root.querySelector('#hpSkipFree').checked,
+              adjust_priority: root.querySelector('#hpAdjust').checked,
+              sync_weight: root.querySelector('#hpSyncW').checked,
+              clear_affinity_on_degrade: root.querySelector('#hpClearAff').checked,
+              notifications: {
+                ntfy_server: root.querySelector('#hpNtfyServer').value.trim(),
+                ntfy_topic: root.querySelector('#hpNtfyTopic').value.trim(),
+                ntfy_username: root.querySelector('#hpNtfyUser').value.trim(),
+                ntfy_password: root.querySelector('#hpNtfyPass').value || null,
+                clear_ntfy_password: Boolean(root.querySelector('#hpClearNtfyPass')?.checked),
+                bark_url: root.querySelector('#hpBarkUrl').value.trim() || null,
+                clear_bark_url: Boolean(root.querySelector('#hpClearBark')?.checked),
+              },
+            },
+          });
+          state.healthEngine = snap;
+          closeModal();
+          showToast('健康巡检与通知配置已保存');
+          renderHealthEngine();
         } catch (err) {
           showToast(err.message, true);
         }
@@ -2253,7 +2566,7 @@ function renderWorkspace() {
     const badge = $('wsStatusBadge');
     badge.textContent = launching.error ? '启动失败' : '启动中';
     badge.className = `pill ${launching.error ? 'pill-danger' : 'pill-info'}`;
-    $('wsSessionMeta').textContent = `模式：${launching.mode === 'relogin' ? `定向续登 (${launching.cpaName})` : '新增干净登录'} · 出口：${launching.proxyLabel}`;
+    $('wsSessionMeta').textContent = `模式：${launching.mode === 'siwc_bind' ? `SIWC 绑定 (${launching.cpaName})` : launching.mode === 'relogin' ? `定向续登 (${launching.cpaName})` : '新增干净登录'} · 出口：${launching.proxyLabel}`;
     $('wsConflictBox').classList.add('hidden');
     $('wsPageTabs').innerHTML = '';
     const errBox = $('wsErrorBox');
@@ -2296,7 +2609,7 @@ function renderWorkspace() {
   const proxyObj = state.proxies.find((p) => p.id === s.proxy_id);
   const osLabel = s.os_family ? ` · ${s.os_family}` : '';
   const gpuLabel = s.identity_summary?.webgl_renderer ? ` · ${s.identity_summary.webgl_renderer.slice(0, 28)}` : '';
-  $('wsSessionMeta').textContent = `模式：${s.mode === 'relogin' ? `定向续登 (${s.target_cpa_name})` : '新增干净登录'} · 出口：${proxyObj ? proxyObj.label : s.proxy_id}${osLabel}${gpuLabel}`;
+  $('wsSessionMeta').textContent = `模式：${s.mode === 'siwc_bind' ? `SIWC 绑定 (${s.target_cpa_name})` : s.mode === 'relogin' ? `定向续登 (${s.target_cpa_name})` : '新增干净登录'} · 出口：${proxyObj ? proxyObj.label : s.proxy_id}${osLabel}${gpuLabel}`;
 
   const conflictBox = $('wsConflictBox');
   if (s.status === 'conflict') {
@@ -2695,6 +3008,41 @@ function bindEvents() {
       showToast(err.message, true);
     }
   });
+
+  // Unified Health Engine (audio probe + candy 1+2 + notifications)
+  $('healthEnabledToggle')?.addEventListener('change', async (e) => {
+    const enabled = e.target.checked;
+    try {
+      const snap = await api('/api/health-engine/policy', {
+        method: 'PUT',
+        body: { enabled },
+      });
+      state.healthEngine = snap;
+      showToast(enabled ? '已开启定时健康巡检引擎' : '已切换为手动巡检模式');
+      renderHealthEngine();
+    } catch (err) {
+      e.target.checked = !enabled;
+      showToast(err.message, true);
+    }
+  });
+
+  const triggerHealthRun = async (mode) => {
+    try {
+      const res = await api('/api/health-engine/run', {
+        method: 'POST',
+        body: { mode },
+      });
+      state.healthEngine = res.engine;
+      renderHealthEngine();
+      scheduleHealthPolling();
+      showToast(mode === 'audio_only' ? '已启动全池音频探针巡检' : '已启动完整健康巡检（音频探针 + 糖果 1+2）');
+    } catch (err) {
+      showToast(err.message, true);
+    }
+  };
+  $('healthAudioBtn')?.addEventListener('click', () => triggerHealthRun('audio_only'));
+  $('healthRunBtn')?.addEventListener('click', () => triggerHealthRun('full'));
+  $('healthConfigBtn')?.addEventListener('click', openHealthEngineModal);
 
   $('probeAllBtn').addEventListener('click', async () => {
     if (state.busy.probeAll) return;

@@ -397,6 +397,79 @@ class CPAClient:
                 raise CPAClientError(_extract_error_message(resp), status_code=resp.status_code)
             return resp.json() if resp.content else {"status": "unknown"}
 
+    async def start_siwc_bind(self, *, name: str) -> dict[str, Any]:
+        """Start Sign in with ChatGPT (SIWC) bind flow for an existing Codex credential."""
+        clean_name = (name or "").strip()
+        if not clean_name:
+            raise CPAClientError("Credential name is required for SIWC bind")
+        async with self._client() as client:
+            resp = await client.post(
+                "/v8/management/oauth/siwc/bind",
+                json={"name": clean_name},
+            )
+            if resp.status_code >= 400:
+                raise CPAClientError(_extract_error_message(resp), status_code=resp.status_code)
+            data = resp.json() if resp.content else {}
+            if not data.get("state") or not data.get("url"):
+                raise CPAClientError("CPA SIWC bind response missing state or url")
+            return data
+
+    async def proxy_api_call(
+        self,
+        *,
+        auth_index: str,
+        method: str,
+        url: str,
+        header: dict[str, str] | None = None,
+        data: str | None = None,
+    ) -> dict[str, Any]:
+        """Make a credential-pinned outbound HTTP call through CPA v8 /api-call."""
+        body: dict[str, Any] = {
+            "auth_index": auth_index,
+            "method": method.upper(),
+            "url": url,
+        }
+        if header:
+            body["header"] = header
+        if data is not None:
+            body["data"] = data
+        async with self._client() as client:
+            resp = await client.post("/v8/management/api-call", json=body)
+            if resp.status_code >= 400:
+                raise CPAClientError(_extract_error_message(resp), status_code=resp.status_code)
+            return resp.json() if resp.content else {}
+
+    async def get_candy_eval_state(self) -> dict[str, Any]:
+        """Fetch cpa-codex-candy-eval plugin state over CPA v8 management API."""
+        async with self._client() as client:
+            resp = await client.get("/v8/management/plugins/cpa-codex-candy-eval/state")
+            if resp.status_code >= 400:
+                raise CPAClientError(_extract_error_message(resp), status_code=resp.status_code)
+            return resp.json() if resp.content else {"credentials": []}
+
+    async def run_candy_eval(
+        self,
+        *,
+        model: str,
+        effort: str,
+        runs: int,
+        credential_ids: list[str],
+    ) -> dict[str, Any]:
+        """Trigger cpa-codex-candy-eval candy runs over CPA v8 management API."""
+        async with self._client() as client:
+            resp = await client.post(
+                "/v8/management/plugins/cpa-codex-candy-eval/candy/run",
+                json={
+                    "model": model,
+                    "effort": effort,
+                    "runs": runs,
+                    "credential_ids": credential_ids,
+                },
+            )
+            if resp.status_code >= 400:
+                raise CPAClientError(_extract_error_message(resp), status_code=resp.status_code)
+            return resp.json() if resp.content else {}
+
 
 def diff_new_credential(
     before: list[dict[str, Any]],

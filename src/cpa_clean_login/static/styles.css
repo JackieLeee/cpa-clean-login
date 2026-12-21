@@ -275,6 +275,21 @@ input:focus, select:focus, textarea:focus { outline: 2px solid rgba(56, 189, 248
 }
 .guard-title { font-size: 13px; white-space: nowrap; }
 .guard-summary { font-size: 12px; }
+.guard-divider {
+  height: 1px;
+  background: var(--border);
+  margin: 10px 0;
+}
+.modal-section-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--muted);
+  text-transform: uppercase;
+  letter-spacing: 0.4px;
+  margin-top: 12px;
+  padding-top: 10px;
+  border-top: 1px solid var(--border);
+}
 
 /* Toolbar (filters + search + sort) */
 .accounts-toolbar {

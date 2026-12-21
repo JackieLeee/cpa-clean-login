@@ -24,6 +24,8 @@ from .models import (
     AccountRoutingUpdateRequest,
     ClashYamlImportRequest,
     EmailCodeFetchRequest,
+    HealthEnginePolicyUpdate,
+    HealthRunRequest,
     LocalClashImportRequest,
     LoginCallbackRequest,
     LoginConflictResolveRequest,
@@ -31,6 +33,7 @@ from .models import (
     LoginPasteRequest,
     LoginRotateFingerprintRequest,
     LoginStartRequest,
+    NotificationTestRequest,
     PriorityGuardPolicyUpdate,
     PriorityGuardResetRequest,
     ProxyCreateRequest,
@@ -84,10 +87,12 @@ def create_app(
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
         manager.priority_guard.start()
+        manager.health_engine.start()
         manager.start_prewarm()
         try:
             yield
         finally:
+            await manager.health_engine.stop()
             await manager.priority_guard.stop()
             await manager.shutdown()
 
@@ -349,6 +354,34 @@ def create_app(
     async def api_reset_priority_guard(body: PriorityGuardResetRequest | None = None) -> dict[str, Any]:
         target = body.cpa_name if body else None
         return await manager.priority_guard.reset(cpa_name=target)
+
+    # ---- Unified Health & Inspection Engine ----
+
+    @app.get("/api/health-engine", dependencies=[Depends(require_admin)])
+    async def api_get_health_engine() -> dict[str, Any]:
+        return manager.health_engine.get_snapshot()
+
+    @app.put("/api/health-engine/policy", dependencies=[Depends(require_admin)])
+    async def api_update_health_engine_policy(body: HealthEnginePolicyUpdate) -> dict[str, Any]:
+        return await manager.health_engine.update_policy(body)
+
+    @app.post("/api/health-engine/run", dependencies=[Depends(require_admin)])
+    async def api_run_health_engine(
+        body: HealthRunRequest | None = None,
+        sync: bool = Query(default=False),
+    ) -> dict[str, Any]:
+        req = body or HealthRunRequest()
+        if sync:
+            return await manager.health_engine.run_once(cpa_names=req.cpa_names, mode=req.mode)
+        started = manager.health_engine.trigger_background_run(cpa_names=req.cpa_names, mode=req.mode)
+        if not started:
+            raise HTTPException(status_code=409, detail="健康巡检正在运行中，请稍候")
+        return {"started": True, "engine": manager.health_engine.get_snapshot()}
+
+    @app.post("/api/health-engine/test-notification", dependencies=[Depends(require_admin)])
+    async def api_test_health_notification(body: NotificationTestRequest | None = None) -> dict[str, Any]:
+        req = body or NotificationTestRequest()
+        return await manager.health_engine.test_notification(req.title, req.message)
 
     # ---- Login Sessions ----
 

@@ -1,0 +1,436 @@
+"""Tests for unified Health Engine (audio probe + candy 1+2 + ntfy/Bark) and SIWC bind flow."""
+
+from __future__ import annotations
+
+import base64
+import json
+import os
+import stat
+from pathlib import Path
+from typing import Any
+
+import httpx
+import pytest
+from fastapi.testclient import TestClient
+
+from cpa_clean_login.app import create_app
+from cpa_clean_login.audio_probe import build_tiny_silent_wav_base64, classify_audio_probe_response
+from cpa_clean_login.cpa_client import CPAClient
+from cpa_clean_login.inspection_engine import HealthEngineService
+from cpa_clean_login.models import (
+    AccountRoutingUpdateRequest,
+    HealthEnginePolicyUpdate,
+    NotificationConfig,
+    NotificationConfigUpdate,
+)
+from cpa_clean_login.notifications import send_notifications
+from cpa_clean_login.session_manager import SessionManager
+from cpa_clean_login.storage import StateStore
+from test_app_and_vnc import _headers
+
+
+class MockHealthCPA:
+    """In-memory mock supporting /api-call, candy-eval v8 plugin, routing, affinity, and SIWC bind."""
+
+    def __init__(self) -> None:
+        self.credentials: list[dict[str, Any]] = [
+            {
+                "name": "codex-audio-bad+1@icloud.com-plus.json",
+                "provider": "codex",
+                "auth_index": "idx-bad",
+                "email": "audio-bad+1@icloud.com",
+                "account_id": "acc-bad",
+                "plan_type": "plus",
+                "status": "active",
+                "priority": 100,
+                "weight": 10,
+                "proxy_url": "http://127.0.0.1:10001",
+            },
+            {
+                "name": "codex-recover@icloud.com-plus.json",
+                "provider": "codex",
+                "auth_index": "idx-rec",
+                "email": "recover@icloud.com",
+                "account_id": "acc-rec",
+                "plan_type": "plus",
+                "status": "active",
+                "priority": 0,
+                "weight": 0,
+                "proxy_url": "http://127.0.0.1:10002",
+            },
+            {
+                "name": "codex-locked@icloud.com-plus.json",
+                "provider": "codex",
+                "auth_index": "idx-lock",
+                "email": "locked@icloud.com",
+                "account_id": "acc-lock",
+                "plan_type": "plus",
+                "status": "active",
+                "priority": 100,
+                "weight": 10,
+                "proxy_url": "http://127.0.0.1:10003",
+            },
+            {
+                "name": "codex-free@icloud.com-free.json",
+                "provider": "codex",
+                "auth_index": "idx-free",
+                "email": "free@icloud.com",
+                "account_id": "acc-free",
+                "plan_type": "free",
+                "status": "active",
+                "priority": 100,
+                "weight": 10,
+                "proxy_url": "http://127.0.0.1:10004",
+            },
+        ]
+        self.candy_plugin_installed = True
+        self._candy_seq = 0
+        self.candy_records: dict[str, list[dict[str, Any]]] = {c["auth_index"]: [] for c in self.credentials}
+        self.patch_calls: list[dict[str, Any]] = []
+        self.cleared_affinity: list[tuple[str, str]] = []
+        self.api_calls: list[dict[str, Any]] = []
+        self.siwc_bind_calls: list[dict[str, Any]] = []
+        self.oauth_sessions: dict[str, dict[str, Any]] = {}
+        self.siwc_status_by_name: dict[str, str] = {}
+
+    def transport(self) -> httpx.MockTransport:
+        def handler(request: httpx.Request) -> httpx.Response:
+            path = request.url.path
+            if path == "/v8/management/credentials":
+                return httpx.Response(200, json={"files": self.credentials})
+            if path == "/v8/management/credentials/download":
+                name = request.url.params.get("name", "")
+                for c in self.credentials:
+                    if c["name"] == name:
+                        return httpx.Response(200, json=c)
+                return httpx.Response(404)
+            if path == "/v8/management/credentials/fields" and request.method == "PATCH":
+                body = json.loads(request.content.decode("utf-8"))
+                self.patch_calls.append(body)
+                for c in self.credentials:
+                    if c["name"] == body["name"]:
+                        for k in ("priority", "weight", "proxy_url", "websockets"):
+                            if k in body:
+                                c[k] = body[k]
+                return httpx.Response(200, json={"status": "ok"})
+            if path == "/v8/management/routing/session-affinity" and request.method == "DELETE":
+                raw_q = request.url.query.decode("utf-8") if isinstance(request.url.query, bytes) else str(request.url.query)
+                self.cleared_affinity.append((request.url.params.get("name", ""), raw_q))
+                return httpx.Response(200, json={"removed": 4})
+            if path == "/v8/management/api-call" and request.method == "POST":
+                body = json.loads(request.content.decode("utf-8"))
+                self.api_calls.append(body)
+                idx = body.get("auth_index")
+                if idx == "idx-bad":
+                    return httpx.Response(
+                        200,
+                        json={
+                            "status_code": 400,
+                            "body": json.dumps(
+                                {
+                                    "error": {
+                                        "code": "audio_input_unavailable",
+                                        "message": "Audio input is not available.",
+                                        "param": "input",
+                                        "type": "invalid_request_error",
+                                    }
+                                }
+                            ),
+                        },
+                    )
+                if idx == "idx-lock":
+                    return httpx.Response(
+                        200,
+                        json={"status_code": 400, "body": '{"error":{"code":"audio_input_unavailable"}}'},
+                    )
+                return httpx.Response(200, json={"status_code": 200, "body": "data: [DONE]\n"})
+            if path == "/v8/management/plugins/cpa-codex-candy-eval/state":
+                if not self.candy_plugin_installed:
+                    return httpx.Response(404, json={"error": "plugin not found"})
+                items = []
+                for c in self.credentials:
+                    cid = c["auth_index"]
+                    items.append(
+                        {
+                            "id": cid,
+                            "name": c["name"],
+                            "email": c["email"],
+                            "plan_type": c["plan_type"],
+                            "source": "auth_files",
+                            "priority": c["priority"],
+                            "disabled": False,
+                            "unavailable": False,
+                            "running": None,
+                            "candies": list(self.candy_records.get(cid, [])),
+                        }
+                    )
+                return httpx.Response(200, json={"credentials": items})
+            if path == "/v8/management/plugins/cpa-codex-candy-eval/candy/run" and request.method == "POST":
+                if not self.candy_plugin_installed:
+                    return httpx.Response(404, json={"error": "plugin not found"})
+                body = json.loads(request.content.decode("utf-8"))
+                runs = int(body.get("runs", 1))
+                for cid in body.get("credential_ids", []):
+                    for _ in range(runs):
+                        self._candy_seq += 1
+                        status = "wrong" if cid in ("idx-bad", "idx-lock") else "correct"
+                        self.candy_records.setdefault(cid, []).append(
+                            {
+                                "id": f"candy-{self._candy_seq}",
+                                "model": body["model"],
+                                "effort": body["effort"],
+                                "status": status,
+                            }
+                        )
+                return httpx.Response(200, json={"started": len(body.get("credential_ids", []))})
+            if path == "/v8/management/oauth/siwc/bind" and request.method == "POST":
+                body = json.loads(request.content.decode("utf-8"))
+                self.siwc_bind_calls.append(body)
+                st = f"siwc-st-{len(self.siwc_bind_calls)}"
+                self.oauth_sessions[st] = {"name": body["name"], "status": "wait"}
+                return httpx.Response(
+                    200,
+                    json={"state": st, "url": f"https://auth.openai.com/siwc?state={st}"},
+                )
+            if path == "/v8/management/oauth/callback" and request.method == "POST":
+                body = json.loads(request.content.decode("utf-8"))
+                for st, info in self.oauth_sessions.items():
+                    if st in body.get("redirect_url", ""):
+                        info["status"] = "ok"
+                        self.siwc_status_by_name[info["name"]] = "valid"
+                return httpx.Response(200, json={"status": "ok"})
+            if path == "/v8/management/oauth/status":
+                st = request.url.params.get("state", "")
+                return httpx.Response(200, json={"status": self.oauth_sessions.get(st, {}).get("status", "error")})
+            if path == "/v8/management/credentials/siwc/status":
+                name = request.url.params.get("name", "")
+                return httpx.Response(
+                    200,
+                    json={"name": name, "status": self.siwc_status_by_name.get(name, "off")},
+                )
+            if path == "/v8/management/oauth/session" and request.method == "DELETE":
+                self.oauth_sessions.pop(request.url.params.get("state", ""), None)
+                return httpx.Response(200, json={"cancelled": True})
+            return httpx.Response(404)
+
+        return httpx.MockTransport(handler)
+
+
+def test_silent_wav_and_audio_classifier() -> None:
+    b64 = build_tiny_silent_wav_base64()
+    raw = base64.b64decode(b64)
+    assert raw[:4] == b"RIFF"
+    assert raw[8:12] == b"WAVE"
+
+    assert classify_audio_probe_response(200, "data: [DONE]")[0] == "ok"
+    assert classify_audio_probe_response(400, '{"error":{"code":"audio_input_unavailable","message":"Audio input is not available."}}')[0] == "unavailable"
+    assert classify_audio_probe_response(400, "Audio input is not supported by this account")[0] == "unavailable"
+    # Transient errors must be inconclusive ("error"), never downgraded!
+    assert classify_audio_probe_response(429, "rate limit exceeded")[0] == "error"
+    assert classify_audio_probe_response(529, "model at capacity")[0] == "error"
+    assert classify_audio_probe_response(500, "internal server error")[0] == "error"
+
+
+@pytest.mark.asyncio
+async def test_notifications_ntfy_and_bark() -> None:
+    seen: list[httpx.Request] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        seen.append(req)
+        return httpx.Response(200, text="ok")
+
+    cfg = NotificationConfig(
+        ntfy_server="https://ntfy.example.com",
+        ntfy_topic="cpa-alerts",
+        ntfy_username="u",
+        ntfy_password="secret-token-value",
+        bark_url="https://api.day.app/my-bark-key",
+    )
+    res = await send_notifications(cfg, "测试标题", "测试内容", transport=httpx.MockTransport(handler))
+    assert res["ok"] is True
+    assert res["sent"] == ["ntfy", "bark"]
+    assert len(seen) == 2
+    assert "cpa-alerts" in str(seen[0].url)
+    assert seen[0].headers.get("authorization", "").startswith("Basic ")
+    assert str(seen[1].url) == "https://api.day.app/my-bark-key"
+
+
+@pytest.mark.asyncio
+async def test_health_engine_audio_candy_lock_free_affinity_and_notify(tmp_store: StateStore) -> None:
+    mock_cpa = MockHealthCPA()
+    notified: list[str] = []
+
+    def notif_handler(req: httpx.Request) -> httpx.Response:
+        notified.append(f"{req.url.host}:{req.content.decode('utf-8', errors='replace')}")
+        return httpx.Response(200, text="ok")
+
+    async def noop_sleep(_sec: float) -> None:
+        return None
+
+    # Lock idx-lock in PriorityGuardService (shared lock list!)
+    from cpa_clean_login.priority_guard import PriorityGuardService
+
+    guard = PriorityGuardService(tmp_store, lambda: CPAClient("http://cpa.test", "k", transport=mock_cpa.transport()))
+    await guard.set_account_routing(
+        "codex-locked@icloud.com-plus.json",
+        AccountRoutingUpdateRequest(locked=True),
+    )
+
+    engine = HealthEngineService(
+        tmp_store,
+        lambda: CPAClient("http://cpa.test", "k", transport=mock_cpa.transport()),
+        candy_poll_interval_sec=0.0,
+        sleep_fn=noop_sleep,
+        notify_transport=httpx.MockTransport(notif_handler),
+    )
+    snap = await engine.update_policy(
+        HealthEnginePolicyUpdate(
+            model="gpt-6.3-astra",
+            candy_recovery_delay_sec=0,
+            normal_priority=100,
+            normal_weight=10,
+            degraded_priority=0,
+            degraded_weight=0,
+            clear_affinity_on_degrade=True,
+            notifications=NotificationConfigUpdate(
+                ntfy_server="https://ntfy.example.com",
+                ntfy_topic="alerts",
+                ntfy_password="top-secret-password",
+                bark_url="https://api.day.app/secret-bark",
+            ),
+        )
+    )
+    # Secrets MUST be redacted in snapshot and stored with 0600 permissions
+    dumped = json.dumps(snap)
+    assert "top-secret-password" not in dumped
+    assert "secret-bark" not in dumped
+    assert stat.S_IMODE(os.stat(tmp_store.health_engine_path).st_mode) == 0o600
+
+    res = await engine.run_once(mode="full")
+    accts = res["accounts"]
+
+    # Free account skipped
+    assert accts["codex-free@icloud.com-free.json"]["health_verdict"] == "free_skipped"
+
+    # Audio-bad account degraded to P=0/W=0 and session affinity cleared with %2B encoding
+    bad_cred = next(c for c in mock_cpa.credentials if c["name"] == "codex-audio-bad+1@icloud.com-plus.json")
+    assert bad_cred["priority"] == 0
+    assert bad_cred["weight"] == 0
+    assert accts["codex-audio-bad+1@icloud.com-plus.json"]["audio_status"] == "unavailable"
+    assert accts["codex-audio-bad+1@icloud.com-plus.json"]["candy_status"] == "degraded"
+    assert len(mock_cpa.cleared_affinity) == 1
+    assert mock_cpa.cleared_affinity[0][0] == "codex-audio-bad+1@icloud.com-plus.json"
+    assert "%2B" in mock_cpa.cleared_affinity[0][1]
+
+    # Previously degraded account recovered after audio ok + candy 1+2 pass
+    rec_cred = next(c for c in mock_cpa.credentials if c["name"] == "codex-recover@icloud.com-plus.json")
+    assert rec_cred["priority"] == 100
+    assert rec_cred["weight"] == 10
+    assert accts["codex-recover@icloud.com-plus.json"]["audio_status"] == "ok"
+    assert accts["codex-recover@icloud.com-plus.json"]["candy_status"] == "pass"
+
+    # Locked account was NOT adjusted even though audio probe & candy failed
+    lock_cred = next(c for c in mock_cpa.credentials if c["name"] == "codex-locked@icloud.com-plus.json")
+    assert lock_cred["priority"] == 100
+    assert lock_cred["weight"] == 10
+
+    # Both degradation and recovery notifications were delivered to ntfy + Bark
+    assert len(notified) == 4
+
+
+@pytest.mark.asyncio
+async def test_health_engine_skips_missing_candy_plugin_gracefully(tmp_store: StateStore) -> None:
+    mock_cpa = MockHealthCPA()
+    mock_cpa.candy_plugin_installed = False
+    engine = HealthEngineService(
+        tmp_store,
+        lambda: CPAClient("http://cpa.test", "k", transport=mock_cpa.transport()),
+    )
+    res = await engine.run_once(mode="full")
+    assert res["candy_plugin_available"] is False
+    assert res["last_error"] is None
+    assert res["accounts"]["codex-audio-bad+1@icloud.com-plus.json"]["audio_status"] == "unavailable"
+
+
+def test_siwc_bind_isolated_flow_and_health_endpoints(
+    tmp_store: StateStore,
+    fake_worker_script: Path,
+    python_exe: str,
+    identity_generator: Any,
+) -> None:
+    mock_cpa = MockHealthCPA()
+    manager = SessionManager(
+        tmp_store,
+        cpa_client_factory=lambda base_url, key: CPAClient(base_url, key, transport=mock_cpa.transport()),
+        identity_generator=identity_generator,
+        worker_command=[python_exe, str(fake_worker_script)],
+        auto_probe_enabled=False,
+    )
+    app = create_app(store=tmp_store, session_manager=manager)
+
+    with TestClient(app) as client:
+        # HTML markers for Batch 2 UI
+        idx = client.get("/").text
+        assert 'id="healthEngineBar"' in idx
+        assert 'id="healthEnabledToggle"' in idx
+        assert 'id="fcHealthBad"' in idx
+
+        # Create proxy and bind to existing credential
+        px = client.post(
+            "/api/proxies",
+            headers=_headers(),
+            json={"label": "clash-10001", "protocol": "http", "host": "127.0.0.1", "port": 10001},
+        ).json()["proxy"]
+        target = "codex-audio-bad+1@icloud.com-plus.json"
+        b = client.post(
+            f"/api/accounts/{target}/bind",
+            headers=_headers(),
+            json={"proxy_id": px["id"]},
+        )
+        assert b.status_code == 200
+        acct_key = b.json()["account"]["account_key"]
+        orig_identity = tmp_store.get_identity(acct_key)
+
+        # Start SIWC bind session in isolated browser
+        start = client.post(
+            "/api/login/start",
+            headers=_headers(),
+            json={"mode": "siwc_bind", "cpa_name": target, "proxy_id": px["id"]},
+        )
+        assert start.status_code == 200
+        sess = start.json()["session"]
+        assert sess["mode"] == "siwc_bind"
+        assert mock_cpa.siwc_bind_calls[-1] == {"name": target}
+
+        # Complete callback -> checks siwc/status -> does NOT wipe pinned identity
+        cb = client.post(
+            f"/api/login/{sess['session_id']}/callback",
+            headers=_headers(),
+            json={"redirect_url": f"http://localhost:1455/auth/callback?code=c1&state={sess['oauth_state']}"},
+        )
+        assert cb.status_code == 200
+        done = cb.json()["session"]
+        assert done["status"] == "done"
+        assert done["siwc_status"] == "valid"
+        assert done["auto_check_job_id"] is None
+        assert tmp_store.get_identity(acct_key) == orig_identity
+
+        # Health Engine REST endpoints (sync single-account audio probe)
+        he_run = client.post(
+            "/api/health-engine/run?sync=true",
+            headers=_headers(),
+            json={"cpa_names": [target], "mode": "audio_only"},
+        )
+        assert he_run.status_code == 200
+        assert he_run.json()["accounts"][target]["audio_status"] == "unavailable"
+
+        # Merged /api/accounts exposes audio_status & health_verdict
+        accts = client.get("/api/accounts", headers=_headers()).json()["accounts"]
+        matched = next(a for a in accts if a["cpa_name"] == target)
+        assert matched["audio_status"] == "unavailable"
+        assert matched["health_verdict"] == "degraded"
+
+        # test-notification fails cleanly when not configured
+        tn = client.post("/api/health-engine/test-notification", headers=_headers(), json={})
+        assert tn.status_code == 200
+        assert tn.json()["ok"] is False
