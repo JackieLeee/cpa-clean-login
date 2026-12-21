@@ -51,6 +51,9 @@ const state = {
   accountFilter: 'all',
   accountSearch: '',
   accountSort: 'default',
+  proxyFilter: 'all',
+  proxySearch: '',
+  proxySort: 'default',
   openMenuFor: null,
   drawer: {
     cpaName: null,
@@ -808,7 +811,6 @@ function renderAccounts() {
             <td>
               <div class="cell-main">
                 <span class="cell-email" data-vonly-edit="${escapeHtml(em)}" title="点击编辑凭据：${escapeHtml(em)}">${escapeHtml(em)}</span>
-                <span class="pill pill-info pill-xs">待首登</span>
               </div>
               <div class="cell-sub">已有保存凭据，尚未登录并绑定到 CPA</div>
             </td>
@@ -818,7 +820,7 @@ function renderAccounts() {
             <td><span class="pill pill-muted pill-xs">未隔离</span></td>
             <td style="text-align:right;">
               <div class="row-actions">
-                <button class="btn btn-primary btn-sm" data-vonly-login="${escapeHtml(em)}" title="加载凭据到工作台并启动干净登录">去登录绑定</button>
+                <button class="btn btn-primary btn-sm" data-vonly-login="${escapeHtml(em)}" title="加载凭据到工作台并启动干净登录">登录绑定</button>
                 <button class="btn btn-ghost btn-sm" data-vonly-edit="${escapeHtml(em)}">编辑</button>
                 <button class="btn btn-ghost btn-sm" data-vonly-del="${escapeHtml(em)}" style="color:var(--danger);">删除</button>
               </div>
@@ -2000,10 +2002,65 @@ async function loadProxies() {
   renderProxies();
 }
 
+function proxyMatchesFilter(p, filter) {
+  const occ = (p.bound_accounts || []).length;
+  const probe = p.last_probe;
+  const sc = p.last_score;
+  if (filter === 'all') return true;
+  if (filter === 'free') return occ === 0;
+  if (filter === 'bound') return occ > 0;
+  if (filter === 'openai_ok') return Boolean(probe?.openai_ok);
+  if (filter === 'high_score') return Boolean(sc?.score != null && sc.score >= 80);
+  if (filter === 'slow') return Boolean(!probe || !probe.ok || (probe.latency_ms ?? 0) >= 800 || probe.openai_ok === false);
+  if (filter === 'unscored') return !sc || sc.score == null;
+  return true;
+}
+
+function getFilteredSortedProxies() {
+  const q = (state.proxySearch || '').trim().toLowerCase();
+  const list = state.proxies.filter((p) => {
+    if (!proxyMatchesFilter(p, state.proxyFilter)) return false;
+    if (!q) return true;
+    const boundNames = (p.bound_accounts || []).map((b) => b.email || b.cpa_name || '').join(' ');
+    const hay = [p.label, p.display_url, String(p.port), p.last_probe?.exit_ip, p.last_probe?.country, p.last_probe?.asn, boundNames]
+      .filter(Boolean)
+      .join(' ')
+      .toLowerCase();
+    return hay.includes(q);
+  });
+  const sort = state.proxySort || 'default';
+  if (sort === 'latency_asc') {
+    list.sort((a, b) => (a.last_probe?.latency_ms ?? 999999) - (b.last_probe?.latency_ms ?? 999999));
+  } else if (sort === 'score_desc') {
+    list.sort((a, b) => (b.last_score?.score ?? -1) - (a.last_score?.score ?? -1));
+  } else if (sort === 'free_first') {
+    list.sort((a, b) => (a.bound_accounts || []).length - (b.bound_accounts || []).length);
+  }
+  return list;
+}
+
 function renderProxies() {
   const tbody = $('proxiesTbody');
+  const setTxt = (id, v) => { const el = $(id); if (el) el.textContent = v; };
+  const allCnt = state.proxies.length;
+  const freeCnt = state.proxies.filter((p) => (p.bound_accounts || []).length === 0).length;
+  const boundCnt = allCnt - freeCnt;
+  const openaiOkCnt = state.proxies.filter((p) => p.last_probe?.openai_ok).length;
+  const highScoreCnt = state.proxies.filter((p) => p.last_score?.score != null && p.last_score.score >= 80).length;
+  const slowCnt = state.proxies.filter((p) => proxyMatchesFilter(p, 'slow')).length;
+  const unscoredCnt = state.proxies.filter((p) => proxyMatchesFilter(p, 'unscored')).length;
+  setTxt('pkTotal', allCnt);
+  setTxt('pkFree', freeCnt);
+  setTxt('pkOpenaiOk', openaiOkCnt);
+  setTxt('pkHighScore', highScoreCnt);
+  setTxt('pfcAll', allCnt);
+  setTxt('pfcFree', freeCnt);
+  setTxt('pfcBound', boundCnt);
+  setTxt('pfcSlow', slowCnt);
+  setTxt('pfcUnscored', unscoredCnt);
+
   if (!state.proxies.length) {
-    tbody.innerHTML = `<tr><td colspan="6" class="muted">暂无代理。点击上方「一键识别本机 Clash」或「批量导入端口段」。</td></tr>`;
+    tbody.innerHTML = `<tr><td colspan="6" class="muted">暂无代理。点击上方「一键识别本机 Clash」或「端口段导入」。</td></tr>`;
     return;
   }
 
@@ -2022,7 +2079,13 @@ function renderProxies() {
     }
   }
 
-  tbody.innerHTML = state.proxies
+  const rows = getFilteredSortedProxies();
+  if (!rows.length) {
+    tbody.innerHTML = `<tr><td colspan="6" class="muted">当前筛选或搜索条件下没有匹配的代理端口。</td></tr>`;
+    return;
+  }
+
+  tbody.innerHTML = rows
     .map((p) => {
       const isProbing = state.busy.probeAll || state.busy.probingIds.has(p.id);
       const isScoring =
@@ -2033,61 +2096,70 @@ function renderProxies() {
       const latCls = latMs == null ? 'pill-muted' : latMs < 300 ? 'pill-ok' : latMs < 800 ? 'pill-warn' : 'pill-danger';
       const latHtml = latMs != null
         ? `<span class="pill ${latCls} pill-xs latency-pill" title="代理测活延迟">${escapeHtml(latMs)}ms</span>`
-        : '<span class="muted">-</span>';
+        : '';
       const probeHtml = isProbing
-        ? '<span class="pill pill-info btn-inline"><span class="spinner-sm"></span>测活中…</span>'
+        ? '<span class="pill pill-info pill-xs btn-inline"><span class="spinner-sm"></span>测活中…</span>'
         : !probe
-        ? '<span class="pill pill-muted">未测活</span>'
+        ? '<span class="pill pill-muted pill-xs">未测活</span>'
         : probe.ok
-        ? `<div><strong>${escapeHtml(probe.exit_ip || '-')}</strong> <span class="pill pill-ok">${escapeHtml(probe.country || '?')}</span></div>
-           <div class="cell-main" style="margin-top:3px;"><span class="muted" style="font-size:12px;">${escapeHtml(probe.asn || '')}</span> ${latHtml}</div>`
-        : `<span class="pill pill-danger">不可用</span> <span class="muted" style="font-size:12px;">${escapeHtml(probe.error || '')}</span>`;
+        ? `<div class="cell-main">
+             <strong class="cell-ellipsis" style="font-size:12px;" title="${escapeHtml(probe.exit_ip || '-')}">${escapeHtml(probe.exit_ip || '-')}</strong>
+             <span class="pill pill-ok pill-xs">${escapeHtml(probe.country || '?')}</span>
+           </div>
+           <div class="cell-main" style="margin-top:2px;">
+             <span class="cell-ellipsis muted" style="font-size:11px;" title="${escapeHtml(probe.asn || '')}">${escapeHtml(probe.asn || '-')}</span>
+             ${latHtml}
+           </div>`
+        : `<span class="pill pill-danger pill-xs" title="${escapeHtml(probe.error || '')}">不可用</span>`;
 
       const openaiHtml = isProbing
         ? '<span class="muted">…</span>'
         : !probe
-        ? '-'
+        ? '<span class="muted">-</span>'
         : probe.openai_ok
-        ? '<span class="pill pill-ok">可达</span>'
-        : '<span class="pill pill-danger">失败</span>';
+        ? '<span class="pill pill-ok pill-xs">可达</span>'
+        : '<span class="pill pill-danger pill-xs">失败</span>';
 
       const sc = p.last_score;
-      let scoreHtml = `<button class="btn btn-secondary btn-sm btn-inline" data-pact="score" data-id="${escapeHtml(p.id)}" ${anyBgBusy ? 'disabled' : ''}>${isScoring ? '<span class="spinner-sm"></span>评分中…' : '测纯净度'}</button>`;
+      let scoreHtml = `<button class="btn btn-secondary btn-sm btn-inline" data-pact="score" data-id="${escapeHtml(p.id)}" ${anyBgBusy ? 'disabled' : ''}>测纯净度</button>`;
       if (isScoring) {
-        scoreHtml = `<span class="pill pill-info btn-inline"><span class="spinner-sm"></span>浏览器测分中…</span>`;
+        scoreHtml = `<span class="pill pill-info pill-xs btn-inline"><span class="spinner-sm"></span>测分中…</span>`;
       } else if (sc) {
         if (sc.status === 'done' && sc.score != null) {
           const cls = sc.score >= 80 ? 'pill-ok' : sc.score >= 50 ? 'pill-warn' : 'pill-danger';
-          scoreHtml = `<span class="pill ${cls}">${sc.score} 分</span> <button class="btn btn-ghost btn-sm" data-pact="score" data-id="${escapeHtml(p.id)}" ${anyBgBusy ? 'disabled' : ''}>重测</button>`;
+          scoreHtml = `<div class="cell-main"><span class="pill ${cls} pill-xs">${sc.score} 分</span><button class="btn btn-ghost btn-sm" style="padding:2px 6px;font-size:11px;" data-pact="score" data-id="${escapeHtml(p.id)}" ${anyBgBusy ? 'disabled' : ''}>重测</button></div>`;
         } else {
-          scoreHtml = `<span class="pill pill-warn">${escapeHtml(sc.error_code || sc.status)}</span> <button class="btn btn-ghost btn-sm" data-pact="score" data-id="${escapeHtml(p.id)}" ${anyBgBusy ? 'disabled' : ''}>重测</button>`;
+          scoreHtml = `<div class="cell-main"><span class="pill pill-warn pill-xs">${escapeHtml(sc.error_code || sc.status)}</span><button class="btn btn-ghost btn-sm" style="padding:2px 6px;font-size:11px;" data-pact="score" data-id="${escapeHtml(p.id)}" ${anyBgBusy ? 'disabled' : ''}>重测</button></div>`;
         }
       }
 
       const bound = p.bound_accounts || [];
+      const boundText = bound.length === 1 ? (bound[0].email || bound[0].cpa_name) : '';
       const boundHtml = bound.length === 0
-        ? '<span class="pill pill-muted">空闲</span>'
+        ? '<span class="pill pill-muted pill-xs">空闲</span>'
         : bound.length === 1
-        ? `<span class="pill pill-info">${escapeHtml(bound[0].email || bound[0].cpa_name)}</span>`
-        : `<span class="pill pill-danger">多号共用 (${bound.length})</span>`;
+        ? `<span class="pill pill-info pill-xs cell-ellipsis" style="max-width:100%;" title="${escapeHtml(boundText)}">${escapeHtml(boundText)}</span>`
+        : `<span class="pill pill-danger pill-xs">多号共用 (${bound.length})</span>`;
 
       return `
         <tr>
           <td>
-            <div><strong>${escapeHtml(p.label)}</strong></div>
-            <div class="muted" style="font-size:12px;"><code>${escapeHtml(p.display_url)}</code></div>
+            <div class="cell-main">
+              <strong class="cell-ellipsis" style="font-size:13px;" title="${escapeHtml(p.label)}">${escapeHtml(p.label)}</strong>
+            </div>
+            <div class="cell-sub" title="${escapeHtml(p.display_url)}">${escapeHtml(p.display_url)}</div>
           </td>
           <td>${probeHtml}</td>
           <td>${openaiHtml}</td>
           <td>${scoreHtml}</td>
           <td>${boundHtml}</td>
-          <td>
-            <div class="btn-row">
+          <td style="text-align:right;">
+            <div class="row-actions">
               <button class="btn btn-secondary btn-sm btn-inline" data-pact="probe" data-id="${escapeHtml(p.id)}" ${isProbing ? 'disabled' : ''}>
-                ${isProbing ? '<span class="spinner-sm"></span>测活中' : '测活'}
+                ${isProbing ? '<span class="spinner-sm"></span>' : '测活'}
               </button>
               <button class="btn btn-secondary btn-sm" data-pact="edit" data-id="${escapeHtml(p.id)}">编辑</button>
-              <button class="btn btn-danger btn-sm" data-pact="del" data-id="${escapeHtml(p.id)}">删除</button>
+              <button class="btn btn-ghost btn-sm" style="color:var(--danger);" data-pact="del" data-id="${escapeHtml(p.id)}">删除</button>
             </div>
           </td>
         </tr>`;
@@ -3282,6 +3354,31 @@ function bindEvents() {
   $('accountSortSelect')?.addEventListener('change', (e) => {
     state.accountSort = e.target.value || 'default';
     renderAccounts();
+  });
+
+  // Proxies toolbar filters, search, sort & KPI shortcuts
+  $('proxyFilterPills')?.querySelectorAll('.filter-pill').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      state.proxyFilter = btn.dataset.pfilter || 'all';
+      $('proxyFilterPills').querySelectorAll('.filter-pill').forEach((b) => b.classList.toggle('active', b === btn));
+      renderProxies();
+    });
+  });
+  $('proxySearchInput')?.addEventListener('input', (e) => {
+    state.proxySearch = e.target.value || '';
+    renderProxies();
+  });
+  $('proxySortSelect')?.addEventListener('change', (e) => {
+    state.proxySort = e.target.value || 'default';
+    renderProxies();
+  });
+  $('proxyKpiGrid')?.querySelectorAll('.health-kpi[data-pkpi]').forEach((card) => {
+    card.addEventListener('click', () => {
+      const f = card.dataset.pkpi || 'all';
+      state.proxyFilter = f;
+      $('proxyFilterPills')?.querySelectorAll('.filter-pill').forEach((b) => b.classList.toggle('active', b.dataset.pfilter === f));
+      renderProxies();
+    });
   });
 
   // Slide-over Account Detail Drawer

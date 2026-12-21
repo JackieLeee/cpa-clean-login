@@ -122,8 +122,8 @@
                 <th style="width:92px;">状态</th>
                 <th style="width:200px;">绑定出口</th>
                 <th style="width:155px;">调度 / 529</th>
-                <th style="width:150px;">指纹</th>
-                <th style="width:176px;text-align:right;">操作</th>
+                <th style="width:140px;">指纹</th>
+                <th style="width:214px;text-align:right;">操作</th>
               </tr>
             </thead>
             <tbody id="accountsTbody"></tbody>
@@ -289,19 +289,38 @@
 
       <!-- Tab 2: Clash Proxies -->
       <section id="tab-proxies" class="tab-panel">
-        <div class="panel-header">
+        <div class="panel-header" style="margin-bottom:14px;">
           <div>
-            <h2>Clash 代理池（50 端口管理）</h2>
-            <p class="muted">支持端口段批量生成与 Clash YAML <code>listeners</code> 导入，自动标出端口占用防止多号同 IP。</p>
+            <h2>Clash 代理池</h2>
+            <p class="muted">管理专属出口端口，支持自动识别本机 Clash、测活延迟分级与 IP 纯净度批量评分。</p>
           </div>
           <div class="btn-row">
-            <button id="discoverClashBtn" class="btn btn-primary" type="button">一键识别本机 Clash</button>
-            <button id="probeAllBtn" class="btn btn-secondary" type="button">全量测活</button>
-            <button id="scoreBatchBtn" class="btn btn-secondary" type="button">批量测纯净度</button>
-            <button id="openRangeImportBtn" class="btn btn-secondary" type="button">批量导入端口段</button>
-            <button id="openYamlImportBtn" class="btn btn-secondary" type="button">导入 Clash YAML</button>
-            <button id="openAddProxyBtn" class="btn btn-secondary" type="button">+ 手动添加</button>
+            <button id="discoverClashBtn" class="btn btn-primary btn-sm" type="button">一键识别本机 Clash</button>
+            <button id="probeAllBtn" class="btn btn-secondary btn-sm" type="button">全量测活</button>
+            <button id="scoreBatchBtn" class="btn btn-secondary btn-sm" type="button">批量测纯净度</button>
+            <button id="openRangeImportBtn" class="btn btn-secondary btn-sm" type="button">端口段导入</button>
+            <button id="openYamlImportBtn" class="btn btn-secondary btn-sm" type="button">导入 YAML</button>
+            <button id="openAddProxyBtn" class="btn btn-secondary btn-sm" type="button">+ 手动添加</button>
           </div>
+        </div>
+
+        <div class="health-kpi-grid" id="proxyKpiGrid">
+          <button type="button" class="health-kpi" data-pkpi="all">
+            <span class="kpi-dot dot-muted"></span>
+            <div><span class="stat-label">总端口数</span><strong id="pkTotal">0</strong></div>
+          </button>
+          <button type="button" class="health-kpi" data-pkpi="free">
+            <span class="kpi-dot dot-ok"></span>
+            <div><span class="stat-label">空闲可用</span><strong id="pkFree">0</strong></div>
+          </button>
+          <button type="button" class="health-kpi" data-pkpi="openai_ok">
+            <span class="kpi-dot dot-ok"></span>
+            <div><span class="stat-label">OpenAI 可达</span><strong id="pkOpenaiOk">0</strong></div>
+          </button>
+          <button type="button" class="health-kpi" data-pkpi="high_score">
+            <span class="kpi-dot dot-warn"></span>
+            <div><span class="stat-label">高纯净 (≥80分)</span><strong id="pkHighScore">0</strong></div>
+          </button>
         </div>
 
         <div id="proxyBatchScoreBar" class="alert alert-info hidden">
@@ -312,16 +331,35 @@
           <button id="stopBatchScoreBtn" class="btn btn-danger btn-sm" type="button">停止批量测分</button>
         </div>
 
-        <div class="table-wrap">
-          <table>
+        <div class="accounts-toolbar">
+          <div class="filter-pills" id="proxyFilterPills">
+            <button type="button" class="filter-pill active" data-pfilter="all">全部 <span id="pfcAll">0</span></button>
+            <button type="button" class="filter-pill" data-pfilter="free">空闲 <span id="pfcFree">0</span></button>
+            <button type="button" class="filter-pill" data-pfilter="bound">已绑定 <span id="pfcBound">0</span></button>
+            <button type="button" class="filter-pill" data-pfilter="slow">高延迟/异常 <span id="pfcSlow">0</span></button>
+            <button type="button" class="filter-pill" data-pfilter="unscored">未评分 <span id="pfcUnscored">0</span></button>
+          </div>
+          <div class="toolbar-right">
+            <input id="proxySearchInput" type="search" class="search-input" placeholder="搜索标签 / 端口 / IP / 账号…">
+            <select id="proxySortSelect" class="sort-select" title="排序方式">
+              <option value="default">默认顺序</option>
+              <option value="latency_asc">延迟 ↑</option>
+              <option value="score_desc">纯净度 ↓</option>
+              <option value="free_first">空闲优先</option>
+            </select>
+          </div>
+        </div>
+
+        <div class="table-wrap proxies-table-wrap">
+          <table class="accounts-table proxies-table">
             <thead>
               <tr>
                 <th>标签 / 代理地址</th>
-                <th>出口 IP / 地区 / 延迟</th>
-                <th>OpenAI 连通</th>
-                <th>IP 纯净度评分</th>
-                <th>已绑定账号</th>
-                <th>操作</th>
+                <th style="width:230px;">出口 IP / 地区 / 延迟</th>
+                <th style="width:82px;">OpenAI</th>
+                <th style="width:128px;">纯净度</th>
+                <th style="width:196px;">已绑定账号</th>
+                <th style="width:176px;text-align:right;">操作</th>
               </tr>
             </thead>
             <tbody id="proxiesTbody"></tbody>
@@ -333,10 +371,30 @@
       <section id="tab-workspace" class="tab-panel">
         <div class="workspace-layout">
           <div class="workspace-main">
-            <div id="workspaceEmpty" class="empty-card">
-              <h3>当前没有进行中的登录窗口</h3>
-              <p class="muted">在「Codex 账号」页点击 <strong>+ 新增干净登录</strong> 或对已有账号点击 <strong>定向续登</strong>，隔离浏览器画面会全幅呈现在这里。右侧 2FA 工具可随时使用。</p>
-              <button id="workspaceStartBtn" class="btn btn-primary" type="button">+ 开始新的干净登录</button>
+            <div id="workspaceEmpty" class="empty-card ws-empty-card">
+              <div class="ws-empty-icon">🖥</div>
+              <h3>隔离登录工作台就绪</h3>
+              <p class="muted">每个账号在独立的 Xvfb + Camoucat 指纹与专属 Clash 出口中完成 OAuth 登录，避免串号与环境污染。</p>
+              <div class="ws-steps-grid">
+                <div class="ws-step-card">
+                  <span class="ws-step-num">1</span>
+                  <strong>选择出口与凭据</strong>
+                  <span class="muted">右侧可随时预载 <code>----</code> 四段凭据与 2FA 密钥</span>
+                </div>
+                <div class="ws-step-card">
+                  <span class="ws-step-num">2</span>
+                  <strong>远程完成登录</strong>
+                  <span class="muted">noVNC 画面实时呈现，一键注入密码与验证码</span>
+                </div>
+                <div class="ws-step-card">
+                  <span class="ws-step-num">3</span>
+                  <strong>自动隔离归档</strong>
+                  <span class="muted">写入 CPA 代理与 <code>websockets</code> 并自动指纹自检</span>
+                </div>
+              </div>
+              <div class="btn-row" style="justify-content:center;margin-top:18px;">
+                <button id="workspaceStartBtn" class="btn btn-primary" type="button">+ 开始新的干净登录</button>
+              </div>
             </div>
 
             <div id="workspaceActive" class="hidden">
@@ -390,7 +448,7 @@
                   <option value="">选择已保存账号凭据…</option>
                 </select>
                 <div class="inline-pair">
-                  <input id="wsVaultRawInput" type="text" autocomplete="off" spellcheck="false" placeholder="粘贴 账号----密码----2FA----取码链接">
+                  <input id="wsVaultRawInput" type="text" autocomplete="off" spellcheck="false" placeholder="粘贴四段凭据（---- 分隔）">
                   <button id="wsVaultParseBtn" class="btn btn-secondary btn-sm" style="flex-shrink:0;" type="button">解析</button>
                 </div>
                 <label class="inline-check">
@@ -523,26 +581,47 @@
               <input id="cfgIdentityUrl" type="url">
             </label>
           </div>
-          <div class="settings-toggles">
-            <label class="inline-check">
-              <input id="cfgAutoIdentityCheck" type="checkbox" checked>
-              <span>新增干净登录后自动执行指纹自检</span>
+          <div class="settings-section-label">自动化与默认策略</div>
+          <div class="settings-toggles-grid">
+            <label class="toggle-card" for="cfgAutoIdentityCheck">
+              <div class="toggle-card-text">
+                <strong>自动指纹自检</strong>
+                <span class="muted">新增干净登录后自动验证 WebRTC / GPU / UA</span>
+              </div>
+              <input id="cfgAutoIdentityCheck" type="checkbox" class="toggle-input" checked>
+              <span class="toggle-track"><span class="toggle-thumb"></span></span>
             </label>
-            <label class="inline-check">
-              <input id="cfgEnableWsOnNew" type="checkbox" checked>
-              <span>新增账号时统一开启 <code>"websockets": true</code></span>
+            <label class="toggle-card" for="cfgEnableWsOnNew">
+              <div class="toggle-card-text">
+                <strong>默认开启 WebSockets</strong>
+                <span class="muted">新增账号自动写入 <code>"websockets": true</code></span>
+              </div>
+              <input id="cfgEnableWsOnNew" type="checkbox" class="toggle-input" checked>
+              <span class="toggle-track"><span class="toggle-thumb"></span></span>
             </label>
-            <label class="inline-check">
-              <input id="cfgAutoProbe" type="checkbox" checked>
-              <span>代理池新增或导入后自动测活</span>
+            <label class="toggle-card" for="cfgAutoProbe">
+              <div class="toggle-card-text">
+                <strong>导入代理自动测活</strong>
+                <span class="muted">新增或批量导入 Clash 端口后自动测 IP 与延迟</span>
+              </div>
+              <input id="cfgAutoProbe" type="checkbox" class="toggle-input" checked>
+              <span class="toggle-track"><span class="toggle-thumb"></span></span>
             </label>
-            <label class="inline-check">
-              <input id="cfgPrewarmWorker" type="checkbox" checked>
-              <span>后台预热隔离显示与浏览器内核（加快启动速度）</span>
+            <label class="toggle-card" for="cfgPrewarmWorker">
+              <div class="toggle-card-text">
+                <strong>预热隔离浏览器内核</strong>
+                <span class="muted">后台常驻 standby Xvfb 进程，登录秒开</span>
+              </div>
+              <input id="cfgPrewarmWorker" type="checkbox" class="toggle-input" checked>
+              <span class="toggle-track"><span class="toggle-thumb"></span></span>
             </label>
-            <label class="inline-check">
-              <input id="cfgAutoPrune" type="checkbox">
-              <span>自动清理 CPA 中已移除的本地隔离记录（慎用）</span>
+            <label class="toggle-card toggle-card-warn" for="cfgAutoPrune">
+              <div class="toggle-card-text">
+                <strong>自动清理已移除账号</strong>
+                <span class="muted">CPA 中删除的凭证同步清理本地 Profile（慎用）</span>
+              </div>
+              <input id="cfgAutoPrune" type="checkbox" class="toggle-input">
+              <span class="toggle-track"><span class="toggle-thumb"></span></span>
             </label>
           </div>
           <div class="form-footer">
