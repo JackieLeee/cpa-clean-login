@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>CPA Clean Login · Codex 干净登录控制台</title>
+  <title>CPA Cockpit · Codex 账号隔离与调度中台</title>
   <link rel="icon" type="image/svg+xml" href="/favicon.svg">
   <link rel="apple-touch-icon" href="/favicon.svg">
   <link rel="stylesheet" href="/styles.css">
@@ -12,8 +12,8 @@
   <div id="authGate" class="auth-gate hidden">
     <div class="auth-card">
       <div class="auth-brand">
-        <img src="/favicon.svg" class="brand-icon" alt="CPA Clean Login">
-        <h1>CPA Clean Login</h1>
+        <img src="/favicon.svg" class="brand-icon" alt="CPA Cockpit">
+        <h1>CPA Cockpit</h1>
       </div>
       <p class="muted">请输入服务启动时打印的 Admin Token（或环境变量 <code>CPA_CLEAN_LOGIN_ADMIN_TOKEN</code>）。</p>
       <form id="authForm">
@@ -30,10 +30,10 @@
   <div id="appShell" class="app-shell hidden">
     <header class="topbar">
       <div class="brand">
-        <img src="/favicon.svg" class="brand-icon" alt="CPA Clean Login">
+        <img src="/favicon.svg" class="brand-icon" alt="CPA Cockpit">
         <div>
-          <div class="brand-title">CPA Clean Login</div>
-          <div class="brand-sub">Codex 一号一指纹一独立出口 · Ubuntu + noVNC</div>
+          <div class="brand-title">CPA Cockpit</div>
+          <div class="brand-sub">Codex 账号隔离、健康巡检与路由调度中台</div>
         </div>
       </div>
 
@@ -355,11 +355,11 @@
             <thead>
               <tr>
                 <th>标签 / 代理地址</th>
-                <th style="width:230px;">出口 IP / 地区 / 延迟</th>
-                <th style="width:82px;">OpenAI</th>
-                <th style="width:128px;">纯净度</th>
-                <th style="width:196px;">已绑定账号</th>
-                <th style="width:176px;text-align:right;">操作</th>
+                <th style="width:305px;">出口 IP / 地区 / 延迟</th>
+                <th style="width:74px;">OpenAI</th>
+                <th style="width:118px;">纯净度</th>
+                <th style="width:228px;">已绑定账号</th>
+                <th style="width:164px;text-align:right;">操作</th>
               </tr>
             </thead>
             <tbody id="proxiesTbody"></tbody>

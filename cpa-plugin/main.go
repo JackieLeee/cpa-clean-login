@@ -224,7 +224,7 @@ func handleMethod(method string, request []byte) ([]byte, error) {
 			Resources: []managementResource{{
 				Path:        resourceUIPath,
 				Menu:        cfg.MenuTitle,
-				Description: "Camoucat 指纹隔离登录、Clash 代理池、SIWC 绑定与健康巡检控制台。",
+				Description: "CPA Cockpit：Codex 指纹隔离登录、Clash 代理池、SIWC、降智评测与 529 降权调度中台。",
 			}},
 		})
 	case "management.handle":

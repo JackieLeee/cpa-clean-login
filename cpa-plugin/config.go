@@ -7,7 +7,7 @@ import (
 
 const (
 	defaultSidecarURL = "http://login.lan"
-	defaultMenuTitle  = "Clean Login"
+	defaultMenuTitle  = "CPA Cockpit"
 )
 
 type pluginConfig struct {

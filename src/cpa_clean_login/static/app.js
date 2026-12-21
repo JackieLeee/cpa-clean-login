@@ -219,6 +219,27 @@ function accountMatchesFilter(a, filter) {
   return true;
 }
 
+function isAbnormalAccount(a) {
+  const st = String(a.cpa_status || '').trim().toLowerCase();
+  return Boolean(
+    a.requires_sign_in ||
+    a.unavailable ||
+    a.missing_in_cpa ||
+    a.proxy_drift ||
+    isHealthBadAccount(a) ||
+    isFpWarnAccount(a) ||
+    (a.hits_529_window ?? 0) > 0 ||
+    (st && !['active', 'disabled', 'pending_login'].includes(st))
+  );
+}
+
+function accountSortTier(a) {
+  if (a.vault_only) return 0;
+  if (isAbnormalAccount(a)) return 1;
+  if (a.disabled) return 3;
+  return 2;
+}
+
 function getFilteredSortedAccounts() {
   const q = (state.accountSearch || '').trim().toLowerCase();
   const list = state.accounts.filter((a) => {
@@ -240,6 +261,8 @@ function getFilteredSortedAccounts() {
     list.sort((a, b) => (b.cpa_priority ?? 0) - (a.cpa_priority ?? 0));
   } else if (sort === 'email_asc') {
     list.sort((a, b) => String(a.email || a.cpa_name || '').localeCompare(String(b.email || b.cpa_name || '')));
+  } else {
+    list.sort((a, b) => accountSortTier(a) - accountSortTier(b));
   }
   return list;
 }
@@ -899,8 +922,9 @@ function renderAccounts() {
       const vaultPill = a.has_vault ? '<span class="pill pill-info pill-xs" title="凭据库已保存账号密码/2FA">凭据</span>' : '';
       const subText = `${a.cpa_name}${a.plan_type ? ` · ${a.plan_type}` : ''}`;
 
+      const abnormalCls = isAbnormalAccount(a) ? ' class="acct-abnormal-row"' : '';
       return `
-        <tr>
+        <tr${abnormalCls}>
           <td>
             <div class="cell-main">
               <span class="cell-email" data-act="drawer" data-name="${escapeHtml(a.cpa_name)}" title="点击查看详情：${escapeHtml(displayName)}">${escapeHtml(displayName)}</span>
@@ -2141,8 +2165,9 @@ function renderProxies() {
         ? `<span class="pill pill-info pill-xs cell-ellipsis" style="max-width:100%;" title="${escapeHtml(boundText)}">${escapeHtml(boundText)}</span>`
         : `<span class="pill pill-danger pill-xs">多号共用 (${bound.length})</span>`;
 
+      const abnormalCls = isAbnormalAccount(a) ? ' class="acct-abnormal-row"' : '';
       return `
-        <tr>
+        <tr${abnormalCls}>
           <td>
             <div class="cell-main">
               <strong class="cell-ellipsis" style="font-size:13px;" title="${escapeHtml(p.label)}">${escapeHtml(p.label)}</strong>

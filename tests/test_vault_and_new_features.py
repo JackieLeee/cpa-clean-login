@@ -103,6 +103,58 @@ def test_pending_vault_accounts_pinned_to_top(
         assert second["has_vault"] is True
 
 
+def test_abnormal_accounts_sorted_right_below_pending_vault(
+    tmp_store: StateStore,
+    identity_generator: Any,
+) -> None:
+    fake_cpa = FakeCPAServer()
+    fake_cpa.credentials.append(
+        {
+            "name": "codex-relogin@example.com.json",
+            "provider": "codex",
+            "auth_index": "idx-relogin",
+            "email": "relogin@example.com",
+            "status": "active",
+            "requires_sign_in": True,
+            "priority": 0,
+            "weight": 1,
+        }
+    )
+    fake_cpa.credentials.append(
+        {
+            "name": "codex-disabled@example.com.json",
+            "provider": "codex",
+            "auth_index": "idx-disabled",
+            "email": "disabled@example.com",
+            "status": "disabled",
+            "disabled": True,
+            "priority": 0,
+            "weight": 0,
+        }
+    )
+    manager = SessionManager(
+        tmp_store,
+        cpa_client_factory=lambda base_url, key: CPAClient(base_url, key, transport=fake_cpa.transport()),
+        identity_generator=identity_generator,
+        auto_probe_enabled=False,
+    )
+    app = create_app(store=tmp_store, session_manager=manager)
+    with TestClient(app) as client:
+        client.post(
+            "/api/vault/import",
+            headers=_headers(),
+            json={"text": "pending@icloud.com----p1----JBSWY3DPEHPK3PXP"},
+        )
+        rows = client.get("/api/accounts", headers=_headers()).json()["accounts"]
+        emails = [r["email"] for r in rows]
+        assert emails == [
+            "pending@icloud.com",
+            "relogin@example.com",
+            "existing@example.com",
+            "disabled@example.com",
+        ]
+
+
 @pytest.mark.asyncio
 async def test_extract_and_fetch_email_verification_code() -> None:
     code, field = extract_verification_code_from_response(json_data={"ok": True, "data": {"code": "482910"}})

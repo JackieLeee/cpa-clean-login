@@ -575,6 +575,15 @@ body.is-embedded .main-content { padding: 14px 16px 32px; }
 .accounts-table tbody tr.vault-pending-row:hover {
   background: rgba(56, 189, 248, 0.1);
 }
+.accounts-table tbody tr.acct-abnormal-row td:first-child {
+  box-shadow: inset 3px 0 0 var(--danger);
+}
+.accounts-table tbody tr.acct-abnormal-row {
+  background: rgba(239, 68, 68, 0.045);
+}
+.accounts-table tbody tr.acct-abnormal-row:hover {
+  background: rgba(239, 68, 68, 0.085);
+}
 .accounts-table .cell-main {
   display: flex;
   align-items: center;

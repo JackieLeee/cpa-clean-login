@@ -550,7 +550,32 @@ class SessionManager:
                 }
             )
 
-        all_rows = pending_vault_rows + merged
+        def _account_sort_tier(row: dict[str, Any]) -> int:
+            if row.get("vault_only"):
+                return 0
+            cpa_st = str(row.get("cpa_status") or "").strip().lower()
+            id_info = row.get("identity") or {}
+            chk = row.get("last_identity_check") or {}
+            is_abnormal = bool(
+                row.get("requires_sign_in")
+                or row.get("unavailable")
+                or row.get("missing_in_cpa")
+                or row.get("proxy_drift")
+                or row.get("audio_status") == "unavailable"
+                or row.get("candy_status") == "degraded"
+                or row.get("health_verdict") == "degraded"
+                or (row.get("hits_529_window") or 0) > 0
+                or id_info.get("os_renderer_mismatch")
+                or chk.get("status") in ("fail", "error")
+                or (cpa_st and cpa_st not in ("active", "disabled", "pending_login"))
+            )
+            if is_abnormal:
+                return 1
+            if row.get("disabled"):
+                return 3
+            return 2
+
+        all_rows = sorted(pending_vault_rows + merged, key=_account_sort_tier)
 
         return {
             "accounts": all_rows,

@@ -1,6 +1,6 @@
-# CPA Clean Login
+# CPA Cockpit
 
-面向 **无桌面 Ubuntu + CLIProxyAPI (CPA v8) + Clash 多端口多 IP** 的 Codex 干净登录与指纹隔离插件服务（Sidecar）。
+> 原名 `cpa-clean-login`。面向 **无桌面 Ubuntu + CLIProxyAPI (CPA v8) + Clash 多端口多 IP** 的 **Codex 账号隔离、健康巡检与路由调度中台**（数据目录 `~/.config/cpa-clean-login`、服务名 `cpa-clean-login.service` 与插件 ID `cpa-clean-login` 均保持向后兼容）。
 
 > **核心边界**：**一个 Codex 账号 = 一套固定 Camoucat/Camoufox 硬件指纹（`identity.json`）+ 一个独立持久浏览器目录（`profile/`）+ 一个专属 Clash 出口端口**。浏览器登录、CPA 换取 OAuth Token、以及后续日常 API 请求与刷新，三腿强制走同一个 Clash 出口。
 

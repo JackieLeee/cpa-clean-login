@@ -1,6 +1,6 @@
-# cpa-clean-login CPA/CPAMP 桥接插件
+# CPA Cockpit — CPA/CPAMP 桥接插件
 
-这是一个零外部依赖的 **CLIProxyAPI C ABI v1** 动态库桥接插件（`buildmode=c-shared`），用于在 **CPA Management Center / CPAMP** 侧边栏直接嵌入 `cpa-clean-login` 控制台，同时保留独立 Python sidecar（隔离浏览器 / Xvfb / noVNC / 凭据库 / 健康巡检）的进程隔离与稳定性。
+这是一个零外部依赖的 **CLIProxyAPI C ABI v1** 动态库桥接插件（`buildmode=c-shared`），用于在 **CPA Management Center / CPAMP** 侧边栏直接嵌入 **CPA Cockpit** 控制台（保持插件 ID `cpa-clean-login` 兼容既有配置）。
 
 ## 1. 在 Ubuntu 上编译 `.so`
 
