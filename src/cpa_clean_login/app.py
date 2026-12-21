@@ -383,6 +383,58 @@ def create_app(
         req = body or NotificationTestRequest()
         return await manager.health_engine.test_notification(req.title, req.message)
 
+    # ---- Integrated cpa-codex-candy-eval Proxy (v8 Management) ----
+
+    @app.get("/api/candy-eval/state", dependencies=[Depends(require_admin)])
+    async def api_candy_eval_state() -> dict[str, Any]:
+        try:
+            data = await manager.get_cpa_client().candy_eval_request("GET", "/state")
+            return {"installed": True, **data}
+        except CPAClientError as exc:
+            if exc.status_code == 404:
+                return {"installed": False, "credentials": [], "error": "CPA 未安装 cpa-codex-candy-eval 插件"}
+            raise
+
+    @app.post("/api/candy-eval/run/{kind}", dependencies=[Depends(require_admin)])
+    async def api_candy_eval_run(kind: str, body: dict[str, Any]) -> dict[str, Any]:
+        allowed = {"candy": "/candy/run", "fingerprint": "/fingerprint/run", "pelican": "/pelican/run", "siwc": "/siwc/run"}
+        subpath = allowed.get(kind)
+        if not subpath:
+            raise HTTPException(status_code=400, detail=f"Unsupported candy-eval test kind: {kind}")
+        return await manager.get_cpa_client().candy_eval_request("POST", subpath, payload=body)
+
+    @app.post("/api/candy-eval/cancel", dependencies=[Depends(require_admin)])
+    async def api_candy_eval_cancel(body: dict[str, Any]) -> dict[str, Any]:
+        return await manager.get_cpa_client().candy_eval_request("POST", "/cancel", payload=body)
+
+    @app.delete("/api/candy-eval/records/{scope}", dependencies=[Depends(require_admin)])
+    async def api_candy_eval_clear_records(scope: str) -> dict[str, Any]:
+        allowed = {
+            "all": "/records",
+            "candy": "/candy/records",
+            "fingerprint": "/fingerprint/records",
+            "pelican": "/pelican/records",
+            "siwc": "/siwc/records",
+        }
+        subpath = allowed.get(scope)
+        if not subpath:
+            raise HTTPException(status_code=400, detail=f"Unsupported record scope: {scope}")
+        return await manager.get_cpa_client().candy_eval_request("DELETE", subpath)
+
+    @app.get("/api/candy-eval/record/{kind}", dependencies=[Depends(require_admin)])
+    async def api_candy_eval_get_record(
+        kind: str,
+        credential_id: str = Query(...),
+        id: str = Query(...),
+    ) -> dict[str, Any]:
+        if kind not in ("fingerprint", "pelican"):
+            raise HTTPException(status_code=400, detail=f"Unsupported record kind: {kind}")
+        return await manager.get_cpa_client().candy_eval_request(
+            "GET",
+            f"/{kind}/record",
+            params={"credential_id": credential_id, "id": id},
+        )
+
     # ---- Login Sessions ----
 
     @app.post("/api/login/start", dependencies=[Depends(require_admin)])

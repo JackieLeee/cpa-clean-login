@@ -456,15 +456,34 @@ class CPAClient:
         credential_ids: list[str],
     ) -> dict[str, Any]:
         """Trigger cpa-codex-candy-eval candy runs over CPA v8 management API."""
+        return await self.candy_eval_request(
+            "POST",
+            "/candy/run",
+            payload={
+                "model": model,
+                "effort": effort,
+                "runs": runs,
+                "credential_ids": credential_ids,
+            },
+        )
+
+    async def candy_eval_request(
+        self,
+        method: str,
+        subpath: str,
+        *,
+        params: dict[str, Any] | None = None,
+        payload: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Call any cpa-codex-candy-eval plugin endpoint over CPA v8 management API."""
+        clean_sub = subpath if subpath.startswith("/") else f"/{subpath}"
+        url = f"/v8/management/plugins/cpa-codex-candy-eval{clean_sub}"
         async with self._client() as client:
-            resp = await client.post(
-                "/v8/management/plugins/cpa-codex-candy-eval/candy/run",
-                json={
-                    "model": model,
-                    "effort": effort,
-                    "runs": runs,
-                    "credential_ids": credential_ids,
-                },
+            resp = await client.request(
+                method.upper(),
+                url,
+                params=params,
+                json=payload,
             )
             if resp.status_code >= 400:
                 raise CPAClientError(_extract_error_message(resp), status_code=resp.status_code)

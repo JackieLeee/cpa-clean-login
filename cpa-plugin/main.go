@@ -285,8 +285,11 @@ func handleManagement(request []byte) managementResponse {
 	}
 	return managementResponse{
 		StatusCode: http.StatusOK,
-		Headers:    http.Header{"Content-Type": []string{"text/html; charset=utf-8"}},
-		Body:       renderEmbedHTML(cfg),
+		Headers: http.Header{
+			"Content-Type":  []string{"text/html; charset=utf-8"},
+			"Cache-Control": []string{"no-store"},
+		},
+		Body: renderEmbedHTML(cfg),
 	}
 }
 

@@ -121,12 +121,42 @@ func renderEmbedHTML(cfg pluginConfig) []byte {
       color: #0b1120;
       font-weight: 600;
     }
+    .frame-wrap {
+      position: relative;
+      flex: 1;
+      min-height: 0;
+      width: 100%%;
+      display: flex;
+    }
     .frame {
       flex: 1;
       width: 100%%;
+      height: 100%%;
       border: 0;
       background: var(--bg);
     }
+    .frame-fallback {
+      position: absolute;
+      inset: 0;
+      display: none;
+      align-items: center;
+      justify-content: center;
+      padding: 24px;
+      background: var(--bg);
+      color: var(--text);
+    }
+    .frame-fallback.show { display: flex; }
+    .fallback-card {
+      max-width: 460px;
+      width: 100%%;
+      background: var(--bar);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 20px;
+      text-align: center;
+    }
+    .fallback-card h3 { margin: 0 0 8px; font-size: 16px; }
+    .fallback-card p { margin: 0 0 14px; font-size: 13px; color: var(--muted); line-height: 1.5; }
     .notice {
       display: none;
       padding: 8px 14px;
@@ -154,19 +184,48 @@ func renderEmbedHTML(cfg pluginConfig) []byte {
     <div id="mixedNotice" class="notice">
       当前管理面板使用 HTTPS，而 sidecar 地址为 HTTP。若 iframe 被浏览器拦截，请点击右上角「新窗口打开」，或在 Caddy 为 <code>sidecar_url</code> 配置 HTTPS。
     </div>
-    <iframe id="sidecarFrame" class="frame" src="%s" allow="clipboard-read; clipboard-write; fullscreen"></iframe>
+    <div class="frame-wrap">
+      <iframe id="sidecarFrame" class="frame" src="%s" referrerpolicy="no-referrer" allow="clipboard-read; clipboard-write; fullscreen"></iframe>
+      <div id="frameFallback" class="frame-fallback">
+        <div class="fallback-card">
+          <h3>无法在 CPAMP 内嵌打开控制台</h3>
+          <p>浏览器或 CPAMP 沙箱策略限制了内嵌加载 <code>%s</code>（或该地址暂时不可达）。请点击下方按钮在新窗口中直接打开，或检查 Caddy / 网络配置。</p>
+          <a class="btn btn-primary" href="%s" target="_blank" rel="noopener noreferrer">在新窗口打开 %s</a>
+        </div>
+      </div>
+    </div>
   </div>
   <script>
     (function () {
       var sidecarUrl = %q;
       var statusUrl = '/v8/management%s';
       var frame = document.getElementById('sidecarFrame');
+      var fallback = document.getElementById('frameFallback');
       var badge = document.getElementById('statusBadge');
       var notice = document.getElementById('mixedNotice');
+      var loaded = false;
+      var loadTimer = setTimeout(function () {
+        if (!loaded) fallback.classList.add('show');
+      }, 5000);
+      frame.addEventListener('load', function () {
+        loaded = true;
+        clearTimeout(loadTimer);
+        fallback.classList.remove('show');
+      });
+      frame.addEventListener('error', function () {
+        clearTimeout(loadTimer);
+        fallback.classList.add('show');
+      });
       if (location.protocol === 'https:' && sidecarUrl.indexOf('http://') === 0) {
         notice.classList.add('show');
       }
       document.getElementById('reloadBtn').addEventListener('click', function () {
+        loaded = false;
+        fallback.classList.remove('show');
+        clearTimeout(loadTimer);
+        loadTimer = setTimeout(function () {
+          if (!loaded) fallback.classList.add('show');
+        }, 5000);
         frame.src = sidecarUrl;
         checkStatus();
       });
@@ -200,7 +259,7 @@ func renderEmbedHTML(cfg pluginConfig) []byte {
     })();
   </script>
 </body>
-</html>`, title, title, targetURL, targetURL, targetURL, targetURL, cfg.SidecarURL, statusPath)
+</html>`, title, title, targetURL, targetURL, targetURL, targetURL, targetURL, targetURL, targetURL, cfg.SidecarURL, statusPath)
 
 	return []byte(page)
 }

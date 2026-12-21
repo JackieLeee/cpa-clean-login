@@ -280,6 +280,72 @@ input:focus, select:focus, textarea:focus { outline: 2px solid rgba(56, 189, 248
   background: var(--border);
   margin: 10px 0;
 }
+.compact-status-strip {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 7px 12px;
+  margin-bottom: 10px;
+}
+.compact-status-left {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+.health-card-block {
+  padding: 13px 16px;
+  margin-bottom: 12px;
+}
+.candy-panel {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  padding: 14px 16px;
+}
+.candy-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  margin-bottom: 12px;
+}
+.candy-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin-bottom: 12px;
+}
+.candy-controls {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.candy-controls input,
+.candy-controls select {
+  padding: 5px 9px;
+  font-size: 12px;
+}
+.latency-pill {
+  font-variant-numeric: tabular-nums;
+}
+.pelican-preview-frame {
+  width: 100%;
+  height: 460px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: #ffffff;
+}
 .modal-section-title {
   font-size: 12px;
   font-weight: 600;

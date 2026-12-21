@@ -3,8 +3,28 @@ import RFB from './vendor/novnc/core/rfb.js';
 const TOKEN_STORAGE_KEY = 'cpa_clean_login_admin_token';
 const THEME_STORAGE_KEY = 'cpa_clean_login_theme';
 
+function storageGet(key, fallback = '') {
+  try {
+    return window.localStorage.getItem(key) || fallback;
+  } catch {
+    return fallback;
+  }
+}
+
+function storageSet(key, val) {
+  try {
+    window.localStorage.setItem(key, val);
+  } catch {}
+}
+
+function storageRemove(key) {
+  try {
+    window.localStorage.removeItem(key);
+  } catch {}
+}
+
 const state = {
-  token: localStorage.getItem(TOKEN_STORAGE_KEY) || '',
+  token: storageGet(TOKEN_STORAGE_KEY, ''),
   accounts: [],
   proxies: [],
   vaultList: [],
@@ -14,6 +34,8 @@ const state = {
   priorityGuard: null,
   healthEngine: null,
   healthPollTimer: null,
+  candyEval: null,
+  candyPollTimer: null,
   activeSession: null,
   launching: null,
   rfb: null,
@@ -130,17 +152,20 @@ function switchTab(tabName) {
   });
   const mainEl = document.querySelector('.main-content');
   if (mainEl) mainEl.classList.toggle('workspace-wide', tabName === 'workspace');
+  if (tabName === 'health') {
+    loadCandyEval().catch(() => {});
+  }
 }
 
 // ---- Theme ----
 function initTheme() {
-  const saved = localStorage.getItem(THEME_STORAGE_KEY) || 'dark';
+  const saved = storageGet(THEME_STORAGE_KEY, 'dark');
   document.documentElement.setAttribute('data-theme', saved);
   $('themeToggleBtn').addEventListener('click', () => {
     const cur = document.documentElement.getAttribute('data-theme');
     const next = cur === 'dark' ? 'light' : 'dark';
     document.documentElement.setAttribute('data-theme', next);
-    localStorage.setItem(THEME_STORAGE_KEY, next);
+    storageSet(THEME_STORAGE_KEY, next);
   });
 }
 
@@ -319,6 +344,281 @@ function renderPriorityGuard() {
     `窗口内 529 共 ${g.total_hits_window ?? 0} 次（降权 ${g.degraded_accounts ?? 0} 个号） · 最近: ${lastPoll}${errPart}`;
 
   logsHint.classList.toggle('hidden', !g.logs_disabled);
+  updateAccountsHealthHint();
+}
+
+function updateAccountsHealthHint() {
+  const gb = $('accHintGuardBadge');
+  const hb = $('accHintHealthBadge');
+  const ht = $('accHintText');
+  const g = state.priorityGuard;
+  const h = state.healthEngine;
+  if (gb) {
+    if (!g) {
+      gb.className = 'pill pill-muted';
+      gb.textContent = '529守护: 未就绪';
+    } else if (g.last_error) {
+      gb.className = 'pill pill-danger';
+      gb.textContent = '529守护: 异常';
+    } else if (g.policy?.enabled) {
+      gb.className = 'pill pill-ok';
+      gb.textContent = `529守护: 开启 (${g.total_hits_window ?? 0})`;
+    } else {
+      gb.className = 'pill pill-muted';
+      gb.textContent = '529守护: 已暂停';
+    }
+  }
+  if (hb) {
+    if (!h) {
+      hb.className = 'pill pill-muted';
+      hb.textContent = '健康巡检: 未就绪';
+    } else if (h.running) {
+      hb.className = 'pill pill-info';
+      hb.textContent = '健康巡检: 运行中';
+    } else if ((h.counts?.degraded ?? 0) > 0) {
+      hb.className = 'pill pill-danger';
+      hb.textContent = `健康巡检: 异常 ${h.counts.degraded}`;
+    } else if (h.policy?.enabled) {
+      hb.className = 'pill pill-ok';
+      hb.textContent = `健康巡检: 定时 ${h.policy.interval_minutes ?? 180}m`;
+    } else {
+      hb.className = 'pill pill-muted';
+      hb.textContent = '健康巡检: 手动模式';
+    }
+  }
+  if (ht && h?.counts) {
+    ht.textContent = `健康 ${h.counts.healthy ?? 0} · 异常 ${h.counts.degraded ?? 0}（无音频 ${h.counts.audio_unavailable ?? 0}） · 含糖果/指纹/鹈鹕降智测试`;
+  }
+}
+
+// ---- Integrated cpa-codex-candy-eval Panel ----
+async function loadCandyEval() {
+  try {
+    const data = await api('/api/candy-eval/state');
+    state.candyEval = data;
+    const anyRunning = (data.credentials || []).some((c) => Boolean(c.running));
+    if (anyRunning) {
+      scheduleCandyPolling();
+    }
+  } catch (err) {
+    state.candyEval = { installed: false, credentials: [], error: err.message };
+  }
+  renderCandyEval();
+}
+
+function scheduleCandyPolling() {
+  if (state.candyPollTimer) return;
+  state.candyPollTimer = setInterval(async () => {
+    try {
+      const data = await api('/api/candy-eval/state');
+      state.candyEval = data;
+      renderCandyEval();
+      const anyRunning = (data.credentials || []).some((c) => Boolean(c.running));
+      if (!anyRunning) {
+        clearInterval(state.candyPollTimer);
+        state.candyPollTimer = null;
+        showToast('Codex 降智测试已完成');
+      }
+    } catch {
+      clearInterval(state.candyPollTimer);
+      state.candyPollTimer = null;
+    }
+  }, 4000);
+}
+
+function renderCandyEval() {
+  const badge = $('candyPluginBadge');
+  const runBadge = $('candyRunningBadge');
+  const hint = $('candyNotInstalledHint');
+  const tbody = $('candyEvalTbody');
+  if (!badge || !tbody) return;
+
+  const data = state.candyEval;
+  if (!data) {
+    badge.className = 'pill pill-muted';
+    badge.textContent = '待加载';
+    return;
+  }
+
+  const installed = data.installed !== false;
+  badge.className = `pill ${installed ? 'pill-ok' : 'pill-warn'}`;
+  badge.textContent = installed ? '已连接插件' : '未安装';
+  if (hint) hint.classList.toggle('hidden', installed);
+
+  const creds = data.credentials || [];
+  const runningCount = creds.filter((c) => Boolean(c.running)).length;
+  if (runBadge) {
+    runBadge.classList.toggle('hidden', runningCount === 0);
+    runBadge.textContent = `运行中 ${runningCount} 个`;
+  }
+
+  if (!installed) {
+    tbody.innerHTML = `<tr><td colspan="7" class="muted">${escapeHtml(data.error || 'CPA 未安装 cpa-codex-candy-eval 插件')}</td></tr>`;
+    return;
+  }
+  if (!creds.length) {
+    tbody.innerHTML = `<tr><td colspan="7" class="muted">暂无可测试的 Codex 凭据。</td></tr>`;
+    return;
+  }
+
+  tbody.innerHTML = creds
+    .map((c) => {
+      const candies = c.candies || [];
+      const passCnt = candies.filter((r) => r.status === 'correct').length;
+      const wrongCnt = candies.filter((r) => r.status === 'wrong').length;
+      const lastCandy = candies[candies.length - 1];
+      let candyHtml = '<span class="muted">-</span>';
+      if (candies.length) {
+        const cls = lastCandy?.status === 'correct' ? 'pill-ok' : lastCandy?.status === 'wrong' ? 'pill-danger' : 'pill-warn';
+        const lastTxt = lastCandy?.status === 'correct' ? '对' : lastCandy?.status === 'wrong' ? '错' : (lastCandy?.status || '?');
+        candyHtml = `<div class="cell-main"><span class="pill ${cls} pill-xs">最近:${escapeHtml(lastTxt)}</span><span class="muted" style="font-size:11px;">${passCnt}✓/${wrongCnt}✕</span></div>`;
+      }
+
+      const fps = c.fingerprints || [];
+      const lastFp = fps[fps.length - 1];
+      const fpHtml = lastFp
+        ? `<div class="cell-main"><span class="pill pill-info pill-xs">${escapeHtml(lastFp.label || lastFp.status || 'done')}</span><button type="button" class="btn btn-ghost btn-sm" data-cview="fingerprint" data-cid="${escapeHtml(c.id)}" data-rid="${escapeHtml(lastFp.id || '')}">查看</button></div>`
+        : '<span class="muted">-</span>';
+
+      const pels = c.pelicans || [];
+      const lastPel = pels[pels.length - 1];
+      const pelHtml = lastPel
+        ? `<div class="cell-main"><span class="pill ${lastPel.status === 'completed' ? 'pill-ok' : 'pill-warn'} pill-xs">${escapeHtml(lastPel.variant || lastPel.status || 'done')}</span><button type="button" class="btn btn-ghost btn-sm" data-cview="pelican" data-cid="${escapeHtml(c.id)}" data-rid="${escapeHtml(lastPel.id || '')}">预览</button></div>`
+        : '<span class="muted">-</span>';
+
+      const siwcs = c.siwc || [];
+      const lastSiwc = siwcs[siwcs.length - 1];
+      const siwcHtml = lastSiwc
+        ? `<span class="pill ${lastSiwc.status === 'valid' || lastSiwc.status === 'pass' || lastSiwc.status === 'ok' ? 'pill-ok' : 'pill-warn'} pill-xs">${escapeHtml(lastSiwc.status || 'done')}</span>`
+        : '<span class="muted">-</span>';
+
+      const isRun = Boolean(c.running);
+      const statusHtml = isRun
+        ? `<span class="pill pill-info pill-xs"><span class="spinner-sm"></span>${escapeHtml(c.running?.test || '中')}</span>`
+        : c.disabled
+        ? '<span class="pill pill-muted pill-xs">禁用</span>'
+        : c.unavailable
+        ? '<span class="pill pill-danger pill-xs">不可用</span>'
+        : '<span class="pill pill-ok pill-xs">就绪</span>';
+
+      return `
+        <tr>
+          <td>
+            <div class="cell-main">
+              <span class="cell-ellipsis" style="font-weight:600;" title="${escapeHtml(c.name || '')}">${escapeHtml(c.email || c.name || c.id)}</span>
+              ${c.plan_type ? `<span class="pill pill-muted pill-xs">${escapeHtml(c.plan_type)}</span>` : ''}
+            </div>
+            <div class="cell-sub" title="${escapeHtml(c.name || '')}">${escapeHtml(c.name || '')} · P:${escapeHtml(c.priority ?? 0)}</div>
+          </td>
+          <td>${statusHtml}</td>
+          <td>${candyHtml}</td>
+          <td>${fpHtml}</td>
+          <td>${pelHtml}</td>
+          <td>${siwcHtml}</td>
+          <td style="text-align:right;">
+            <div class="row-actions">
+              ${isRun
+                ? `<button type="button" class="btn btn-danger btn-sm" data-cact="cancel" data-cid="${escapeHtml(c.id)}">停止</button>`
+                : `
+                  <button type="button" class="btn btn-secondary btn-sm" data-cact="candy" data-cid="${escapeHtml(c.id)}">糖果</button>
+                  <button type="button" class="btn btn-secondary btn-sm" data-cact="fingerprint" data-cid="${escapeHtml(c.id)}">指纹</button>
+                  <button type="button" class="btn btn-secondary btn-sm" data-cact="pelican" data-cid="${escapeHtml(c.id)}">鹈鹕</button>
+                `}
+            </div>
+          </td>
+        </tr>`;
+    })
+    .join('');
+
+  tbody.querySelectorAll('button[data-cact]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const act = btn.dataset.cact;
+      const cid = btn.dataset.cid;
+      if (act === 'cancel') {
+        cancelCandyTests([cid]);
+      } else {
+        runCandyTest(act, [cid], false);
+      }
+    });
+  });
+  tbody.querySelectorAll('button[data-cview]').forEach((btn) => {
+    btn.addEventListener('click', () => viewCandyRecord(btn.dataset.cview, btn.dataset.cid, btn.dataset.rid));
+  });
+}
+
+async function runCandyTest(kind, credentialIds = [], runAll = false) {
+  const model = ($('candyModelInput')?.value || 'gpt-6.3-astra').trim();
+  const effort = $('candyEffortSelect')?.value || 'low';
+  const runs = Number($('candyRunsSelect')?.value || 1);
+  const variant = $('candyPelicanVariant')?.value || 'original';
+
+  let payload = {
+    credential_ids: runAll ? [] : credentialIds,
+    all: runAll,
+    model,
+  };
+  if (kind === 'candy') {
+    payload = { ...payload, effort, runs };
+  } else if (kind === 'pelican') {
+    payload = { ...payload, effort, variant };
+  } else if (kind === 'fingerprint') {
+    payload = { ...payload, concurrency: 0 };
+  }
+
+  try {
+    const res = await api(`/api/candy-eval/run/${encodeURIComponent(kind)}`, {
+      method: 'POST',
+      body: payload,
+    });
+    showToast(`已启动 ${kind} 测试：started=${res.started ?? 0}${res.busy ? `，忙碌=${res.busy}` : ''}${res.skipped ? `，跳过=${res.skipped}` : ''}`);
+    await loadCandyEval();
+  } catch (err) {
+    showToast(err.message, true);
+  }
+}
+
+async function cancelCandyTests(credentialIds) {
+  if (!credentialIds.length) return;
+  try {
+    await api('/api/candy-eval/cancel', { method: 'POST', body: { credential_ids: credentialIds } });
+    showToast('已发送停止请求');
+    await loadCandyEval();
+  } catch (err) {
+    showToast(err.message, true);
+  }
+}
+
+async function viewCandyRecord(kind, credentialId, recordId) {
+  if (!credentialId || !recordId) return;
+  try {
+    const data = await api(
+      `/api/candy-eval/record/${encodeURIComponent(kind)}?credential_id=${encodeURIComponent(credentialId)}&id=${encodeURIComponent(recordId)}`
+    );
+    if (kind === 'pelican') {
+      const code = data.code || data.html || data.svg || data.content || '';
+      const srcDoc = code.includes('<html') || code.includes('<!doctype')
+        ? code
+        : `<!doctype html><html><body style="margin:0;display:flex;align-items:center;justify-content:center;background:#fff;">${code}</body></html>`;
+      openModal(
+        `画鹈鹕结果预览（${data.variant || 'original'}）`,
+        code
+          ? `<iframe class="pelican-preview-frame" sandbox="allow-scripts" id="pelicanPreviewFrame"></iframe>
+             <div class="muted" style="font-size:11px;margin-top:8px;">已使用 sandbox 隔离渲染，防止恶意脚本访问控制台。</div>`
+          : `<pre style="max-height:420px;overflow:auto;font-size:12px;">${escapeHtml(JSON.stringify(data, null, 2))}</pre>`,
+        (root) => {
+          const fr = root.querySelector('#pelicanPreviewFrame');
+          if (fr) fr.srcdoc = srcDoc;
+        }
+      );
+    } else {
+      openModal(
+        '模型指纹检测详情',
+        `<pre style="max-height:460px;overflow:auto;font-size:12px;background:var(--bg);padding:12px;border-radius:8px;border:1px solid var(--border);">${escapeHtml(JSON.stringify(data, null, 2))}</pre>`
+      );
+    }
+  } catch (err) {
+    showToast(err.message, true);
+  }
 }
 
 function scheduleHealthPolling() {
@@ -389,6 +689,7 @@ function renderHealthEngine() {
   const errNote = h.last_error ? ` · ${h.last_error}` : '';
   summary.textContent =
     `${p.model || 'gpt-6.3-astra'} · ${audioLabel} + ${candyLabel} · 健康 ${c.healthy ?? 0} / 异常 ${c.degraded ?? 0}（无音频 ${c.audio_unavailable ?? 0}） · ${notifLabel} · 最近: ${lastRun}${errNote}`;
+  updateAccountsHealthHint();
 }
 
 function renderAccounts() {
@@ -1580,13 +1881,18 @@ function renderProxies() {
         state.busy.scoringProxyId === p.id ||
         Boolean(state.busy.batchScoreJob?.progress?.current_proxy_id === p.id);
       const probe = p.last_probe;
+      const latMs = probe?.latency_ms;
+      const latCls = latMs == null ? 'pill-muted' : latMs < 300 ? 'pill-ok' : latMs < 800 ? 'pill-warn' : 'pill-danger';
+      const latHtml = latMs != null
+        ? `<span class="pill ${latCls} pill-xs latency-pill" title="代理测活延迟">${escapeHtml(latMs)}ms</span>`
+        : '<span class="muted">-</span>';
       const probeHtml = isProbing
         ? '<span class="pill pill-info btn-inline"><span class="spinner-sm"></span>测活中…</span>'
         : !probe
         ? '<span class="pill pill-muted">未测活</span>'
         : probe.ok
         ? `<div><strong>${escapeHtml(probe.exit_ip || '-')}</strong> <span class="pill pill-ok">${escapeHtml(probe.country || '?')}</span></div>
-           <div class="muted" style="font-size:12px;">${escapeHtml(probe.asn || '')} · ${probe.latency_ms ?? '-'}ms</div>`
+           <div class="cell-main" style="margin-top:3px;"><span class="muted" style="font-size:12px;">${escapeHtml(probe.asn || '')}</span> ${latHtml}</div>`
         : `<span class="pill pill-danger">不可用</span> <span class="muted" style="font-size:12px;">${escapeHtml(probe.error || '')}</span>`;
 
       const openaiHtml = isProbing
@@ -2758,6 +3064,7 @@ async function loadHealthAndSettings() {
 async function bootstrapApp() {
   showAppShell();
   await Promise.all([loadProxies(), loadAccounts(), loadVaultList(), loadHealthAndSettings()]);
+  loadCandyEval().catch(() => {});
   const activeRes = await api('/api/login/active');
   if (activeRes.session) {
     state.activeSession = activeRes.session;
@@ -2783,7 +3090,7 @@ function bindEvents() {
         showAuthGate('Admin Token 错误');
         return;
       }
-      localStorage.setItem(TOKEN_STORAGE_KEY, tok);
+      storageSet(TOKEN_STORAGE_KEY, tok);
       await bootstrapApp();
     } catch {
       state.token = '';
@@ -2792,7 +3099,7 @@ function bindEvents() {
   });
 
   $('logoutBtn').addEventListener('click', () => {
-    localStorage.removeItem(TOKEN_STORAGE_KEY);
+    storageRemove(TOKEN_STORAGE_KEY);
     state.token = '';
     clearInterval(state.pollTimer);
     stopTotpTimer();
@@ -3043,6 +3350,35 @@ function bindEvents() {
   $('healthAudioBtn')?.addEventListener('click', () => triggerHealthRun('audio_only'));
   $('healthRunBtn')?.addEventListener('click', () => triggerHealthRun('full'));
   $('healthConfigBtn')?.addEventListener('click', openHealthEngineModal);
+
+  $('gotoHealthTabBtn')?.addEventListener('click', () => switchTab('health'));
+  $('refreshHealthTabBtn')?.addEventListener('click', async () => {
+    await Promise.all([loadAccounts(), loadCandyEval()]);
+    showToast('健康与降权状态已刷新');
+  });
+  $('candyRefreshBtn')?.addEventListener('click', () => loadCandyEval().then(() => showToast('降智测试结果已刷新')));
+  $('candyClearBtn')?.addEventListener('click', async () => {
+    if (!confirm('确认清空所有 cpa-codex-candy-eval 测试记录吗？')) return;
+    try {
+      await api('/api/candy-eval/records/all', { method: 'DELETE' });
+      showToast('已清空降智测试记录');
+      await loadCandyEval();
+    } catch (err) {
+      showToast(err.message, true);
+    }
+  });
+  $('candyRunAllBtn')?.addEventListener('click', () => runCandyTest('candy', [], true));
+  $('candyFpAllBtn')?.addEventListener('click', () => runCandyTest('fingerprint', [], true));
+  $('candyPelicanAllBtn')?.addEventListener('click', () => runCandyTest('pelican', [], true));
+  $('candySiwcAllBtn')?.addEventListener('click', () => runCandyTest('siwc', [], true));
+  $('candyCancelAllBtn')?.addEventListener('click', () => {
+    const runningIds = (state.candyEval?.credentials || []).filter((c) => Boolean(c.running)).map((c) => c.id);
+    if (!runningIds.length) {
+      showToast('当前没有运行中的测试');
+      return;
+    }
+    cancelCandyTests(runningIds);
+  });
 
   $('probeAllBtn').addEventListener('click', async () => {
     if (state.busy.probeAll) return;

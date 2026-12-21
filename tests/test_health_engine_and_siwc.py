@@ -434,3 +434,28 @@ def test_siwc_bind_isolated_flow_and_health_endpoints(
         tn = client.post("/api/health-engine/test-notification", headers=_headers(), json={})
         assert tn.status_code == 200
         assert tn.json()["ok"] is False
+
+        # Dedicated Health & Guard tab + candy-eval panel markers exist
+        assert 'id="tab-health"' in idx
+        assert 'id="candyEvalPanel"' in idx
+        assert 'id="gotoHealthTabBtn"' in idx
+
+        # candy-eval proxy endpoints (installed=True)
+        ce_state = client.get("/api/candy-eval/state", headers=_headers())
+        assert ce_state.status_code == 200
+        assert ce_state.json()["installed"] is True
+        assert len(ce_state.json()["credentials"]) == 4
+
+        ce_run = client.post(
+            "/api/candy-eval/run/candy",
+            headers=_headers(),
+            json={"model": "gpt-6.3-astra", "effort": "low", "runs": 1, "credential_ids": ["idx-rec"], "all": False},
+        )
+        assert ce_run.status_code == 200
+        assert ce_run.json()["started"] == 1
+
+        # Graceful installed=False when candy-eval plugin returns 404
+        mock_cpa.candy_plugin_installed = False
+        ce_missing = client.get("/api/candy-eval/state", headers=_headers())
+        assert ce_missing.status_code == 200
+        assert ce_missing.json()["installed"] is False
