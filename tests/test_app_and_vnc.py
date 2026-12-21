@@ -380,6 +380,12 @@ def test_novnc_static_assets_and_index_served(tmp_store: StateStore) -> None:
         close_idx = app_js.index("closeModal()", submit_idx)
         assert read_idx < close_idx
 
+        # Regression: renderProxies must not reference undefined account var `a` via isAbnormalAccount(a)
+        proxies_start = app_js.index("function renderProxies()")
+        proxies_end = app_js.index("function ", proxies_start + 1)
+        assert "isAbnormalAccount(" not in app_js[proxies_start:proxies_end]
+        assert app_js.count("isAbnormalAccount(a)") == 3
+
 
 def test_discover_and_import_local_clash_endpoints(tmp_store: StateStore, tmp_path: Path) -> None:
     cfg_file = tmp_path / "clash.yaml"

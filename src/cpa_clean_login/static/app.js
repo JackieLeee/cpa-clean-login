@@ -2171,9 +2171,8 @@ function renderProxies() {
         ? `<span class="pill pill-info pill-xs cell-ellipsis" style="max-width:100%;" title="${escapeHtml(boundText)}">${escapeHtml(boundText)}</span>`
         : `<span class="pill pill-danger pill-xs">多号共用 (${bound.length})</span>`;
 
-      const abnormalCls = isAbnormalAccount(a) ? ' class="acct-abnormal-row"' : '';
       return `
-        <tr${abnormalCls}>
+        <tr>
           <td>
             <div class="cell-main">
               <strong class="cell-ellipsis" style="font-size:13px;" title="${escapeHtml(p.label)}">${escapeHtml(p.label)}</strong>
@@ -3335,18 +3334,26 @@ function bindEvents() {
     const tok = $('adminTokenInput').value.trim();
     if (!tok) return;
     state.token = tok;
+    let check;
     try {
-      const check = await api('/api/auth/status');
-      if (!check.authenticated) {
-        state.token = '';
-        showAuthGate('Admin Token 错误');
-        return;
-      }
-      storageSet(TOKEN_STORAGE_KEY, tok);
-      await bootstrapApp();
+      check = await api('/api/auth/status');
     } catch {
       state.token = '';
       showAuthGate('Admin Token 验证失败');
+      return;
+    }
+    if (!check.authenticated) {
+      state.token = '';
+      showAuthGate('Admin Token 错误');
+      return;
+    }
+    storageSet(TOKEN_STORAGE_KEY, tok);
+    try {
+      await bootstrapApp();
+    } catch (err) {
+      if (err?.message !== 'Unauthorized') {
+        showToast(`初始化页面失败：${err?.message || err}`, true);
+      }
     }
   });
 
@@ -3990,14 +3997,22 @@ function bindEvents() {
     showAuthGate();
     return;
   }
+  let check;
   try {
-    const check = await api('/api/auth/status');
-    if (check.authenticated) {
-      await bootstrapApp();
-    } else {
-      showAuthGate();
-    }
+    check = await api('/api/auth/status');
   } catch {
     showAuthGate();
+    return;
+  }
+  if (!check.authenticated) {
+    showAuthGate();
+    return;
+  }
+  try {
+    await bootstrapApp();
+  } catch (err) {
+    if (err?.message !== 'Unauthorized') {
+      showToast(`初始化页面失败：${err?.message || err}`, true);
+    }
   }
 })();
