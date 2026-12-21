@@ -14,9 +14,9 @@ elif [[ "${ARCH}" == "aarch64" || "${ARCH}" == "arm64" ]]; then
   export CGO_CFLAGS="${CGO_CFLAGS:-} -march=armv8-a"
 fi
 
-echo "[build] Compiling cpa-clean-login.so for ${ARCH} ..."
+echo "[build] Compiling cpa-cockpit.so for ${ARCH} ..."
 (
   cd "${SCRIPT_DIR}"
-  CGO_ENABLED=1 go build -buildmode=c-shared -o "${OUT_DIR}/cpa-clean-login.so" .
+  CGO_ENABLED=1 go build -buildmode=c-shared -o "${OUT_DIR}/cpa-cockpit.so" .
 )
-echo "[build] Done: ${OUT_DIR}/cpa-clean-login.so"
+echo "[build] Done: ${OUT_DIR}/cpa-cockpit.so"

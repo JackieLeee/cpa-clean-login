@@ -1,6 +1,6 @@
 # CPA Cockpit
 
-> 原名 `cpa-clean-login`。面向 **无桌面 Ubuntu + CLIProxyAPI (CPA v8) + Clash 多端口多 IP** 的 **Codex 账号隔离、健康巡检与路由调度中台**（数据目录 `~/.config/cpa-clean-login`、服务名 `cpa-clean-login.service` 与插件 ID `cpa-clean-login` 均保持向后兼容）。
+> 面向 **无桌面 Ubuntu + CLIProxyAPI (CPA v8) + Clash 多端口多 IP** 的 **Codex 账号隔离、健康巡检与路由调度中台**（原名 `cpa-clean-login`，仍兼容读取旧数据目录 `~/.config/cpa-clean-login` 与旧环境变量 `CPA_CLEAN_LOGIN_*`）。
 
 > **核心边界**：**一个 Codex 账号 = 一套固定 Camoucat/Camoufox 硬件指纹（`identity.json`）+ 一个独立持久浏览器目录（`profile/`）+ 一个专属 Clash 出口端口**。浏览器登录、CPA 换取 OAuth Token、以及后续日常 API 请求与刷新，三腿强制走同一个 Clash 出口。
 
@@ -34,7 +34,7 @@ chmod +x scripts/install-ubuntu.sh
 首次启动（建议先在前台启动一次获取初始 `Admin Token`）：
 
 ```bash
-~/.local/share/cpa-clean-login/venv/bin/cpa-clean-login
+~/.local/share/cpa-cockpit/venv/bin/cpa-cockpit
 ```
 
 打开浏览器访问 `http://<你的Ubuntu-IP>:8320`，输入终端打印的 Admin Token，并在「环境与设置」页填入你的 CPA 地址（如 `http://127.0.0.1:8317`）与 CPA Management Key。
@@ -54,7 +54,7 @@ location / {
 
 ## 环境变量
 
-- `CPA_CLEAN_LOGIN_DATA_DIR`：数据目录（默认 `~/.config/cpa-clean-login`）
-- `CPA_CLEAN_LOGIN_ADMIN_TOKEN`：固定管理员 Token（未设置则首次启动自动生成写入 `config.json`）
+- `CPA_COCKPIT_DATA_DIR`：数据目录（默认 `~/.config/cpa-cockpit`；若未存在且检测到 `~/.config/cpa-clean-login` 则自动沿用旧目录，避免升级丢数据）
+- `CPA_COCKPIT_ADMIN_TOKEN`：固定管理员 Token（未设置则首次启动自动生成写入 `config.json`）
 - `CPA_BASE_URL` / `CPA_MANAGEMENT_KEY`：覆盖 CPA 地址与 Management Key
-- `CPA_CLEAN_LOGIN_HOST` / `CPA_CLEAN_LOGIN_PORT`：覆盖监听地址与端口（默认 `0.0.0.0:8320`）
+- `CPA_COCKPIT_HOST` / `CPA_COCKPIT_PORT`：覆盖监听地址与端口（默认 `0.0.0.0:8320`）

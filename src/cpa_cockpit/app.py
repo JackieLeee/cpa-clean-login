@@ -96,7 +96,7 @@ def create_app(
             await manager.priority_guard.stop()
             await manager.shutdown()
 
-    app = FastAPI(title="CPA Clean Login", version="0.1.0", lifespan=lifespan)
+    app = FastAPI(title="CPA Cockpit", version="0.1.0", lifespan=lifespan)
     app.state.store = state_store
     app.state.manager = manager
 

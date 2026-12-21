@@ -1,11 +1,29 @@
 import RFB from './vendor/novnc/core/rfb.js';
 
-const TOKEN_STORAGE_KEY = 'cpa_clean_login_admin_token';
-const THEME_STORAGE_KEY = 'cpa_clean_login_theme';
+const TOKEN_STORAGE_KEY = 'cpa_cockpit_admin_token';
+const THEME_STORAGE_KEY = 'cpa_cockpit_theme';
+const LEGACY_TOKEN_STORAGE_KEY = 'cpa_clean_login_admin_token';
+const LEGACY_THEME_STORAGE_KEY = 'cpa_clean_login_theme';
 
 function storageGet(key, fallback = '') {
   try {
-    return window.localStorage.getItem(key) || fallback;
+    const val = window.localStorage.getItem(key);
+    if (val) return val;
+    if (key === TOKEN_STORAGE_KEY) {
+      const legacy = window.localStorage.getItem(LEGACY_TOKEN_STORAGE_KEY);
+      if (legacy) {
+        window.localStorage.setItem(TOKEN_STORAGE_KEY, legacy);
+        return legacy;
+      }
+    }
+    if (key === THEME_STORAGE_KEY) {
+      const legacy = window.localStorage.getItem(LEGACY_THEME_STORAGE_KEY);
+      if (legacy) {
+        window.localStorage.setItem(THEME_STORAGE_KEY, legacy);
+        return legacy;
+      }
+    }
+    return fallback;
   } catch {
     return fallback;
   }

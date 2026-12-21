@@ -34,8 +34,8 @@ def test_cpa_plugin_files_and_abi_exports() -> None:
         '"management.register"',
         '"management.handle"',
         '"config_yaml"',
-        '"/plugins/cpa-clean-login/status"',
-        '"/v0/resource/plugins/cpa-clean-login/ui"',
+        '"/plugins/cpa-cockpit/status"',
+        '"/v0/resource/plugins/cpa-cockpit/ui"',
         '"plugin.quiesce"',
     ):
         assert method in main_go

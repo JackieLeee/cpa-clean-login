@@ -2,7 +2,7 @@
 set -euo pipefail
 
 PROJECT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-VENV_DIR="${CPA_CLEAN_LOGIN_VENV:-$HOME/.local/share/cpa-clean-login/venv}"
+VENV_DIR="${CPA_COCKPIT_VENV:-$HOME/.local/share/cpa-cockpit/venv}"
 SYSTEMD_USER_DIR="$HOME/.config/systemd/user"
 
 echo "[1/4] 检查并安装 Ubuntu 系统依赖 (Xvfb / x11vnc / openbox / 浏览器动态库)..."
@@ -59,14 +59,14 @@ mkdir -p "$SYSTEMD_USER_DIR"
 sed \
   -e "s|__VENV_DIR__|$VENV_DIR|g" \
   -e "s|__WORK_DIR__|$PROJECT_DIR|g" \
-  "$PROJECT_DIR/scripts/cpa-clean-login.service.template" \
-  > "$SYSTEMD_USER_DIR/cpa-clean-login.service"
+  "$PROJECT_DIR/scripts/cpa-cockpit.service.template" \
+  > "$SYSTEMD_USER_DIR/cpa-cockpit.service"
 
 echo ""
 echo "安装完成！你可以选择以下方式启动："
 echo "  1) 前台测试启动（首次运行会打印 Admin Token）："
-echo "     $VENV_DIR/bin/cpa-clean-login"
+echo "     $VENV_DIR/bin/cpa-cockpit"
 echo "  2) systemd 后台常驻："
 echo "     systemctl --user daemon-reload"
-echo "     systemctl --user enable --now cpa-clean-login"
-echo "     journalctl --user -u cpa-clean-login -n 50 --no-pager"
+echo "     systemctl --user enable --now cpa-cockpit"
+echo "     journalctl --user -u cpa-cockpit -n 50 --no-pager"

@@ -56,13 +56,13 @@ import (
 const (
 	abiVersion           uint32 = 1
 	schemaVersion        uint32 = 6 // RawManagementResponse (preserves JSON without HTML escaping)
-	pluginName                  = "cpa-clean-login"
-	pluginVersion               = "0.1.0"
+	pluginName                  = "cpa-cockpit"
+	pluginVersion               = "0.2.0"
 	pluginAuthor                = "JackieLeee"
-	pluginRepo                  = "https://github.com/JackieLeee/cpa-clean-login"
-	pluginLogo                  = "https://raw.githubusercontent.com/JackieLeee/cpa-clean-login/main/src/cpa_clean_login/static/favicon.svg"
-	managementStatusPath        = "/plugins/cpa-clean-login/status"
-	resourceUIPath              = "/v0/resource/plugins/cpa-clean-login/ui"
+	pluginRepo                  = "https://github.com/JackieLeee/cpa-cockpit"
+	pluginLogo                  = "https://raw.githubusercontent.com/JackieLeee/cpa-cockpit/main/src/cpa_cockpit/static/favicon.svg"
+	managementStatusPath        = "/plugins/cpa-cockpit/status"
+	resourceUIPath              = "/v0/resource/plugins/cpa-cockpit/ui"
 )
 
 var currentConfig atomic.Value
@@ -219,7 +219,7 @@ func handleMethod(method string, request []byte) ([]byte, error) {
 			Routes: []managementRoute{{
 				Method:      http.MethodGet,
 				Path:        managementStatusPath,
-				Description: "Checks reachability of the external cpa-clean-login sidecar.",
+				Description: "Checks reachability of the external cpa-cockpit sidecar.",
 			}},
 			Resources: []managementResource{{
 				Path:        resourceUIPath,
@@ -250,7 +250,7 @@ func buildRegistration() registration {
 					Name:        "sidecar_url",
 					Type:        "string",
 					Default:     defaultSidecarURL,
-					Description: "Browser-accessible URL of cpa-clean-login (e.g. http://login.lan).",
+					Description: "Browser-accessible URL of cpa-cockpit (e.g. http://login.lan).",
 				},
 				{
 					Name:        "health_check_url",

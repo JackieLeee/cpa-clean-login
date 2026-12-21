@@ -1,4 +1,4 @@
-"""Pydantic data models for CPA Clean Login."""
+"""Pydantic data models for CPA Cockpit."""
 
 from __future__ import annotations
 
@@ -707,5 +707,5 @@ class HealthRunRequest(BaseModel):
 
 
 class NotificationTestRequest(BaseModel):
-    title: str = "CPA Clean Login 测试通知"
+    title: str = "CPA Cockpit 测试通知"
     message: str = "如果你收到这条消息，说明 ntfy / Bark 通知配置正常。"

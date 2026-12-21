@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import pytest
 
-from cpa_clean_login.totp import generate_totp
+from cpa_cockpit.totp import generate_totp
 
 
 def test_rfc6238_sha1_sha256_sha512_vectors() -> None:

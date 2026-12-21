@@ -1,4 +1,4 @@
-"""Shared pytest fixtures for CPA Clean Login tests."""
+"""Shared pytest fixtures for CPA Cockpit tests."""
 
 from __future__ import annotations
 
@@ -9,9 +9,9 @@ from typing import Any
 
 import pytest
 
-from cpa_clean_login.cpa_client import CPAClient
-from cpa_clean_login.models import AppConfig
-from cpa_clean_login.storage import StateStore
+from cpa_cockpit.cpa_client import CPAClient
+from cpa_cockpit.models import AppConfig
+from cpa_cockpit.storage import StateStore
 
 
 def fake_identity_generator(*, os_family: str = "windows", window: tuple[int, int] = (1280, 820)) -> dict[str, Any]:
@@ -36,7 +36,7 @@ def identity_generator():
 
 @pytest.fixture
 def tmp_store(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> StateStore:
-    monkeypatch.setenv("CPA_CLEAN_LOGIN_ADMIN_TOKEN", "test-admin-token-123")
+    monkeypatch.setenv("CPA_COCKPIT_ADMIN_TOKEN", "test-admin-token-123")
     monkeypatch.setenv("CPA_BASE_URL", "http://127.0.0.1:8317")
     monkeypatch.setenv("CPA_MANAGEMENT_KEY", "test-cpa-key")
     store = StateStore(tmp_path / "data")

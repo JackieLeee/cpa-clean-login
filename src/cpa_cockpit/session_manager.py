@@ -78,7 +78,7 @@ class SessionManager:
             lambda base_url, key: CPAClient(base_url, key)
         )
         self._identity_generator = identity_generator or generate_pinned_identity
-        self._worker_command = worker_command or [sys.executable, "-m", "cpa_clean_login.worker"]
+        self._worker_command = worker_command or [sys.executable, "-m", "cpa_cockpit.worker"]
         self._enable_prewarm = (worker_command is None) if enable_prewarm is None else enable_prewarm
         self._auto_probe_enabled = auto_probe_enabled
         self._login_lock = asyncio.Lock()
@@ -345,7 +345,7 @@ class SessionManager:
         }
 
     async def list_merged_accounts(self) -> dict[str, Any]:
-        """Merge live CPA Codex credentials with local Clean Login bindings."""
+        """Merge live CPA Codex credentials with local CPA Cockpit bindings."""
         cfg = self.store.get_config()
         proxies = self.store.list_proxies()
         proxy_by_id = {p.id: p for p in proxies}

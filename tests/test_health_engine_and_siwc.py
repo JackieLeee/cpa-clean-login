@@ -13,19 +13,19 @@ import httpx
 import pytest
 from fastapi.testclient import TestClient
 
-from cpa_clean_login.app import create_app
-from cpa_clean_login.audio_probe import build_tiny_silent_wav_base64, classify_audio_probe_response
-from cpa_clean_login.cpa_client import CPAClient
-from cpa_clean_login.inspection_engine import HealthEngineService
-from cpa_clean_login.models import (
+from cpa_cockpit.app import create_app
+from cpa_cockpit.audio_probe import build_tiny_silent_wav_base64, classify_audio_probe_response
+from cpa_cockpit.cpa_client import CPAClient
+from cpa_cockpit.inspection_engine import HealthEngineService
+from cpa_cockpit.models import (
     AccountRoutingUpdateRequest,
     HealthEnginePolicyUpdate,
     NotificationConfig,
     NotificationConfigUpdate,
 )
-from cpa_clean_login.notifications import send_notifications
-from cpa_clean_login.session_manager import SessionManager
-from cpa_clean_login.storage import StateStore
+from cpa_cockpit.notifications import send_notifications
+from cpa_cockpit.session_manager import SessionManager
+from cpa_cockpit.storage import StateStore
 from test_app_and_vnc import _headers
 
 
@@ -291,7 +291,7 @@ async def test_health_engine_audio_candy_lock_free_affinity_and_notify(tmp_store
         return None
 
     # Lock idx-lock in PriorityGuardService (shared lock list!)
-    from cpa_clean_login.priority_guard import PriorityGuardService
+    from cpa_cockpit.priority_guard import PriorityGuardService
 
     guard = PriorityGuardService(tmp_store, lambda: CPAClient("http://cpa.test", "k", transport=mock_cpa.transport()))
     await guard.set_account_routing(
@@ -380,7 +380,7 @@ async def test_health_engine_works_without_external_candy_plugin(tmp_store: Stat
 
 
 def test_native_eval_parsers() -> None:
-    from cpa_clean_login.native_eval import (
+    from cpa_cockpit.native_eval import (
         extract_pelican_markup,
         extract_responses_text,
         parse_candy_answer,

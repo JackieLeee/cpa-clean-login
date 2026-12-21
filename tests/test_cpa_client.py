@@ -7,7 +7,7 @@ import json
 import httpx
 import pytest
 
-from cpa_clean_login.cpa_client import CPAClient, CPAClientError, diff_new_credential
+from cpa_cockpit.cpa_client import CPAClient, CPAClientError, diff_new_credential
 
 
 @pytest.mark.asyncio

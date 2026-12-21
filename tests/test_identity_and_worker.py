@@ -9,8 +9,8 @@ from pathlib import Path
 
 import pytest
 
-from cpa_clean_login.browser_adapter import build_camoucat_launch_kwargs, parse_proxy_for_playwright
-from cpa_clean_login.worker import (
+from cpa_cockpit.browser_adapter import build_camoucat_launch_kwargs, parse_proxy_for_playwright
+from cpa_cockpit.worker import (
     is_codex_callback_url,
     parse_xwininfo_largest_window,
     write_openbox_maximize_rc,
@@ -89,7 +89,7 @@ async def test_worker_stdin_eof_watchdog_exits_cleanly() -> None:
     proc = await asyncio.create_subprocess_exec(
         sys.executable,
         "-m",
-        "cpa_clean_login.worker",
+        "cpa_cockpit.worker",
         stdin=asyncio.subprocess.PIPE,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,

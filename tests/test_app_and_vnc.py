@@ -11,10 +11,10 @@ import httpx
 import pytest
 from fastapi.testclient import TestClient
 
-from cpa_clean_login.app import create_app
-from cpa_clean_login.cpa_client import CPAClient
-from cpa_clean_login.session_manager import SessionManager
-from cpa_clean_login.storage import StateStore
+from cpa_cockpit.app import create_app
+from cpa_cockpit.cpa_client import CPAClient
+from cpa_cockpit.session_manager import SessionManager
+from cpa_cockpit.storage import StateStore
 
 
 class FakeCPAServer:

@@ -13,24 +13,24 @@ import httpx
 import pytest
 from fastapi.testclient import TestClient
 
-from cpa_clean_login.app import create_app
-from cpa_clean_login.cpa_client import CPAClient
-from cpa_clean_login.credentials_vault import (
+from cpa_cockpit.app import create_app
+from cpa_cockpit.cpa_client import CPAClient
+from cpa_cockpit.credentials_vault import (
     extract_verification_code_from_response,
     fetch_email_verification_code,
     parse_credential_batch,
     parse_credential_line,
 )
-from cpa_clean_login.models import (
+from cpa_cockpit.models import (
     AccountRecord,
     AppConfig,
     ClashYamlImportRequest,
     ProxyRangeImportRequest,
     SettingsUpdateRequest,
 )
-from cpa_clean_login.proxies import import_clash_yaml, import_port_range
-from cpa_clean_login.session_manager import SessionManager
-from cpa_clean_login.storage import StateStore, make_account_key
+from cpa_cockpit.proxies import import_clash_yaml, import_port_range
+from cpa_cockpit.session_manager import SessionManager
+from cpa_cockpit.storage import StateStore, make_account_key
 from test_app_and_vnc import FakeCPAServer, _headers
 
 

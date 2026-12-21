@@ -1,6 +1,6 @@
 """Isolated browser worker subprocess (interactive Xvfb+x11vnc login, score, identity check).
 
-Invoked as `python -m cpa_clean_login.worker` inside its own process group.
+Invoked as `python -m cpa_cockpit.worker` inside its own process group.
 Reads a single launch payload JSON line from stdin, then listens for control commands
 (`close`, `paste_text`, `focus_page`, `navigate`) on stdin.
 Automatically terminates child processes if stdin closes (parent death watchdog).
@@ -30,7 +30,7 @@ CALLBACK_CAPTURED_HTML = """<!doctype html>
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8">
-<title>CPA Clean Login - 授权回调已捕获</title>
+<title>CPA Cockpit - 授权回调已捕获</title>
 <style>
   body { font-family: -apple-system, BlinkMacSystemFont, sans-serif; background: #0f172a; color: #e2e8f0;
          display: flex; align-items: center; justify-content: center; height: 100vh; margin: 0; }

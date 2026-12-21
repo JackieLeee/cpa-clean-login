@@ -7,36 +7,55 @@ from pathlib import Path
 
 from .models import AppConfig, SettingsPublic, SettingsUpdateRequest
 
-ENV_DATA_DIR = "CPA_CLEAN_LOGIN_DATA_DIR"
-ENV_ADMIN_TOKEN = "CPA_CLEAN_LOGIN_ADMIN_TOKEN"
+ENV_DATA_DIR = "CPA_COCKPIT_DATA_DIR"
+ENV_ADMIN_TOKEN = "CPA_COCKPIT_ADMIN_TOKEN"
 ENV_CPA_BASE_URL = "CPA_BASE_URL"
 ENV_CPA_MANAGEMENT_KEY = "CPA_MANAGEMENT_KEY"
-ENV_LISTEN_HOST = "CPA_CLEAN_LOGIN_HOST"
-ENV_LISTEN_PORT = "CPA_CLEAN_LOGIN_PORT"
+ENV_LISTEN_HOST = "CPA_COCKPIT_HOST"
+ENV_LISTEN_PORT = "CPA_COCKPIT_PORT"
+
+# Legacy env var fallbacks for seamless upgrades from cpa-clean-login
+LEGACY_ENV_DATA_DIR = "CPA_CLEAN_LOGIN_DATA_DIR"
+LEGACY_ENV_ADMIN_TOKEN = "CPA_CLEAN_LOGIN_ADMIN_TOKEN"
+LEGACY_ENV_LISTEN_HOST = "CPA_CLEAN_LOGIN_HOST"
+LEGACY_ENV_LISTEN_PORT = "CPA_CLEAN_LOGIN_PORT"
+
+
+def _get_env(primary: str, legacy: str = "") -> str:
+    val = os.environ.get(primary, "").strip()
+    if val:
+        return val
+    if legacy:
+        return os.environ.get(legacy, "").strip()
+    return ""
 
 
 def resolve_data_dir(explicit: str | Path | None = None) -> Path:
-    """Resolve the persistent data directory."""
+    """Resolve the persistent data directory (prefers cpa-cockpit, falls back to legacy dir if present)."""
     if explicit is not None:
         return Path(explicit).expanduser().resolve()
-    env_val = os.environ.get(ENV_DATA_DIR, "").strip()
+    env_val = _get_env(ENV_DATA_DIR, LEGACY_ENV_DATA_DIR)
     if env_val:
         return Path(env_val).expanduser().resolve()
-    return (Path.home() / ".config" / "cpa-clean-login").resolve()
+    new_dir = (Path.home() / ".config" / "cpa-cockpit").resolve()
+    legacy_dir = (Path.home() / ".config" / "cpa-clean-login").resolve()
+    if not new_dir.exists() and legacy_dir.exists():
+        return legacy_dir
+    return new_dir
 
 
 def apply_env_overrides(cfg: AppConfig) -> AppConfig:
     """Apply environment variable overrides to a loaded AppConfig."""
     updates: dict[str, object] = {}
-    if v := os.environ.get(ENV_ADMIN_TOKEN, "").strip():
+    if v := _get_env(ENV_ADMIN_TOKEN, LEGACY_ENV_ADMIN_TOKEN):
         updates["admin_token"] = v
     if v := os.environ.get(ENV_CPA_BASE_URL, "").strip():
         updates["cpa_base_url"] = v.rstrip("/")
     if v := os.environ.get(ENV_CPA_MANAGEMENT_KEY, "").strip():
         updates["cpa_management_key"] = v
-    if v := os.environ.get(ENV_LISTEN_HOST, "").strip():
+    if v := _get_env(ENV_LISTEN_HOST, LEGACY_ENV_LISTEN_HOST):
         updates["listen_host"] = v
-    if v := os.environ.get(ENV_LISTEN_PORT, "").strip():
+    if v := _get_env(ENV_LISTEN_PORT, LEGACY_ENV_LISTEN_PORT):
         try:
             updates["listen_port"] = int(v)
         except ValueError:

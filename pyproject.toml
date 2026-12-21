@@ -3,7 +3,7 @@ requires = ["setuptools>=68.0", "wheel"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "cpa-clean-login"
+name = "cpa-cockpit"
 version = "0.1.0"
 description = "Standalone Python/FastAPI sidecar for headless Ubuntu CLIProxyAPI v8 + Clash multi-IP Codex clean login via Camoucat/Camoufox + noVNC"
 readme = "README.md"
@@ -30,13 +30,14 @@ dev = [
 ]
 
 [project.scripts]
-cpa-clean-login = "cpa_clean_login.__main__:main"
+cpa-cockpit = "cpa_cockpit.__main__:main"
+cpa-clean-login = "cpa_cockpit.__main__:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
 
 [tool.setuptools.package-data]
-cpa_clean_login = [
+cpa_cockpit = [
     "static/*",
     "static/**/*",
     "static/**/**/*",

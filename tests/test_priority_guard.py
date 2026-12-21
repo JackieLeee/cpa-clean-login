@@ -8,14 +8,14 @@ from typing import Any
 import httpx
 import pytest
 
-from cpa_clean_login.cpa_client import CPAClient
-from cpa_clean_login.models import AccountRoutingUpdateRequest, PriorityGuardPolicyUpdate
-from cpa_clean_login.priority_guard import (
+from cpa_cockpit.cpa_client import CPAClient
+from cpa_cockpit.models import AccountRoutingUpdateRequest, PriorityGuardPolicyUpdate
+from cpa_cockpit.priority_guard import (
     PriorityGuardService,
     is_529_capacity_text,
     match_credential_in_line,
 )
-from cpa_clean_login.storage import StateStore
+from cpa_cockpit.storage import StateStore
 
 
 class MockClock:
@@ -321,7 +321,7 @@ async def test_guard_clears_affinity_on_degrade_and_encodes_plus(tmp_store: Stat
 
 
 def test_check_os_renderer_mismatch() -> None:
-    from cpa_clean_login.identity import check_os_renderer_mismatch, summarize_identity
+    from cpa_cockpit.identity import check_os_renderer_mismatch, summarize_identity
 
     assert check_os_renderer_mismatch("macos", "ANGLE (NVIDIA, NVIDIA GeForce GTX 1050 Direct3D11 vs_5_0)") is True
     assert check_os_renderer_mismatch("macos", "ANGLE (Apple, ANGLE Metal Renderer: Apple M4 Max)") is False

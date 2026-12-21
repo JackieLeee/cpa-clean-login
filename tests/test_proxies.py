@@ -7,14 +7,14 @@ from pathlib import Path
 import httpx
 import pytest
 
-from cpa_clean_login.models import (
+from cpa_cockpit.models import (
     AccountRecord,
     ClashYamlImportRequest,
     LocalClashImportRequest,
     ProxyCreateRequest,
     ProxyRangeImportRequest,
 )
-from cpa_clean_login.proxies import (
+from cpa_cockpit.proxies import (
     compute_proxy_occupancy,
     create_proxy_entry,
     discover_local_clash_configs,
@@ -23,7 +23,7 @@ from cpa_clean_login.proxies import (
     import_port_range,
     probe_proxy,
 )
-from cpa_clean_login.storage import StateStore
+from cpa_cockpit.storage import StateStore
 
 
 @pytest.mark.asyncio
