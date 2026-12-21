@@ -54,9 +54,53 @@ def test_parse_credential_line_and_single_hyphens() -> None:
     assert rec.totp_secret == "JBSWY3DPEHPK3PXP"
     assert rec.email_code_url == "https://mail-api.example.com/get-code?u=my-user"
 
-    batch = parse_credential_batch(f"\n{line}\nbad-line-only\n")
+    batch = parse_credential_batch(f"\n# header comment\n{line}\nbad-line-only\nnot-an-email----pw----totp\n")
     assert len(batch["entries"]) == 1
-    assert len(batch["errors"]) == 1
+    assert batch["skipped_count"] == 2
+    assert len(batch["errors"]) == 2
+
+
+def test_pending_vault_accounts_pinned_to_top(
+    tmp_store: StateStore,
+    identity_generator: Any,
+) -> None:
+    fake_cpa = FakeCPAServer()
+    manager = SessionManager(
+        tmp_store,
+        cpa_client_factory=lambda base_url, key: CPAClient(base_url, key, transport=fake_cpa.transport()),
+        identity_generator=identity_generator,
+        auto_probe_enabled=False,
+    )
+    app = create_app(store=tmp_store, session_manager=manager)
+    with TestClient(app) as client:
+        # Import 1 already-in-CPA email + 1 brand-new email + 2 invalid lines
+        raw = "\n".join(
+            [
+                "# comment ignored",
+                "existing@example.com----p1----JBSWY3DPEHPK3PXP",
+                "brandnew@icloud.com----p2----JBSWY3DPEHPK3PXP",
+                "garbage-without-delims",
+                "no-email-here----pw----totp",
+            ]
+        )
+        imp = client.post("/api/vault/import", headers=_headers(), json={"text": raw})
+        assert imp.status_code == 200
+        assert imp.json()["imported_count"] == 2
+        assert imp.json()["skipped_count"] == 2
+
+        accts_resp = client.get("/api/accounts", headers=_headers()).json()
+        assert accts_resp["stats"]["pending_vault"] == 1
+        assert accts_resp["stats"]["total"] == 1
+        # Unlogged vault account MUST appear at index 0 (pinned to top)
+        first = accts_resp["accounts"][0]
+        assert first["vault_only"] is True
+        assert first["email"] == "brandnew@icloud.com"
+        assert first["cpa_status"] == "pending_login"
+        # Existing CPA account appears below with has_vault=True
+        second = accts_resp["accounts"][1]
+        assert second.get("vault_only") is not True
+        assert second["email"] == "existing@example.com"
+        assert second["has_vault"] is True
 
 
 @pytest.mark.asyncio

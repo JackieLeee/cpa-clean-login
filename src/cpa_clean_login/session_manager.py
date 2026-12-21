@@ -352,7 +352,8 @@ class SessionManager:
         proxy_by_url_key = {normalize_proxy_url_key(p.build_url(redact=False)): p for p in proxies}
         local_accounts = self.store.list_accounts()
         local_by_cpa = {a.cpa_name: a for a in local_accounts}
-        vault_emails = {e.email.strip().lower() for e in self.store.list_vault_entries()}
+        vault_entries = self.store.list_vault_entries()
+        vault_emails = {e.email.strip().lower() for e in vault_entries}
 
         cpa_error: str | None = None
         cpa_creds: list[dict[str, Any]] = []
@@ -489,11 +490,74 @@ class SessionManager:
                 }
             )
 
+        # Identify vault entries that have NOT yet been logged in / bound to CPA and pin them to the top
+        known_emails_lower: set[str] = set()
+        known_names_lower: list[str] = []
+        for a in merged:
+            if a.get("email"):
+                known_emails_lower.add(str(a["email"]).strip().lower())
+            if a.get("cpa_name"):
+                known_names_lower.append(str(a["cpa_name"]).strip().lower())
+
+        pending_vault_rows: list[dict[str, Any]] = []
+        for ve in vault_entries:
+            em_low = ve.email.strip().lower()
+            if not em_low:
+                continue
+            if em_low in known_emails_lower or any(em_low in n for n in known_names_lower):
+                continue
+            pending_vault_rows.append(
+                {
+                    "cpa_name": "",
+                    "auth_index": None,
+                    "email": ve.email,
+                    "has_vault": True,
+                    "vault_only": True,
+                    "account_id": None,
+                    "plan_type": None,
+                    "cpa_status": "pending_login",
+                    "cpa_status_message": None,
+                    "cpa_priority": 0,
+                    "cpa_weight": 0,
+                    "cpa_websockets": None,
+                    "hits_529_window": 0,
+                    "hits_529_24h": 0,
+                    "last_529_at": None,
+                    "routing_locked": False,
+                    "audio_status": None,
+                    "audio_http_status": None,
+                    "audio_message": None,
+                    "audio_checked_at": None,
+                    "candy_status": None,
+                    "candy_message": None,
+                    "candy_checked_at": None,
+                    "health_verdict": "unknown",
+                    "disabled": False,
+                    "unavailable": False,
+                    "requires_sign_in": False,
+                    "access_token_expires_at": None,
+                    "last_refresh": None,
+                    "cpa_proxy_url_redacted": None,
+                    "isolated": False,
+                    "account_key": None,
+                    "proxy_id": None,
+                    "proxy_label": None,
+                    "proxy_drift": False,
+                    "identity": None,
+                    "last_login_at": None,
+                    "last_identity_check": None,
+                    "missing_in_cpa": False,
+                }
+            )
+
+        all_rows = pending_vault_rows + merged
+
         return {
-            "accounts": merged,
+            "accounts": all_rows,
             "cpa_error": cpa_error,
             "stats": {
                 "total": len(merged),
+                "pending_vault": len(pending_vault_rows),
                 "isolated": sum(1 for a in merged if a["isolated"]),
                 "drift": sum(1 for a in merged if a["proxy_drift"]),
                 "requires_sign_in": sum(1 for a in merged if a["requires_sign_in"]),

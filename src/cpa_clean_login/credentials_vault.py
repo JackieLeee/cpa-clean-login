@@ -13,6 +13,7 @@ import httpx
 from .models import SavedAccountCredential, utc_now_iso
 
 _DELIMITER_RE = re.compile(r"-{4}")
+_EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 _PRIORITY_CODE_KEYS = (
     "code",
     "otp",
@@ -42,15 +43,15 @@ def parse_credential_line(line: str) -> SavedAccountCredential:
     if len(parts) < 2 or not parts[0]:
         raise ValueError("格式无效，应为：账号----密码----2FA密钥----邮箱验证码链接")
     email = parts[0]
-    if "@" not in email:
-        raise ValueError(f"账号字段看起来不是邮箱地址: {email!r}")
+    if not _EMAIL_RE.match(email):
+        raise ValueError(f"未识别出有效邮箱地址，已忽略: {email!r}")
     password = parts[1] if len(parts) >= 2 else ""
     totp_secret = parts[2] if len(parts) >= 3 else ""
     email_code_url = parts[3] if len(parts) >= 4 else ""
     if email_code_url:
         parsed = urlparse(email_code_url)
         if parsed.scheme not in ("http", "https") or not parsed.hostname:
-            raise ValueError(f"邮箱验证码链接必须为 http/https URL: {email_code_url!r}")
+            raise ValueError(f"邮箱验证码链接无效，已忽略: {email_code_url!r}")
     return SavedAccountCredential(
         email=email,
         password=password,
@@ -61,18 +62,18 @@ def parse_credential_line(line: str) -> SavedAccountCredential:
 
 
 def parse_credential_batch(text: str) -> dict[str, Any]:
-    """Parse multi-line credential text, returning valid entries and per-line errors."""
+    """Parse multi-line credential text, skipping unrecognizable or non-email lines gracefully."""
     entries: list[SavedAccountCredential] = []
     errors: list[dict[str, Any]] = []
     for idx, line in enumerate((text or "").splitlines(), start=1):
         stripped = line.strip()
-        if not stripped:
+        if not stripped or stripped.startswith("#"):
             continue
         try:
             entries.append(parse_credential_line(stripped))
         except ValueError as exc:
             errors.append({"line": idx, "error": str(exc)})
-    return {"entries": entries, "errors": errors}
+    return {"entries": entries, "errors": errors, "skipped_count": len(errors)}
 
 
 def summarize_vault_entry(entry: SavedAccountCredential) -> dict[str, Any]:

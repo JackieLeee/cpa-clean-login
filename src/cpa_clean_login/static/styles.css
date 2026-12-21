@@ -569,6 +569,12 @@ body.is-embedded .main-content { padding: 14px 16px 32px; }
 .accounts-table tbody tr:hover {
   background: rgba(148, 163, 184, 0.06);
 }
+.accounts-table tbody tr.vault-pending-row {
+  background: rgba(56, 189, 248, 0.055);
+}
+.accounts-table tbody tr.vault-pending-row:hover {
+  background: rgba(56, 189, 248, 0.1);
+}
 .accounts-table .cell-main {
   display: flex;
   align-items: center;

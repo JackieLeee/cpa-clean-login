@@ -205,6 +205,7 @@ function isHealthBadAccount(a) {
 
 function accountMatchesFilter(a, filter) {
   if (filter === 'all') return true;
+  if (filter === 'vault_only') return Boolean(a.vault_only);
   if (filter === 'relogin') return Boolean(a.requires_sign_in);
   if (filter === 'degraded') return isDegradedAccount(a);
   if (filter === 'health_bad') return isHealthBadAccount(a);
@@ -270,6 +271,7 @@ async function loadAccounts() {
 
   const setCount = (id, val) => { const el = $(id); if (el) el.textContent = val; };
   setCount('fcAll', state.accounts.length);
+  setCount('fcVaultOnly', stats.pending_vault ?? state.accounts.filter((a) => a.vault_only).length);
   setCount('fcRelogin', stats.requires_sign_in ?? state.accounts.filter((a) => a.requires_sign_in).length);
   setCount('fcDegraded', degradedCount);
   setCount('fcHealthBad', healthBadCount);
@@ -799,6 +801,30 @@ function renderAccounts() {
 
   tbody.innerHTML = rows
     .map((a) => {
+      if (a.vault_only) {
+        const em = a.email || '';
+        return `
+          <tr class="vault-pending-row">
+            <td>
+              <div class="cell-main">
+                <span class="cell-email" data-vonly-edit="${escapeHtml(em)}" title="点击编辑凭据：${escapeHtml(em)}">${escapeHtml(em)}</span>
+                <span class="pill pill-info pill-xs">待首登</span>
+              </div>
+              <div class="cell-sub">已有保存凭据，尚未登录并绑定到 CPA</div>
+            </td>
+            <td><span class="pill pill-info">待首登</span></td>
+            <td><span class="muted" style="font-size:12px;">待选出口</span></td>
+            <td><span class="muted" style="font-size:12px;">-</span></td>
+            <td><span class="pill pill-muted pill-xs">未隔离</span></td>
+            <td style="text-align:right;">
+              <div class="row-actions">
+                <button class="btn btn-primary btn-sm" data-vonly-login="${escapeHtml(em)}" title="加载凭据到工作台并启动干净登录">去登录绑定</button>
+                <button class="btn btn-ghost btn-sm" data-vonly-edit="${escapeHtml(em)}">编辑</button>
+                <button class="btn btn-ghost btn-sm" data-vonly-del="${escapeHtml(em)}" style="color:var(--danger);">删除</button>
+              </div>
+            </td>
+          </tr>`;
+      }
       const cpaBadge = a.requires_sign_in
         ? '<span class="pill pill-danger">需续登</span>'
         : a.disabled
@@ -913,6 +939,36 @@ function renderAccounts() {
         return;
       }
       handleAccountAction(act, el.dataset.name, el.dataset.key);
+    });
+  });
+  tbody.querySelectorAll('[data-vonly-login]').forEach((btn) => {
+    btn.addEventListener('click', async (ev) => {
+      ev.stopPropagation();
+      const em = btn.dataset.vonlyLogin;
+      try {
+        await loadVaultEntryIntoWorkspace(em);
+      } catch {}
+      openBindOrLoginModal('new');
+    });
+  });
+  tbody.querySelectorAll('[data-vonly-edit]').forEach((el) => {
+    el.addEventListener('click', (ev) => {
+      ev.stopPropagation();
+      openVaultEditModal(el.dataset.vonlyEdit);
+    });
+  });
+  tbody.querySelectorAll('[data-vonly-del]').forEach((btn) => {
+    btn.addEventListener('click', async (ev) => {
+      ev.stopPropagation();
+      const em = btn.dataset.vonlyDel;
+      if (!confirm(`确认从凭据库删除待首登账号 ${em}？`)) return;
+      try {
+        await api(`/api/vault/${encodeURIComponent(em)}`, { method: 'DELETE' });
+        showToast(`已删除凭据 ${em}`);
+        await Promise.all([loadVaultList(), loadAccounts()]);
+      } catch (err) {
+        showToast(err.message, true);
+      }
     });
   });
 }
@@ -2573,7 +2629,8 @@ function openVaultManagerModal() {
             method: 'POST',
             body: { text: root.querySelector('#viText').value },
           });
-          const errNote = res.errors?.length ? `（跳过 ${res.errors.length} 行格式异常）` : '';
+          const skipCnt = res.skipped_count ?? (res.errors?.length || 0);
+          const errNote = skipCnt ? `（已跳过 ${skipCnt} 行无法识别或无邮箱的内容）` : '';
           showToast(`成功保存 ${res.imported_count} 条账号凭据${errNote}`);
           await Promise.all([loadVaultList(), loadAccounts()]);
           openVaultManagerModal();

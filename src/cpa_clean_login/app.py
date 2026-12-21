@@ -566,11 +566,12 @@ def create_app(
     async def api_import_vault(body: VaultImportRequest) -> dict[str, Any]:
         parsed = parse_credential_batch(body.text)
         if not parsed["entries"]:
-            err_msg = parsed["errors"][0]["error"] if parsed["errors"] else "未解析到有效凭据"
+            err_msg = parsed["errors"][0]["error"] if parsed["errors"] else "未解析到有效凭据（已跳过无法识别或缺少邮箱的行）"
             raise HTTPException(status_code=400, detail=err_msg)
         saved = await state_store.upsert_vault_entries(parsed["entries"])
         return {
             "imported_count": len(saved),
+            "skipped_count": parsed["skipped_count"],
             "emails": [e.email for e in saved],
             "errors": parsed["errors"],
         }
