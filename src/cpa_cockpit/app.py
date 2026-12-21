@@ -428,6 +428,15 @@ def create_app(
             cred = cred_by_name.get(name, {})
             hm = health_map.get(name, {})
             gm = guard_metrics.get(name, {})
+            last_ev_audio = ev["audio"][-1] if ev["audio"] else None
+            hm_audio_ts = str(hm.get("audio_checked_at") or "")
+            ev_audio_ts = str(last_ev_audio.get("created_at") or "") if last_ev_audio else ""
+            if last_ev_audio and (not hm.get("audio_status") or ev_audio_ts >= hm_audio_ts):
+                merged_audio_status = last_ev_audio.get("status")
+                merged_audio_msg = last_ev_audio.get("message")
+            else:
+                merged_audio_status = hm.get("audio_status")
+                merged_audio_msg = hm.get("audio_message")
             rows.append(
                 {
                     "cpa_name": name,
@@ -440,8 +449,8 @@ def create_app(
                     "missing_in_cpa": name not in cred_by_name and not cpa_error,
                     "hits_529_window": gm.get("hits_window", 0),
                     "routing_locked": gm.get("locked", False),
-                    "audio_status": hm.get("audio_status") or (ev["audio"][-1].get("status") if ev["audio"] else None),
-                    "audio_message": hm.get("audio_message") or (ev["audio"][-1].get("message") if ev["audio"] else None),
+                    "audio_status": merged_audio_status,
+                    "audio_message": merged_audio_msg,
                     "health_verdict": hm.get("health_verdict", "unknown"),
                     "running": ev["running"],
                     "candies": ev["candies"],

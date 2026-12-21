@@ -620,6 +620,7 @@ function renderCandyEval() {
         ? '<span class="pill pill-warn pill-xs">不可用</span>'
         : '';
 
+      const hasInconclusive = r.audio_status === 'error' || lastCandy?.status === 'error';
       const verdictHtml = isRun
         ? `<span class="pill pill-info pill-xs"><span class="spinner-sm"></span>${escapeHtml(r.running?.test || '中')}</span>`
         : isInactive
@@ -628,6 +629,8 @@ function renderCandyEval() {
         ? '<span class="pill pill-danger pill-xs">异常</span>'
         : isHealthy
         ? '<span class="pill pill-ok pill-xs">健康</span>'
+        : hasInconclusive
+        ? `<span class="pill pill-warn pill-xs" title="${escapeHtml(r.audio_message || '检测异常或无定论，可悬停音频/糖果查看详情')}">无定论</span>`
         : '<span class="pill pill-muted pill-xs">待测</span>';
 
       const audioHtml = r.audio_status === 'ok'

@@ -580,12 +580,31 @@ class NativeEvalService:
                         await self.run_pelican_sync(cpa, cred, model=model, effort=effort, variant=variant)
                     elif kind == "audio":
                         res = await probe_credential_audio(cpa, cred, model=model, probe_url=self._responses_url)
+                        now_iso = utc_now_iso()
                         async with self._lock:
                             b = self._acct_bucket(name)
-                            b["audio"].append({"id": f"a_{uuid.uuid4().hex[:10]}", **res, "model": model, "created_at": utc_now_iso()})
+                            b["audio"].append({"id": f"a_{uuid.uuid4().hex[:10]}", **res, "model": model, "created_at": now_iso})
                             if len(b["audio"]) > MAX_RECORDS_PER_ACCOUNT:
                                 b["audio"] = b["audio"][-MAX_RECORDS_PER_ACCOUNT:]
                             await self._save()
+                        # Keep Health Engine account record in sync so KPIs & Accounts tab reflect fresh probes
+                        try:
+                            from .models import AccountHealthRecord
+
+                            hst = self.store.get_health_engine_state()
+                            hrec = hst.accounts.get(name) or AccountHealthRecord(cpa_name=name)
+                            hrec.audio_status = res.get("status")  # type: ignore[assignment]
+                            hrec.audio_http_status = res.get("http_status")
+                            hrec.audio_message = str(res.get("message") or "")[:240]
+                            hrec.audio_checked_at = now_iso
+                            if res.get("status") == "unavailable":
+                                hrec.health_verdict = "degraded"
+                            elif res.get("status") == "ok" and hrec.candy_status != "degraded":
+                                hrec.health_verdict = "healthy"
+                            hst.accounts[name] = hrec
+                            await self.store.save_health_engine_state(hst)
+                        except Exception:
+                            pass
                     elif kind == "siwc":
                         try:
                             info = await cpa.get_siwc_status(name)
