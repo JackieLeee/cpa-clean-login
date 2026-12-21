@@ -137,8 +137,8 @@
                 <th>账号 / CPA 凭据</th>
                 <th style="width:92px;">状态</th>
                 <th style="width:200px;">绑定出口</th>
-                <th style="width:155px;">调度 / 529</th>
-                <th style="width:140px;">指纹</th>
+                <th style="width:162px;">调度 / 529</th>
+                <th style="width:138px;">指纹</th>
                 <th style="width:214px;text-align:right;">操作</th>
               </tr>
             </thead>
@@ -229,6 +229,37 @@
               <span>CPA 未开启 <code>logging-to-file: true</code>，当前仅靠凭据状态兜底识别 529。</span>
             </div>
           </div>
+        </div>
+
+        <!-- Live Health Inspection Progress & Process Log -->
+        <div id="healthLiveProgressPanel" class="live-progress-card hidden">
+          <div class="live-progress-head">
+            <div class="btn-row" style="gap:8px;align-items:center;">
+              <span id="healthProgSpinner" class="spinner-sm hidden"></span>
+              <strong id="healthProgPhase" style="font-size:13px;">巡检进度</strong>
+              <span id="healthProgAccount" class="muted cell-ellipsis" style="font-size:12px;max-width:340px;"></span>
+            </div>
+            <div class="btn-row" style="gap:8px;align-items:center;">
+              <span id="healthProgCounter" class="pill pill-info pill-xs">0 / 0</span>
+              <button id="healthProgToggleLogBtn" class="btn btn-ghost btn-sm" type="button">收起日志</button>
+            </div>
+          </div>
+          <div class="progress-track">
+            <div id="healthProgBar" class="progress-fill" style="width:0%;"></div>
+          </div>
+          <pre id="healthLiveLogBox" class="live-log-box"></pre>
+        </div>
+
+        <!-- Always-visible Inspection & 529 Guard Events History -->
+        <div id="healthEventsCard" class="events-history-card">
+          <div class="events-history-head">
+            <div class="filter-pills" id="eventsHistoryTabs">
+              <button type="button" class="filter-pill active" data-evtab="health">健康巡检记录 <span id="evCntHealth">0</span></button>
+              <button type="button" class="filter-pill" data-evtab="guard">529 降权记录 <span id="evCntGuard">0</span></button>
+            </div>
+            <button id="eventsHistoryToggleBtn" class="btn btn-ghost btn-sm" type="button">展开记录</button>
+          </div>
+          <div id="eventsHistoryBody" class="events-history-body hidden"></div>
         </div>
 
         <!-- Unified Evaluation & Health Workbench -->
@@ -372,7 +403,7 @@
             <thead>
               <tr>
                 <th>标签 / 代理地址</th>
-                <th style="width:305px;">出口 IP / 地区 / 延迟</th>
+                <th style="width:305px;">地区 / 出口 IP / 延迟</th>
                 <th style="width:74px;">OpenAI</th>
                 <th style="width:118px;">纯净度</th>
                 <th style="width:228px;">已绑定账号</th>

@@ -423,6 +423,7 @@ function renderPriorityGuard() {
       errChip +
     `</span>`;
 
+  renderEventsHistory();
   logsHint.classList.toggle('hidden', !g.logs_disabled);
   updateAccountsHealthHint();
 }
@@ -591,22 +592,38 @@ function renderCandyEval() {
     return;
   }
 
+  const activeRows = rows.filter((r) => !r.disabled && !r.unavailable && !r.missing_in_cpa);
+  for (const r of rows) {
+    if (r.disabled || r.unavailable || r.missing_in_cpa) {
+      state.evalSelected.delete(r.cpa_name);
+    }
+  }
   const selectAllCb = $('evalSelectAllCb');
   if (selectAllCb) {
-    selectAllCb.checked = rows.length > 0 && rows.every((r) => state.evalSelected.has(r.cpa_name));
+    selectAllCb.checked = activeRows.length > 0 && activeRows.every((r) => state.evalSelected.has(r.cpa_name));
   }
 
   tbody.innerHTML = rows
     .map((r) => {
-      const checked = state.evalSelected.has(r.cpa_name);
+      const isInactive = Boolean(r.disabled || r.unavailable || r.missing_in_cpa);
+      const checked = !isInactive && state.evalSelected.has(r.cpa_name);
       const isRun = Boolean(r.running);
       const candies = (r.candies || []).slice(-5);
       const lastCandy = candies[candies.length - 1];
       const isBad = evalMatchesFilter(r, 'bad');
       const isHealthy = evalMatchesFilter(r, 'healthy');
+      const inactiveBadge = r.missing_in_cpa
+        ? '<span class="pill pill-warn pill-xs">已移除</span>'
+        : r.disabled
+        ? '<span class="pill pill-muted pill-xs">已禁用</span>'
+        : r.unavailable
+        ? '<span class="pill pill-warn pill-xs">不可用</span>'
+        : '';
 
       const verdictHtml = isRun
         ? `<span class="pill pill-info pill-xs"><span class="spinner-sm"></span>${escapeHtml(r.running?.test || '中')}</span>`
+        : isInactive
+        ? (inactiveBadge || '<span class="pill pill-muted pill-xs">未启用</span>')
         : isBad
         ? '<span class="pill pill-danger pill-xs">异常</span>'
         : isHealthy
@@ -648,12 +665,13 @@ function renderCandyEval() {
         : '<span class="muted">0</span>';
 
       return `
-        <tr class="${checked ? 'eval-sel-row' : ''}">
-          <td style="text-align:center;"><input type="checkbox" class="eval-row-cb" data-name="${escapeHtml(r.cpa_name)}" ${checked ? 'checked' : ''} style="width:auto;"></td>
+        <tr class="${checked ? 'eval-sel-row' : ''} ${isInactive ? 'eval-row-inactive' : ''}">
+          <td style="text-align:center;"><input type="checkbox" class="eval-row-cb" data-name="${escapeHtml(r.cpa_name)}" ${checked ? 'checked' : ''} ${isInactive ? 'disabled title="账号未启用或不可用，默认不参与勾选和测试"' : ''} style="width:auto;"></td>
           <td>
             <div class="cell-main">
               <span class="cell-ellipsis" style="font-weight:600;" title="${escapeHtml(r.cpa_name)}">${escapeHtml(r.email || r.cpa_name)}</span>
               ${r.plan_type ? `<span class="pill pill-muted pill-xs">${escapeHtml(r.plan_type)}</span>` : ''}
+              ${inactiveBadge}
               ${r.routing_locked ? '<span class="pill pill-info pill-xs">锁</span>' : ''}
             </div>
             <div class="cell-sub">P:${escapeHtml(r.priority ?? 0)} · W:${escapeHtml(r.weight ?? 1)} · ${escapeHtml(r.cpa_name)}</div>
@@ -669,9 +687,9 @@ function renderCandyEval() {
               ${isRun
                 ? `<button type="button" class="btn btn-danger btn-sm" data-eact="cancel" data-name="${escapeHtml(r.cpa_name)}">停止</button>`
                 : `
-                  <button type="button" class="btn btn-secondary btn-sm" data-eact="candy" data-name="${escapeHtml(r.cpa_name)}">糖果</button>
-                  <button type="button" class="btn btn-secondary btn-sm" data-eact="audio" data-name="${escapeHtml(r.cpa_name)}">音频</button>
-                  <button type="button" class="btn btn-ghost btn-sm" data-eact="pelican" data-name="${escapeHtml(r.cpa_name)}" title="画鹈鹕测试">鹈鹕</button>
+                  <button type="button" class="btn btn-secondary btn-sm" data-eact="candy" data-name="${escapeHtml(r.cpa_name)}" ${isInactive ? 'disabled title="未启用账号"' : ''}>糖果</button>
+                  <button type="button" class="btn btn-secondary btn-sm" data-eact="audio" data-name="${escapeHtml(r.cpa_name)}" ${isInactive ? 'disabled title="未启用账号"' : ''}>音频</button>
+                  <button type="button" class="btn btn-ghost btn-sm" data-eact="pelican" data-name="${escapeHtml(r.cpa_name)}" title="画鹈鹕测试" ${isInactive ? 'disabled' : ''}>鹈鹕</button>
                 `}
             </div>
           </td>
@@ -804,7 +822,94 @@ function scheduleHealthPolling() {
       clearInterval(state.healthPollTimer);
       state.healthPollTimer = null;
     }
-  }, 2500);
+  }, 1200);
+}
+
+let eventsHistoryTab = 'health';
+let eventsHistoryOpen = false;
+let healthLogExpanded = true;
+
+function renderHealthProgress() {
+  const panel = $('healthLiveProgressPanel');
+  const h = state.healthEngine;
+  if (!panel || !h) return;
+  const prog = h.progress || {};
+  const logs = prog.live_logs || [];
+  const isRun = Boolean(h.running || state.busy.runningHealth);
+  if (!isRun && !logs.length) {
+    panel.classList.add('hidden');
+    return;
+  }
+  panel.classList.remove('hidden');
+  const total = Number(prog.total || 0);
+  const done = Number(prog.done || 0);
+  const pct = total > 0 ? Math.min(100, Math.round((done / total) * 100)) : isRun ? 8 : 100;
+  $('healthProgSpinner')?.classList.toggle('hidden', !isRun);
+  const phaseEl = $('healthProgPhase');
+  if (phaseEl) phaseEl.textContent = prog.phase_label || (isRun ? '巡检中…' : '最近一次巡检过程');
+  const accEl = $('healthProgAccount');
+  if (accEl) accEl.textContent = prog.current_account ? `当前：${prog.current_account}` : (isRun ? '' : (h.last_run_summary || ''));
+  const cntEl = $('healthProgCounter');
+  if (cntEl) cntEl.textContent = total > 0 ? `${done} / ${total} (${pct}%)` : (isRun ? '准备中…' : '已完成');
+  const barEl = $('healthProgBar');
+  if (barEl) barEl.style.width = `${pct}%`;
+  const logBox = $('healthLiveLogBox');
+  const toggleBtn = $('healthProgToggleLogBtn');
+  if (logBox) {
+    logBox.classList.toggle('hidden', !healthLogExpanded);
+    logBox.textContent = logs.length ? logs.join('\n') : '等待输出日志…';
+    if (isRun && healthLogExpanded) {
+      logBox.scrollTop = logBox.scrollHeight;
+    }
+  }
+  if (toggleBtn) toggleBtn.textContent = healthLogExpanded ? '收起日志' : '展开日志';
+}
+
+function renderEventsHistory() {
+  const body = $('eventsHistoryBody');
+  const toggleBtn = $('eventsHistoryToggleBtn');
+  const hEvents = state.healthEngine?.recent_events || [];
+  const gEvents = state.priorityGuard?.recent_events || [];
+  const hCntEl = $('evCntHealth');
+  const gCntEl = $('evCntGuard');
+  if (hCntEl) hCntEl.textContent = hEvents.length;
+  if (gCntEl) gCntEl.textContent = gEvents.length;
+  if (!body) return;
+  if (toggleBtn) toggleBtn.textContent = eventsHistoryOpen ? '收起记录' : '展开记录';
+  body.classList.toggle('hidden', !eventsHistoryOpen);
+  if (!eventsHistoryOpen) return;
+
+  const list = eventsHistoryTab === 'guard' ? gEvents : hEvents;
+  if (!list.length) {
+    body.innerHTML = `<div class="muted" style="font-size:12px;padding:6px 0;">暂无${eventsHistoryTab === 'guard' ? '529 降权' : '健康巡检'}事件记录。</div>`;
+    return;
+  }
+  const kindMeta = {
+    audio_ok: ['pill-ok', '音频通过'],
+    audio_unavailable: ['pill-danger', '无音频'],
+    candy_pass: ['pill-ok', '糖果通过'],
+    candy_degraded: ['pill-danger', '糖果降智'],
+    adjusted: ['pill-warn', '已降权'],
+    recovered: ['pill-ok', '已恢复'],
+    run: ['pill-info', '巡检汇总'],
+    notify: ['pill-info', '已通知'],
+    error: ['pill-danger', '异常'],
+    hit: ['pill-warn', '529命中'],
+    degraded: ['pill-danger', '降权'],
+    affinity_cleared: ['pill-info', '清粘性'],
+    reset: ['pill-muted', '重置'],
+  };
+  body.innerHTML = list.slice(0, 80).map((ev) => {
+    const k = ev.kind || 'run';
+    const [cls, label] = kindMeta[k] || ['pill-muted', k];
+    const t = ev.timestamp ? new Date(ev.timestamp).toLocaleTimeString() : '-';
+    const namePart = ev.cpa_name ? `<span class="muted" style="font-size:11px;">${escapeHtml(ev.cpa_name)}</span>` : '';
+    return `<div class="event-row">
+      <span class="event-time">${escapeHtml(t)}</span>
+      <span class="pill ${cls} pill-xs">${escapeHtml(label)}</span>
+      <span class="event-msg">${escapeHtml(ev.message || '')} ${namePart}</span>
+    </div>`;
+  }).join('');
 }
 
 function formatCountdown(targetIso) {
@@ -925,6 +1030,9 @@ function renderHealthEngine() {
       errChip +
     `</span>`;
   ensureHealthCountdownTimer();
+  renderHealthProgress();
+  renderEventsHistory();
+  if (isRunning) scheduleHealthPolling();
   updateAccountsHealthHint();
 }
 
@@ -1006,10 +1114,14 @@ function renderAccounts() {
         : '';
       const routingHtml = `
         <div class="routing-inline">
-          <strong>P:${escapeHtml(a.cpa_priority ?? 0)}</strong>
-          <span class="muted">W:${escapeHtml(a.cpa_weight ?? 1)}</span>
-          <span class="pill ${hitsCls} pill-xs" title="${escapeHtml(lastHitTitle)}">529:${hitsW}</span>
-          ${healthBadge}${lockBadge}
+          <div class="routing-row">
+            <strong>P:${escapeHtml(a.cpa_priority ?? 0)}</strong>
+            <span class="muted">W:${escapeHtml(a.cpa_weight ?? 1)}</span>
+          </div>
+          <div class="routing-row">
+            <span class="pill ${hitsCls} pill-xs" title="${escapeHtml(lastHitTitle)}">529:${hitsW}</span>
+            ${healthBadge}${lockBadge}
+          </div>
         </div>`;
 
       const isChecking = Boolean(a.account_key && state.busy.checkingAccountKey === a.account_key);
@@ -2240,20 +2352,20 @@ function renderProxies() {
       const latMs = probe?.latency_ms;
       const latCls = latMs == null ? 'pill-muted' : latMs < 300 ? 'pill-ok' : latMs < 800 ? 'pill-warn' : 'pill-danger';
       const latHtml = latMs != null
-        ? `<span class="pill ${latCls} pill-xs latency-pill" title="代理测活延迟">${escapeHtml(latMs)}ms</span>`
-        : '';
+        ? `<span class="pill ${latCls} pill-xs latency-pill latency-pill-fixed" title="代理测活延迟">${escapeHtml(latMs)}ms</span>`
+        : `<span class="pill pill-muted pill-xs latency-pill-fixed">-</span>`;
       const probeHtml = isProbing
         ? '<span class="pill pill-info pill-xs btn-inline"><span class="spinner-sm"></span>测活中…</span>'
         : !probe
         ? '<span class="pill pill-muted pill-xs">未测活</span>'
         : probe.ok
         ? `<div class="cell-main">
-             <strong class="cell-ellipsis" style="font-size:12px;" title="${escapeHtml(probe.exit_ip || '-')}">${escapeHtml(probe.exit_ip || '-')}</strong>
-             <span class="pill pill-ok pill-xs">${escapeHtml(probe.country || '?')}</span>
+             <span class="pill pill-ok pill-xs country-pill">${escapeHtml(probe.country || '?')}</span>
+             <strong class="cell-ellipsis" style="font-size:12px;font-variant-numeric:tabular-nums;" title="${escapeHtml(probe.exit_ip || '-')}">${escapeHtml(probe.exit_ip || '-')}</strong>
            </div>
-           <div class="cell-main" style="margin-top:2px;">
-             <span class="cell-ellipsis muted" style="font-size:11px;" title="${escapeHtml(probe.asn || '')}">${escapeHtml(probe.asn || '-')}</span>
+           <div class="cell-main" style="margin-top:3px;">
              ${latHtml}
+             <span class="cell-ellipsis muted" style="font-size:11px;" title="${escapeHtml(probe.asn || '')}">${escapeHtml(probe.asn || '-')}</span>
            </div>`
         : `<span class="pill pill-danger pill-xs" title="${escapeHtml(probe.error || '')}">不可用</span>`;
 
@@ -3921,6 +4033,7 @@ function bindEvents() {
   $('evalSelectAllCb')?.addEventListener('change', (e) => {
     const q = (state.evalSearch || '').trim().toLowerCase();
     const visible = (state.candyEval?.accounts || []).filter((r) => {
+      if (r.disabled || r.unavailable || r.missing_in_cpa) return false;
       if (!evalMatchesFilter(r, state.evalFilter)) return false;
       if (!q) return true;
       return [r.email, r.cpa_name, r.plan_type].filter(Boolean).join(' ').toLowerCase().includes(q);
@@ -3928,6 +4041,22 @@ function bindEvents() {
     if (e.target.checked) visible.forEach((r) => state.evalSelected.add(r.cpa_name));
     else visible.forEach((r) => state.evalSelected.delete(r.cpa_name));
     renderCandyEval();
+  });
+  $('healthProgToggleLogBtn')?.addEventListener('click', () => {
+    healthLogExpanded = !healthLogExpanded;
+    renderHealthProgress();
+  });
+  $('eventsHistoryToggleBtn')?.addEventListener('click', () => {
+    eventsHistoryOpen = !eventsHistoryOpen;
+    renderEventsHistory();
+  });
+  $('eventsHistoryTabs')?.querySelectorAll('.filter-pill').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      eventsHistoryTab = btn.dataset.evtab || 'health';
+      eventsHistoryOpen = true;
+      $('eventsHistoryTabs').querySelectorAll('.filter-pill').forEach((b) => b.classList.toggle('active', b === btn));
+      renderEventsHistory();
+    });
   });
   $('evalFilterPills')?.querySelectorAll('.filter-pill').forEach((btn) => {
     btn.addEventListener('click', () => {

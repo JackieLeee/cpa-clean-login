@@ -566,6 +566,8 @@ def test_siwc_bind_isolated_flow_and_health_endpoints(
         )
         assert he_on.status_code == 200
         assert he_on.json()["next_run_at"] is not None
+        assert "progress" in he_on.json()
+        assert isinstance(he_on.json()["progress"]["live_logs"], list)
 
 
 def test_classify_auth_probe_and_proxy_history(tmp_store: StateStore) -> None:
