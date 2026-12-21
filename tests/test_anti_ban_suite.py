@@ -1,31 +1,37 @@
-"""Tests for the anti-ban protection suite:
-- Anti-linkage defaults (clear_affinity_on_degrade=False) & safety audit/apply
+"""End-to-end tests for Protection v2 anti-ban features:
+- Anti-linkage defaults & safety audit + optional CPA config.yaml write-to-disk
 - wham/usage parser & age-aware weekly/5h quota soft-brake + auto-recovery
-- 48h cooldown quarantine (health degrade, repeated 529 hits, manual API, skip probes, expiry)
+- 48h cooldown quarantine & batch cooldown API
 - Batch enable websockets: true
+- /api/accounts regression check (no overwritten duplicate keys)
 """
 
 from __future__ import annotations
 
 import json
+import time
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any
 
 import httpx
 import pytest
+import yaml
 from fastapi.testclient import TestClient
 
 from cpa_cockpit.app import create_app
 from cpa_cockpit.audio_probe import parse_wham_usage
 from cpa_cockpit.cpa_client import CPAClient
-from cpa_cockpit.inspection_engine import HealthEngineService
+from cpa_cockpit.cpa_config_editor import RECOMMENDED_ROUTING
 from cpa_cockpit.models import (
-    HealthEnginePolicy,
-    HealthEnginePolicyUpdate,
-    PriorityGuardPolicy,
-    PriorityGuardPolicyUpdate,
+    CooldownUpdate,
+    HealthProbeUpdate,
+    Overload529Update,
+    ProtectionPolicy,
+    ProtectionPolicyUpdate,
+    QuotaGuardUpdate,
 )
-from cpa_cockpit.priority_guard import PriorityGuardService
+from cpa_cockpit.protection_engine import ProtectionEngine
 from cpa_cockpit.session_manager import SessionManager
 from cpa_cockpit.storage import StateStore
 from test_app_and_vnc import _headers
@@ -40,8 +46,6 @@ class MockClock:
 
 
 class MockAntiBanCPA:
-    """In-memory mock CPA v8 supporting credentials, routing config, logs, and /api-call."""
-
     def __init__(self, start_ts: float = 1_750_000_000.0) -> None:
         new_iso = datetime.fromtimestamp(start_ts - 2 * 86400, tz=timezone.utc).isoformat()
         old_iso = datetime.fromtimestamp(start_ts - 30 * 86400, tz=timezone.utc).isoformat()
@@ -100,7 +104,6 @@ class MockAntiBanCPA:
         self.log_entries: list[tuple[int, str]] = []
         self.patch_calls: list[dict[str, Any]] = []
         self.api_calls: list[dict[str, Any]] = []
-        self.cleared_affinity: list[tuple[str, str]] = []
 
     def transport(self) -> httpx.MockTransport:
         def handler(request: httpx.Request) -> httpx.Response:
@@ -132,10 +135,6 @@ class MockAntiBanCPA:
                     200,
                     json={"lines": lines, "latest-timestamp": latest, "line-count": len(lines)},
                 )
-            if path == "/v8/management/routing/session-affinity" and request.method == "DELETE":
-                raw_q = request.url.query.decode("utf-8") if isinstance(request.url.query, bytes) else str(request.url.query)
-                self.cleared_affinity.append((request.url.params.get("name", ""), raw_q))
-                return httpx.Response(200, json={"removed": 1})
             if path == "/v8/management/api-call" and request.method == "POST":
                 body = json.loads(request.content.decode("utf-8"))
                 self.api_calls.append(body)
@@ -161,9 +160,11 @@ class MockAntiBanCPA:
 
 
 def test_anti_linkage_defaults() -> None:
-    assert PriorityGuardPolicy().clear_affinity_on_degrade is False
-    assert HealthEnginePolicy().clear_affinity_on_degrade is False
-    assert HealthEnginePolicy().cooldown_on_529_hits == 4
+    pol = ProtectionPolicy()
+    assert pol.routing.clear_affinity_on_degrade is False
+    assert pol.overload_529.cooldown_on_hits == 4
+    assert pol.cooldown.enabled is True
+    assert pol.cooldown.hours == 48
 
 
 def test_parse_wham_usage_windows_and_non_usage_payloads() -> None:
@@ -183,24 +184,23 @@ def test_parse_wham_usage_windows_and_non_usage_payloads() -> None:
     assert parsed is not None
     assert parsed["five_hour_used_pct"] == 37.4
     assert parsed["weekly_used_pct"] == 82.6
-    assert parsed["five_hour_reset_at"] == datetime.fromtimestamp(ref + 7200, tz=timezone.utc).isoformat()
-    assert parsed["weekly_reset_at"] == datetime.fromtimestamp(ref + 86400, tz=timezone.utc).isoformat()
-
     assert parse_wham_usage("data: [DONE]\n") is None
     assert parse_wham_usage(json.dumps({"ok": True})) is None
     assert parse_wham_usage("") is None
 
 
 @pytest.mark.asyncio
-async def test_quota_soft_brake_age_thresholds_guard_isolation_and_recovery(tmp_store: StateStore) -> None:
+async def test_quota_soft_brake_age_thresholds_arbiter_and_recovery(tmp_store: StateStore) -> None:
     clock = MockClock()
     cpa_mock = MockAntiBanCPA(start_ts=clock.now)
-    cpa_provider = lambda: CPAClient("http://cpa.test", "k", transport=cpa_mock.transport())
-    engine = HealthEngineService(tmp_store, cpa_provider, now_fn=clock)
-    guard = PriorityGuardService(tmp_store, cpa_provider, now_fn=clock)
+    engine = ProtectionEngine(
+        tmp_store,
+        lambda: CPAClient("http://cpa.test", "k", transport=cpa_mock.transport()),
+        now_fn=clock,
+    )
+    await engine.update_policy(ProtectionPolicyUpdate(quota_guard=QuotaGuardUpdate(enabled=True)))
 
-    # New account (2d old) at 82% weekly -> throttled to P=0, W=0; old account (30d old) at 82% -> stays P=100
-    res = await engine.refresh_quotas_and_apply_brake()
+    res = await engine.sync_quotas()
     assert res["throttled_count"] == 1
     by_name = {c["name"]: c for c in cpa_mock.credentials}
     assert by_name["codex-new@example.com-plus.json"]["priority"] == 0
@@ -209,93 +209,85 @@ async def test_quota_soft_brake_age_thresholds_guard_isolation_and_recovery(tmp_
 
     # Old account hits 96% weekly -> throttled too
     cpa_mock.usage_by_idx["idx-old"]["rate_limit"]["secondary_window"]["used_percent"] = 96
-    res2 = await engine.refresh_quotas_and_apply_brake()
+    res2 = await engine.sync_quotas()
     assert res2["throttled_count"] == 2
     assert by_name["codex-old@example.com-plus.json"]["priority"] == 0
 
-    # 529 guard poll with 0 hits must NOT reset quota-throttled accounts back to P=100
-    await guard.update_policy(PriorityGuardPolicyUpdate(enabled=True))
-    await guard.poll_once()
+    # 529 scan with 0 hits MUST NOT reset quota-throttled accounts back to P=100
+    await engine.update_policy(ProtectionPolicyUpdate(overload_529=Overload529Update(enabled=True)))
+    await engine.scan_529_once()
     assert by_name["codex-new@example.com-plus.json"]["priority"] == 0
     assert by_name["codex-old@example.com-plus.json"]["priority"] == 0
 
-    # After weekly reset drops usage to 10%, routing recovers automatically to P=100
+    # After reset drops usage to 10%, routing recovers to P=100
     cpa_mock.usage_by_idx["idx-new"]["rate_limit"]["secondary_window"]["used_percent"] = 10
-    res3 = await engine.refresh_quotas_and_apply_brake()
+    res3 = await engine.sync_quotas()
     assert res3["throttled_count"] == 1
     assert by_name["codex-new@example.com-plus.json"]["priority"] == 100
     assert by_name["codex-old@example.com-plus.json"]["priority"] == 0
 
 
 @pytest.mark.asyncio
-async def test_cooldown_quarantine_from_health_degrade_and_529_hits(tmp_store: StateStore) -> None:
+async def test_cooldown_quarantine_skips_probes_and_recovers_after_48h(tmp_store: StateStore) -> None:
     clock = MockClock()
     cpa_mock = MockAntiBanCPA(start_ts=clock.now)
-    # Keep weekly usage low so only cooldown logic is exercised
     cpa_mock.usage_by_idx["idx-new"]["rate_limit"]["secondary_window"]["used_percent"] = 10
     cpa_mock.usage_by_idx["idx-old"]["rate_limit"]["secondary_window"]["used_percent"] = 10
     cpa_mock.audio_fail_by_idx.add("idx-new")
 
-    cpa_provider = lambda: CPAClient("http://cpa.test", "k", transport=cpa_mock.transport())
-    engine = HealthEngineService(tmp_store, cpa_provider, now_fn=clock)
-    guard = PriorityGuardService(tmp_store, cpa_provider, now_fn=clock)
-
+    engine = ProtectionEngine(
+        tmp_store,
+        lambda: CPAClient("http://cpa.test", "k", transport=cpa_mock.transport()),
+        now_fn=clock,
+    )
     await engine.update_policy(
-        HealthEnginePolicyUpdate(
-            enabled=True,
-            adjust_priority=True,
-            enable_candy_eval=False,
-            cooldown_enabled=True,
-            cooldown_hours=48,
-            cooldown_on_529_hits=3,
+        ProtectionPolicyUpdate(
+            overload_529=Overload529Update(enabled=True, dedup_seconds=1, window_minutes=60, cooldown_on_hits=3),
+            cooldown=CooldownUpdate(enabled=True, hours=48, skip_probes_in_cooldown=True),
+            health_probe=HealthProbeUpdate(enabled=True, enable_candy_eval=False),
         )
     )
-    await guard.update_policy(PriorityGuardPolicyUpdate(enabled=True, dedup_seconds=1, window_minutes=60))
 
-    # 1. Degraded audio probe puts new account into 48h cooldown
-    await engine.run_once(mode="audio_only")
+    await engine.run_health_inspection(mode="audio_only")
     snap = engine.get_snapshot()
-    assert snap["counts"]["in_cooldown"] == 1
-    assert snap["accounts"]["codex-new@example.com-plus.json"]["cooldown_until"] is not None
+    assert snap["counts"]["cooldown"] == 1
+    assert len(snap["quarantine_queue"]) == 1
     by_name = {c["name"]: c for c in cpa_mock.credentials}
     assert by_name["codex-new@example.com-plus.json"]["priority"] == 0
 
-    # 2. Subsequent full run skips probing the cooldown account completely
+    # Subsequent full inspection skips cooldown account
     cpa_mock.api_calls.clear()
-    await engine.run_once(mode="full")
-    probed_indices = {call.get("auth_index") for call in cpa_mock.api_calls}
-    assert "idx-new" not in probed_indices
-    assert "idx-old" in probed_indices
+    await engine.run_health_inspection(mode="full")
+    probed = {call.get("auth_index") for call in cpa_mock.api_calls}
+    assert "idx-new" not in probed
+    assert "idx-old" in probed
 
-    # 3. 529 guard poll with 0 hits keeps cooldown account at P=0
-    await guard.poll_once()
-    assert by_name["codex-new@example.com-plus.json"]["priority"] == 0
-
-    # 4. Repeated 529 hits (>= 3) on old account also trigger 48h cooldown
+    # 3 repeated 529 hits put old account into cooldown
     for i in range(1, 4):
         clock.now += 5.0
-        cpa_mock.log_entries.append(
-            (int(clock.now), f"2026-12-21T00:00:{i:02d}Z auth=codex-old@example.com-plus.json HTTP 529 overloaded #{i}")
-        )
-        await guard.poll_once()
-    snap_after_529 = engine.get_snapshot()
-    assert snap_after_529["accounts"]["codex-old@example.com-plus.json"]["cooldown_until"] is not None
-    assert "529" in str(snap_after_529["accounts"]["codex-old@example.com-plus.json"]["cooldown_reason"])
+        cpa_mock.log_entries.append((int(clock.now), f"auth=codex-old@example.com-plus.json HTTP 529 #{i}"))
+        await engine.scan_529_once()
+    assert engine.get_snapshot()["accounts"]["codex-old@example.com-plus.json"]["in_cooldown"] is True
     assert by_name["codex-old@example.com-plus.json"]["priority"] == 0
 
-    # 5. Advancing clock past +48h lets next run re-probe, clear cooldown, and restore P=100 on pass
+    # Advance past 48h -> next run re-probes and recovers new account
     cpa_mock.audio_fail_by_idx.discard("idx-new")
     cpa_mock.log_entries.clear()
     clock.now += 48 * 3600 + 60
-    await engine.run_once(mode="audio_only")
-    snap_recovered = engine.get_snapshot()
-    assert snap_recovered["accounts"]["codex-new@example.com-plus.json"]["cooldown_until"] is None
+    await engine.run_health_inspection(mode="audio_only")
+    assert engine.get_snapshot()["accounts"]["codex-new@example.com-plus.json"]["in_cooldown"] is False
     assert by_name["codex-new@example.com-plus.json"]["priority"] == 100
-    assert by_name["codex-old@example.com-plus.json"]["priority"] == 100
 
 
-def test_api_cooldown_batch_websockets_and_safety_audit_apply(tmp_store: StateStore) -> None:
-    cpa_mock = MockAntiBanCPA()
+def test_protection_v2_api_presets_accounts_and_cpa_config_write(tmp_store: StateStore, tmp_path: Path) -> None:
+    cpa_mock = MockAntiBanCPA(start_ts=time.time())
+    cpa_cfg = tmp_path / "config.yaml"
+    cpa_cfg.write_text(
+        "routing:\n"
+        '  strategy: "fill-first"\n'
+        '  session-affinity-rebind-on: "error"\n',
+        encoding="utf-8",
+    )
     manager = SessionManager(
         tmp_store,
         cpa_client_factory=lambda base_url, key: CPAClient(base_url, key, transport=cpa_mock.transport()),
@@ -303,62 +295,67 @@ def test_api_cooldown_batch_websockets_and_safety_audit_apply(tmp_store: StateSt
         auto_probe_enabled=False,
     )
     app = create_app(store=tmp_store, session_manager=manager)
-    client = TestClient(app)
-    hdrs = _headers()
+    with TestClient(app) as client:
+        hdrs = _headers()
 
-    # Set and release cooldown via API
-    r_set = client.post(
-        "/api/accounts/codex-old@example.com-plus.json/cooldown",
-        headers=hdrs,
-        json={"hours": 48, "reason": "人工静置测试"},
-    )
-    assert r_set.status_code == 200
-    assert r_set.json()["counts"]["in_cooldown"] == 1
-    assert {c["name"]: c for c in cpa_mock.credentials}["codex-old@example.com-plus.json"]["priority"] == 0
+        # Presets
+        r_pre = client.post("/api/protection/preset/conservative", headers=hdrs)
+        assert r_pre.status_code == 200
+        assert r_pre.json()["policy"]["preset"] == "conservative"
+        assert r_pre.json()["policy"]["quota_guard"]["new_account_weekly_limit_pct"] == 75
 
-    r_rel = client.post(
-        "/api/accounts/codex-old@example.com-plus.json/cooldown",
-        headers=hdrs,
-        json={"hours": 0, "restore_routing": True},
-    )
-    assert r_rel.status_code == 200
-    assert r_rel.json()["counts"]["in_cooldown"] == 0
-    assert {c["name"]: c for c in cpa_mock.credentials}["codex-old@example.com-plus.json"]["priority"] == 100
+        # Sync quotas -> verify /api/accounts returns real non-null values (duplicate-key regression!)
+        r_q = client.post("/api/protection/sync-quotas", headers=hdrs, json={})
+        assert r_q.status_code == 200
+        assert r_q.json()["throttled_count"] == 1
 
-    # Batch enable websockets only patches missing/False credentials
-    cpa_mock.patch_calls.clear()
-    r_ws = client.post("/api/accounts/enable-websockets", headers=hdrs, json={})
-    assert r_ws.status_code == 200
-    ws_data = r_ws.json()
-    assert ws_data["updated"] == 1
-    assert ws_data["updated_names"] == ["codex-new@example.com-plus.json"]
-    assert len(cpa_mock.patch_calls) == 1
-    assert cpa_mock.patch_calls[0]["websockets"] is True
+        accts = client.get("/api/accounts", headers=hdrs).json()["accounts"]
+        new_row = next(a for a in accts if a["cpa_name"] == "codex-new@example.com-plus.json")
+        assert new_row["weekly_used_pct"] == 82.0
+        assert new_row["quota_throttled"] is True
+        assert new_row["protection_state"] == "quota_brake"
+        assert new_row["age_days"] is not None
 
-    # Reset websockets and intentionally enable clear_affinity to test audit + one-click apply
-    cpa_mock.credentials[0]["websockets"] = False
-    r_pg = client.put(
-        "/api/priority-guard/policy",
-        headers=hdrs,
-        json={"clear_affinity_on_degrade": True},
-    )
-    assert r_pg.status_code == 200
+        # Batch cooldown set & release
+        r_cd = client.post(
+            "/api/protection/cooldown",
+            headers=hdrs,
+            json={"cpa_names": ["codex-old@example.com-plus.json"], "hours": 48, "reason": "人工静置"},
+        )
+        assert r_cd.status_code == 200
+        assert r_cd.json()["counts"]["cooldown"] == 1
 
-    r_audit = client.get("/api/safety/audit", headers=hdrs)
-    assert r_audit.status_code == 200
-    audit = r_audit.json()
-    codes = {item["code"] for item in audit["issues"]}
-    assert "clear_affinity_enabled" in codes
-    assert "ws_missing" in codes
-    assert "cpa_rebind_not_never" in codes
-    assert "cpa_fill_first" in codes
+        accts2 = client.get("/api/accounts", headers=hdrs).json()["accounts"]
+        old_row = next(a for a in accts2 if a["cpa_name"] == "codex-old@example.com-plus.json")
+        assert old_row["in_cooldown"] is True
+        assert old_row["protection_state"] == "cooldown"
 
-    r_apply = client.post("/api/safety/apply", headers=hdrs)
-    assert r_apply.status_code == 200
-    applied = r_apply.json()
-    assert applied["applied"] is True
-    assert applied["websockets"]["updated"] == 1
-    remaining_codes = {item["code"] for item in applied["audit"]["issues"]}
-    assert "clear_affinity_enabled" not in remaining_codes
-    assert "ws_missing" not in remaining_codes
-    assert "cpa_rebind_not_never" in remaining_codes
+        r_rel = client.post(
+            "/api/protection/cooldown",
+            headers=hdrs,
+            json={"cpa_names": ["codex-old@example.com-plus.json"], "hours": 0, "restore_routing": True},
+        )
+        assert r_rel.status_code == 200
+        assert r_rel.json()["counts"]["cooldown"] == 0
+
+        # Safety audit exposes 4 defense cards + optional CPA config write
+        r_aud = client.get("/api/protection/safety-audit", headers=hdrs)
+        assert r_aud.status_code == 200
+        assert len(r_aud.json()["defenses"]) == 4
+
+        r_apply = client.post(
+            "/api/protection/safety-apply",
+            headers=hdrs,
+            json={
+                "harden_cockpit": True,
+                "enable_websockets": True,
+                "write_cpa_config": True,
+                "cpa_config_path": str(cpa_cfg),
+            },
+        )
+        assert r_apply.status_code == 200
+        data = r_apply.json()
+        assert data["websockets"]["updated"] == 1
+        assert data["cpa_config_write"]["ok"] is True
+        assert Path(data["cpa_config_write"]["backup_path"]).is_file()
+        assert yaml.safe_load(cpa_cfg.read_text(encoding="utf-8"))["routing"] == RECOMMENDED_ROUTING

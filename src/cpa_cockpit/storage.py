@@ -16,8 +16,7 @@ from .config import apply_env_overrides, resolve_data_dir
 from .models import (
     AccountRecord,
     AppConfig,
-    HealthEngineState,
-    PriorityGuardState,
+    ProtectionState,
     ProxyEntry,
     SavedAccountCredential,
     utc_now_iso,
@@ -77,8 +76,7 @@ class StateStore:
         ensure_dir(self.accounts_root, 0o700)
         self.config_path = self.data_dir / "config.json"
         self.proxies_path = self.data_dir / "proxies.json"
-        self.priority_guard_path = self.data_dir / "priority_guard.json"
-        self.health_engine_path = self.data_dir / "health_engine.json"
+        self.protection_path = self.data_dir / "protection.json"
         self.vault_path = self.data_dir / "account_vault.json"
         self._lock = asyncio.Lock()
         self._admin_token_generated_on_boot: str | None = None
@@ -350,30 +348,17 @@ class StateStore:
             shutil.rmtree(target)
             return True
 
-    # ---- Priority Guard ----
+    # ---- Unified Protection Center v2 ----
 
-    def get_priority_guard_state(self) -> PriorityGuardState:
-        raw = read_json_if_exists(self.priority_guard_path)
+    def get_protection_state(self) -> ProtectionState:
+        raw = read_json_if_exists(self.protection_path)
         if not raw:
-            return PriorityGuardState()
-        return PriorityGuardState.model_validate(raw)
+            return ProtectionState()
+        return ProtectionState.model_validate(raw)
 
-    async def save_priority_guard_state(self, state: PriorityGuardState) -> PriorityGuardState:
+    async def save_protection_state(self, state: ProtectionState) -> ProtectionState:
         async with self._lock:
-            atomic_write_json(self.priority_guard_path, state.model_dump(mode="json"))
-            return state
-
-    # ---- Unified Health & Inspection Engine ----
-
-    def get_health_engine_state(self) -> HealthEngineState:
-        raw = read_json_if_exists(self.health_engine_path)
-        if not raw:
-            return HealthEngineState()
-        return HealthEngineState.model_validate(raw)
-
-    async def save_health_engine_state(self, state: HealthEngineState) -> HealthEngineState:
-        async with self._lock:
-            atomic_write_json(self.health_engine_path, state.model_dump(mode="json"), mode=0o600)
+            atomic_write_json(self.protection_path, state.model_dump(mode="json"), mode=0o600)
             return state
 
     # ---- Account Credential Vault ----

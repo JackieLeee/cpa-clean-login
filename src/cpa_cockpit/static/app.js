@@ -1,3 +1,5 @@
+import { createProtectionController } from './protection.js';
+
 let rfbClassPromise = null;
 function loadRFB() {
   if (!rfbClassPromise) {
@@ -55,14 +57,13 @@ const state = {
   activeVault: null,
   lastEmailCode: '',
   settings: null,
-  priorityGuard: null,
-  healthEngine: null,
-  healthPollTimer: null,
+  protection: null,
   candyEval: null,
   candyPollTimer: null,
   evalFilter: 'all',
   evalSearch: '',
   evalSelected: new Set(),
+  selectedAccounts: new Set(),
   activeSession: null,
   launching: null,
   rfb: null,
@@ -182,7 +183,9 @@ function switchTab(tabName) {
   });
   const mainEl = document.querySelector('.main-content');
   if (mainEl) mainEl.classList.toggle('workspace-wide', tabName === 'workspace');
-  if (tabName === 'health') {
+  if (tabName === 'protection') {
+    protectionCtrl.load({ includeAudit: true }).catch(() => {});
+  } else if (tabName === 'eval') {
     loadCandyEval().catch(() => {});
   }
 }
@@ -296,20 +299,34 @@ function getFilteredSortedAccounts() {
   return list;
 }
 
-// ---- Render Accounts & 529 Priority Guard ----
-async function loadAccounts() {
-  const [data, guardData, healthData] = await Promise.all([
-    api('/api/accounts'),
-    api('/api/priority-guard').catch(() => null),
-    api('/api/health-engine').catch(() => null),
-  ]);
+// ---- Unified Protection Controller ----
+let protectionCtrl = null;
+
+function initProtectionController() {
+  protectionCtrl = createProtectionController({
+    $,
+    api,
+    escapeHtml,
+    showToast,
+    openModal,
+    closeModal,
+    onReloadAccounts: () => loadAccounts({ refreshProtection: false }),
+  });
+}
+
+// ---- Render Accounts ----
+async function loadAccounts({ refreshProtection = true } = {}) {
+  const reqs = [api('/api/accounts')];
+  if (refreshProtection) reqs.push(api('/api/protection').catch(() => null));
+  const [data, protSnap] = await Promise.all(reqs);
   state.accounts = data.accounts || [];
-  if (guardData) {
-    state.priorityGuard = guardData;
+  if (protSnap) {
+    state.protection = protSnap;
+    protectionCtrl?.updateFromExternalSnapshot(protSnap);
   }
-  if (healthData) {
-    state.healthEngine = healthData;
-    if (healthData.running) scheduleHealthPolling();
+  const liveNames = new Set(state.accounts.filter((a) => !a.vault_only && !a.missing_in_cpa).map((a) => a.cpa_name));
+  for (const n of Array.from(state.selectedAccounts)) {
+    if (!liveNames.has(n)) state.selectedAccounts.delete(n);
   }
   const stats = data.stats || {};
   const fpWarnCount = state.accounts.filter(isFpWarnAccount).length;
@@ -350,7 +367,7 @@ async function loadAccounts() {
 
   const banner = $('cpaAlertBanner');
   if (data.cpa_error) {
-    banner.textContent = `无法连接 CLIProxyAPI v8：${data.cpa_error}（请前往「环境与设置」核对 CPA 地址与 Management Key）`;
+    banner.textContent = `无法连接 CLIProxyAPI v8：${data.cpa_error}（请前往「系统设置」核对 CPA 地址与 Management Key）`;
     banner.classList.remove('hidden');
   } else {
     banner.classList.add('hidden');
@@ -362,8 +379,7 @@ async function loadAccounts() {
     pruneBtn.textContent = `清理已移除 (${missingCount})`;
   }
 
-  renderPriorityGuard();
-  renderHealthEngine();
+  updateAccountsBatchBar();
   renderAccounts();
   if (state.drawer.cpaName) {
     if (state.accounts.some((a) => a.cpa_name === state.drawer.cpaName)) {
@@ -374,113 +390,17 @@ async function loadAccounts() {
   }
 }
 
-function renderPriorityGuard() {
-  const g = state.priorityGuard;
-  const toggle = $('guardEnabledToggle');
-  const badge = $('guardStatusBadge');
-  const summary = $('guardSummaryText');
-  const pollBtn = $('guardPollBtn');
-  const logsHint = $('guardLogsDisabledHint');
-  if (!toggle || !badge || !summary || !pollBtn || !logsHint) return;
-
-  if (!g) {
-    toggle.checked = false;
-    badge.className = 'pill pill-muted';
-    badge.textContent = '未就绪';
-    return;
-  }
-
-  const p = g.policy || {};
-  toggle.checked = Boolean(p.enabled);
-
-  if (state.busy.pollingGuard) {
-    badge.className = 'pill pill-info btn-inline';
-    badge.innerHTML = '<span class="spinner-sm"></span>巡检中…';
-    pollBtn.disabled = true;
-    pollBtn.innerHTML = '<span class="spinner-sm"></span> 巡检中…';
-  } else {
-    pollBtn.disabled = false;
-    pollBtn.textContent = '立即巡检';
-    if (g.last_error) {
-      badge.className = 'pill pill-danger';
-      badge.textContent = '巡检异常';
-    } else if (p.enabled) {
-      badge.className = 'pill pill-ok';
-      badge.textContent = '守护中';
-    } else {
-      badge.className = 'pill pill-muted';
-      badge.textContent = '已暂停';
-    }
-  }
-
-  const lastPoll = g.last_poll_at ? new Date(g.last_poll_at).toLocaleTimeString() : '尚未巡检';
-  const hits = g.total_hits_window ?? 0;
-  const degraded = g.degraded_accounts ?? 0;
-  const hitsCls = hits === 0 ? 'chip-ok' : hits < 3 ? 'chip-warn' : 'chip-danger';
-  const degradedCls = degraded === 0 ? 'chip-muted' : 'chip-danger';
-  const errChip = g.last_error
-    ? `<span class="deck-chip chip-danger" title="${escapeHtml(g.last_error)}">异常: ${escapeHtml(g.last_error)}</span>`
-    : '';
-  summary.innerHTML =
-    `<span class="deck-group" title="守护参数">` +
-      `<span class="deck-chip chip-info">窗口 ${escapeHtml(p.window_minutes ?? 60)}m</span>` +
-      `<span class="deck-chip chip-muted">间隔 ${escapeHtml(p.poll_interval_sec ?? 15)}s</span>` +
-    `</span>` +
-    `<span class="deck-group" title="窗口命中与降权">` +
-      `<span class="deck-chip ${hitsCls}">529: ${hits} 次</span>` +
-      `<span class="deck-chip ${degradedCls}">降权 ${degraded} 号</span>` +
-    `</span>` +
-    `<span class="deck-group" title="最近扫描">` +
-      `<span class="deck-chip chip-muted">最近 ${escapeHtml(lastPoll)}</span>` +
-      errChip +
-    `</span>`;
-
-  renderEventsHistory();
-  logsHint.classList.toggle('hidden', !g.logs_disabled);
-  updateAccountsHealthHint();
-}
-
-function updateAccountsHealthHint() {
-  const gb = $('accHintGuardBadge');
-  const hb = $('accHintHealthBadge');
-  const ht = $('accHintText');
-  const g = state.priorityGuard;
-  const h = state.healthEngine;
-  if (gb) {
-    if (!g) {
-      gb.className = 'pill pill-muted';
-      gb.textContent = '529守护: 未就绪';
-    } else if (g.last_error) {
-      gb.className = 'pill pill-danger';
-      gb.textContent = '529守护: 异常';
-    } else if (g.policy?.enabled) {
-      gb.className = 'pill pill-ok';
-      gb.textContent = `529守护: 开启 (${g.total_hits_window ?? 0})`;
-    } else {
-      gb.className = 'pill pill-muted';
-      gb.textContent = '529守护: 已暂停';
-    }
-  }
-  if (hb) {
-    if (!h) {
-      hb.className = 'pill pill-muted';
-      hb.textContent = '健康巡检: 未就绪';
-    } else if (h.running) {
-      hb.className = 'pill pill-info';
-      hb.textContent = '健康巡检: 运行中';
-    } else if ((h.counts?.degraded ?? 0) > 0) {
-      hb.className = 'pill pill-danger';
-      hb.textContent = `健康巡检: 异常 ${h.counts.degraded}`;
-    } else if (h.policy?.enabled) {
-      hb.className = 'pill pill-ok';
-      hb.textContent = `健康巡检: 定时 ${h.policy.interval_minutes ?? 180}m`;
-    } else {
-      hb.className = 'pill pill-muted';
-      hb.textContent = '健康巡检: 手动模式';
-    }
-  }
-  if (ht && h?.counts) {
-    ht.textContent = `健康 ${h.counts.healthy ?? 0} · 异常 ${h.counts.degraded ?? 0}（无音频 ${h.counts.audio_unavailable ?? 0}） · 含糖果/指纹/鹈鹕降智测试`;
+function updateAccountsBatchBar() {
+  const bar = $('accountsBatchBar');
+  const cnt = $('accountsBatchCount');
+  const allCb = $('accountsSelectAllCb');
+  if (!bar) return;
+  const size = state.selectedAccounts.size;
+  bar.classList.toggle('hidden', size === 0);
+  if (cnt) cnt.textContent = `已选 ${size} 个账号`;
+  if (allCb) {
+    const selectable = getFilteredSortedAccounts().filter((a) => !a.vault_only && !a.missing_in_cpa);
+    allCb.checked = selectable.length > 0 && selectable.every((a) => state.selectedAccounts.has(a.cpa_name));
   }
 }
 
@@ -820,250 +740,16 @@ async function viewCandyRecord(kind, cpaName, recordId) {
   }
 }
 
-function scheduleHealthPolling() {
-  if (state.healthPollTimer) return;
-  state.healthPollTimer = setInterval(async () => {
-    try {
-      const snap = await api('/api/health-engine');
-      state.healthEngine = snap;
-      renderHealthEngine();
-      if (!snap.running) {
-        clearInterval(state.healthPollTimer);
-        state.healthPollTimer = null;
-        showToast(snap.last_run_summary || '健康巡检已完成');
-        await loadAccounts();
-      }
-    } catch {
-      clearInterval(state.healthPollTimer);
-      state.healthPollTimer = null;
-    }
-  }, 1200);
-}
-
-let eventsHistoryTab = 'health';
-let eventsHistoryOpen = false;
-let healthLogExpanded = true;
-
-function renderHealthProgress() {
-  const panel = $('healthLiveProgressPanel');
-  const h = state.healthEngine;
-  if (!panel || !h) return;
-  const prog = h.progress || {};
-  const logs = prog.live_logs || [];
-  const isRun = Boolean(h.running || state.busy.runningHealth);
-  if (!isRun && !logs.length) {
-    panel.classList.add('hidden');
-    return;
-  }
-  panel.classList.remove('hidden');
-  const total = Number(prog.total || 0);
-  const done = Number(prog.done || 0);
-  const pct = total > 0 ? Math.min(100, Math.round((done / total) * 100)) : isRun ? 8 : 100;
-  $('healthProgSpinner')?.classList.toggle('hidden', !isRun);
-  const phaseEl = $('healthProgPhase');
-  if (phaseEl) phaseEl.textContent = prog.phase_label || (isRun ? '巡检中…' : '最近一次巡检过程');
-  const accEl = $('healthProgAccount');
-  if (accEl) accEl.textContent = prog.current_account ? `当前：${prog.current_account}` : (isRun ? '' : (h.last_run_summary || ''));
-  const cntEl = $('healthProgCounter');
-  if (cntEl) cntEl.textContent = total > 0 ? `${done} / ${total} (${pct}%)` : (isRun ? '准备中…' : '已完成');
-  const barEl = $('healthProgBar');
-  if (barEl) barEl.style.width = `${pct}%`;
-  const logBox = $('healthLiveLogBox');
-  const toggleBtn = $('healthProgToggleLogBtn');
-  if (logBox) {
-    logBox.classList.toggle('hidden', !healthLogExpanded);
-    logBox.textContent = logs.length ? logs.join('\n') : '等待输出日志…';
-    if (isRun && healthLogExpanded) {
-      logBox.scrollTop = logBox.scrollHeight;
-    }
-  }
-  if (toggleBtn) toggleBtn.textContent = healthLogExpanded ? '收起日志' : '展开日志';
-}
-
-function renderEventsHistory() {
-  const body = $('eventsHistoryBody');
-  const toggleBtn = $('eventsHistoryToggleBtn');
-  const hEvents = state.healthEngine?.recent_events || [];
-  const gEvents = state.priorityGuard?.recent_events || [];
-  const hCntEl = $('evCntHealth');
-  const gCntEl = $('evCntGuard');
-  if (hCntEl) hCntEl.textContent = hEvents.length;
-  if (gCntEl) gCntEl.textContent = gEvents.length;
-  if (!body) return;
-  if (toggleBtn) toggleBtn.textContent = eventsHistoryOpen ? '收起记录' : '展开记录';
-  body.classList.toggle('hidden', !eventsHistoryOpen);
-  if (!eventsHistoryOpen) return;
-
-  const list = eventsHistoryTab === 'guard' ? gEvents : hEvents;
-  if (!list.length) {
-    body.innerHTML = `<div class="muted" style="font-size:12px;padding:6px 0;">暂无${eventsHistoryTab === 'guard' ? '529 降权' : '健康巡检'}事件记录。</div>`;
-    return;
-  }
-  const kindMeta = {
-    audio_ok: ['pill-ok', '音频通过'],
-    audio_unavailable: ['pill-danger', '无音频'],
-    candy_pass: ['pill-ok', '糖果通过'],
-    candy_degraded: ['pill-danger', '糖果降智'],
-    adjusted: ['pill-warn', '已降权'],
-    recovered: ['pill-ok', '已恢复'],
-    run: ['pill-info', '巡检汇总'],
-    notify: ['pill-info', '已通知'],
-    error: ['pill-danger', '异常'],
-    hit: ['pill-warn', '529命中'],
-    hit_529: ['pill-warn', '529命中'],
-    cooldown: ['pill-purple', '静置隔离'],
-    quota_brake: ['pill-warn', '额度刹车'],
-    degraded: ['pill-danger', '降权'],
-    affinity_cleared: ['pill-info', '清粘性'],
-    reset: ['pill-muted', '重置'],
-  };
-  body.innerHTML = list.slice(0, 80).map((ev) => {
-    const k = ev.kind || 'run';
-    const [cls, label] = kindMeta[k] || ['pill-muted', k];
-    const t = ev.timestamp ? new Date(ev.timestamp).toLocaleTimeString() : '-';
-    const namePart = ev.cpa_name ? `<span class="muted" style="font-size:11px;">${escapeHtml(ev.cpa_name)}</span>` : '';
-    return `<div class="event-row">
-      <span class="event-time">${escapeHtml(t)}</span>
-      <span class="pill ${cls} pill-xs">${escapeHtml(label)}</span>
-      <span class="event-msg">${escapeHtml(ev.message || '')} ${namePart}</span>
-    </div>`;
-  }).join('');
-}
-
-function formatCountdown(targetIso) {
-  if (!targetIso) return '';
-  const diffSec = Math.floor((new Date(targetIso).getTime() - Date.now()) / 1000);
-  if (Number.isNaN(diffSec)) return '';
-  if (diffSec <= 0) return '即将执行';
-  const h = Math.floor(diffSec / 3600);
-  const m = Math.floor((diffSec % 3600) / 60);
-  const s = diffSec % 60;
-  const pad = (n) => String(n).padStart(2, '0');
-  return h > 0 ? `${pad(h)}:${pad(m)}:${pad(s)}` : `${pad(m)}:${pad(s)}`;
-}
-
-function updateHealthCountdownChip() {
-  const el = $('healthCountdownChip');
-  const h = state.healthEngine;
-  if (!el || !h) return;
-  if (h.running || state.busy.runningHealth) {
-    el.textContent = '巡检执行中…';
-    el.className = 'deck-chip chip-info';
-    return;
-  }
-  if (!h.policy?.enabled || !h.next_run_at) {
-    el.textContent = '未开启定时';
-    el.className = 'deck-chip chip-muted';
-    return;
-  }
-  const cd = formatCountdown(h.next_run_at);
-  el.textContent = cd === '即将执行' ? '下次: 即将执行' : `下次: ${cd}`;
-  el.className = 'deck-chip chip-live';
-}
-
-let healthCountdownTimer = null;
-function ensureHealthCountdownTimer() {
-  if (healthCountdownTimer) return;
-  healthCountdownTimer = setInterval(updateHealthCountdownChip, 1000);
-}
-
-function renderHealthEngine() {
-  const h = state.healthEngine;
-  const toggle = $('healthEnabledToggle');
-  const badge = $('healthStatusBadge');
-  const summary = $('healthSummaryText');
-  const runBtn = $('healthRunBtn');
-  const audioBtn = $('healthAudioBtn');
-  if (!toggle || !badge || !summary || !runBtn || !audioBtn) return;
-
-  if (!h) {
-    toggle.checked = false;
-    badge.className = 'pill pill-muted';
-    badge.textContent = '未就绪';
-    return;
-  }
-
-  const p = h.policy || {};
-  toggle.checked = Boolean(p.enabled);
-  const isRunning = Boolean(h.running || state.busy.runningHealth);
-
-  if (isRunning) {
-    badge.className = 'pill pill-info btn-inline';
-    badge.innerHTML = `<span class="spinner-sm"></span>${escapeHtml(h.current_phase || '巡检中')}…`;
-    runBtn.disabled = true;
-    audioBtn.disabled = true;
-  } else {
-    runBtn.disabled = false;
-    audioBtn.disabled = false;
-    if (h.last_error) {
-      badge.className = 'pill pill-warn';
-      badge.textContent = '部分异常';
-    } else if (p.enabled) {
-      badge.className = 'pill pill-ok';
-      badge.textContent = `定时 ${p.interval_minutes ?? 180}m`;
-    } else {
-      badge.className = 'pill pill-muted';
-      badge.textContent = '手动模式';
-    }
-  }
-
-  const lastRun = h.last_run_at ? new Date(h.last_run_at).toLocaleTimeString() : '尚未巡检';
-  const c = h.counts || {};
-  const healthyCnt = c.healthy ?? 0;
-  const degradedCnt = c.degraded ?? 0;
-  const audioBadCnt = c.audio_unavailable ?? 0;
-  const notifLabel = h.notifications_configured ? '通知已配' : '未配通知';
-  const notifCls = h.notifications_configured ? 'chip-ok' : 'chip-warn';
-  const candyLabel = p.enable_candy_eval ? '内置糖果 1+2' : '糖果关';
-  const candyCls = p.enable_candy_eval ? 'chip-purple' : 'chip-muted';
-  const audioLabel = p.enable_audio_probe ? '音频探针' : '音频关';
-  const audioCls = p.enable_audio_probe ? 'chip-cyan' : 'chip-muted';
-  const nextInitial = isRunning
-    ? '巡检执行中…'
-    : p.enabled && h.next_run_at
-    ? (() => {
-        const cd = formatCountdown(h.next_run_at);
-        return cd === '即将执行' ? '下次: 即将执行' : `下次: ${cd}`;
-      })()
-    : '未开启定时';
-  const nextCls = isRunning ? 'chip-info' : p.enabled && h.next_run_at ? 'chip-live' : 'chip-muted';
-  const errChip = h.last_error
-    ? `<span class="deck-chip chip-danger" title="${escapeHtml(h.last_error)}">${escapeHtml(h.last_error)}</span>`
-    : '';
-  summary.innerHTML =
-    `<span class="deck-group" title="巡检策略">` +
-      `<span class="deck-chip chip-info">${escapeHtml(p.model || 'gpt-6.3-astra')}</span>` +
-      `<span class="deck-chip ${audioCls}">${audioLabel}</span>` +
-      `<span class="deck-chip ${candyCls}">${candyLabel}</span>` +
-    `</span>` +
-    `<span class="deck-group" title="最近结果">` +
-      `<span class="deck-chip ${healthyCnt > 0 ? 'chip-ok' : 'chip-muted'}">健康 ${healthyCnt}</span>` +
-      `<span class="deck-chip ${degradedCnt > 0 ? 'chip-danger' : 'chip-muted'}">异常 ${degradedCnt}</span>` +
-      `<span class="deck-chip ${audioBadCnt > 0 ? 'chip-warn' : 'chip-muted'}">无音频 ${audioBadCnt}</span>` +
-    `</span>` +
-    `<span class="deck-group" title="定时与告警">` +
-      `<span id="healthCountdownChip" class="deck-chip ${nextCls}">${escapeHtml(nextInitial)}</span>` +
-      `<span class="deck-chip chip-muted">最近 ${escapeHtml(lastRun)}</span>` +
-      `<span class="deck-chip ${notifCls}">${notifLabel}</span>` +
-      errChip +
-    `</span>`;
-  ensureHealthCountdownTimer();
-  renderHealthProgress();
-  renderEventsHistory();
-  if (isRunning) scheduleHealthPolling();
-  updateAccountsHealthHint();
-}
-
 function renderAccounts() {
   const tbody = $('accountsTbody');
   if (!state.accounts.length) {
-    tbody.innerHTML = `<tr><td colspan="7" class="muted">暂无 Codex 账号。先在「Clash 代理池」导入 50 个端口，再点击右上角「+ 新增干净登录」。</td></tr>`;
+    tbody.innerHTML = `<tr><td colspan="8" class="muted">暂无 Codex 账号。先在「Clash 代理池」导入端口，再点击右上角「+ 新增干净登录」。</td></tr>`;
     return;
   }
 
   const rows = getFilteredSortedAccounts();
   if (!rows.length) {
-    tbody.innerHTML = `<tr><td colspan="7" class="muted">当前筛选或搜索条件下没有匹配的账号。</td></tr>`;
+    tbody.innerHTML = `<tr><td colspan="8" class="muted">当前筛选或搜索条件下没有匹配的账号。</td></tr>`;
     return;
   }
 
@@ -1073,6 +759,7 @@ function renderAccounts() {
         const em = a.email || '';
         return `
           <tr class="vault-pending-row">
+            <td style="text-align:center;"><input type="checkbox" disabled style="width:auto;opacity:0.35;"></td>
             <td>
               <div class="cell-main">
                 <span class="cell-email" data-vonly-edit="${escapeHtml(em)}" title="点击编辑凭据：${escapeHtml(em)}">${escapeHtml(em)}</span>
@@ -1098,19 +785,19 @@ function renderAccounts() {
         ? Math.max(0.1, (new Date(a.cooldown_until).getTime() - Date.now()) / 3600000)
         : 0;
       const cdLabel = cdRemainH >= 1 ? `${Math.ceil(cdRemainH)}h` : `${Math.max(1, Math.round(cdRemainH * 60))}m`;
-      const cpaBadge = a.requires_sign_in
-        ? '<span class="pill pill-danger">需续登</span>'
-        : a.in_cooldown
-        ? `<span class="pill pill-purple" title="静置隔离中：${escapeHtml(a.cooldown_reason || '')}（至 ${escapeHtml(a.cooldown_until ? new Date(a.cooldown_until).toLocaleString() : '-')}）">静置 ${cdLabel}</span>`
-        : a.quota_throttled
-        ? `<span class="pill pill-warn" title="${escapeHtml(a.quota_throttle_reason || '已触发周额度安全刹车')}">额度休眠</span>`
-        : isQuotaErr
-        ? '<span class="pill pill-warn" title="CPA 返回 credential_quota">额度耗尽</span>'
-        : a.disabled
-        ? '<span class="pill pill-muted">已禁用</span>'
-        : a.missing_in_cpa
-        ? '<span class="pill pill-warn">已移除</span>'
-        : `<span class="pill pill-ok">${escapeHtml(a.cpa_status || 'active')}</span>`;
+      const verdictPillMap = {
+        requires_sign_in: '<span class="pill pill-danger">需续登</span>',
+        cooldown: `<span class="pill pill-purple" title="静置隔离中：${escapeHtml(a.cooldown_reason || '')}（至 ${escapeHtml(a.cooldown_until ? new Date(a.cooldown_until).toLocaleString() : '-')}）">静置 ${cdLabel}</span>`,
+        quota_brake: `<span class="pill pill-warn" title="${escapeHtml(a.quota_throttle_reason || '已触发周额度安全刹车')}">额度休眠</span>`,
+        health_degraded: `<span class="pill pill-danger" title="${escapeHtml(a.protection_reason || '健康巡检异常')}">降智/异常</span>`,
+        overload_529: `<span class="pill pill-warn" title="${escapeHtml(a.protection_reason || '529 降权')}">529 降权</span>`,
+        locked: '<span class="pill pill-info" title="已人工锁定调度优先级">已锁定</span>',
+        disabled: '<span class="pill pill-muted">已禁用</span>',
+      };
+      const cpaBadge = verdictPillMap[a.protection_state]
+        || (isQuotaErr ? '<span class="pill pill-warn" title="CPA 返回 credential_quota">额度耗尽</span>'
+          : a.missing_in_cpa ? '<span class="pill pill-warn">已移除</span>'
+          : `<span class="pill pill-ok">健康就绪</span>`);
 
       const proxyTitle = a.proxy_label
         ? `${a.proxy_label}${a.proxy_drift ? '（CPA proxy_url 漂移）' : ''}`
@@ -1211,8 +898,12 @@ function renderAccounts() {
       const subText = `${a.cpa_name}${a.plan_type ? ` · ${a.plan_type}` : ''}`;
 
       const abnormalCls = isAbnormalAccount(a) ? ' class="acct-abnormal-row"' : '';
+      const isSelected = state.selectedAccounts.has(a.cpa_name);
       return `
         <tr${abnormalCls}>
+          <td style="text-align:center;">
+            ${a.missing_in_cpa ? '<input type="checkbox" disabled style="width:auto;opacity:0.35;">' : `<input type="checkbox" class="acct-select-cb" data-cname="${escapeHtml(a.cpa_name)}" ${isSelected ? 'checked' : ''} style="width:auto;">`}
+          </td>
           <td>
             <div class="cell-main">
               <span class="cell-email" data-act="drawer" data-name="${escapeHtml(a.cpa_name)}" title="点击查看详情：${escapeHtml(displayName)}">${escapeHtml(displayName)}</span>
@@ -1241,6 +932,15 @@ function renderAccounts() {
     })
     .join('');
 
+  tbody.querySelectorAll('.acct-select-cb').forEach((cb) => {
+    cb.addEventListener('change', (ev) => {
+      ev.stopPropagation();
+      const name = cb.dataset.cname;
+      if (cb.checked) state.selectedAccounts.add(name);
+      else state.selectedAccounts.delete(name);
+      updateAccountsBatchBar();
+    });
+  });
   tbody.querySelectorAll('[data-act]').forEach((el) => {
     el.addEventListener('click', (ev) => {
       ev.stopPropagation();
@@ -1553,10 +1253,11 @@ function renderAccountDrawer() {
     body.querySelector('#drCooldownBtn')?.addEventListener('click', () => handleAccountAction(acct.in_cooldown ? 'cooldown_release' : 'cooldown_48h', acct.cpa_name, acct.account_key));
     body.querySelector('#drReset529Btn')?.addEventListener('click', async () => {
       try {
-        const snap = await api('/api/priority-guard/reset', { method: 'POST', body: { cpa_name: acct.cpa_name } });
-        state.priorityGuard = snap;
+        const snap = await api('/api/protection/reset-529', { method: 'POST', body: { cpa_name: acct.cpa_name } });
+        state.protection = snap;
+        protectionCtrl?.updateFromExternalSnapshot(snap);
         showToast(`已重置 ${acct.cpa_name} 的 529 计数`);
-        await loadAccounts();
+        await loadAccounts({ refreshProtection: false });
       } catch (err) {
         showToast(err.message, true);
       }
@@ -1572,9 +1273,10 @@ function renderAccountDrawer() {
             locked: body.querySelector('#drLocked').checked,
           },
         });
-        state.priorityGuard = snap;
+        state.protection = snap;
+        protectionCtrl?.updateFromExternalSnapshot(snap);
         showToast('优先级与权重已热更新到 CPA');
-        await loadAccounts();
+        await loadAccounts({ refreshProtection: false });
       } catch (err) {
         showToast(err.message, true);
       }
@@ -1751,22 +1453,22 @@ function renderAccountDrawer() {
     });
     body.querySelector('#drRefreshSiwcBtn')?.addEventListener('click', () => fetchDrawerSiwcStatus(acct.cpa_name));
   } else if (tab === 'events') {
-    const events = (state.priorityGuard?.recent_events || []).filter((ev) => ev.cpa_name === acct.cpa_name);
+    const events = (state.protection?.recent_events || []).filter((ev) => ev.cpa_name === acct.cpa_name);
     const listHtml = events.length
       ? events
           .map(
             (ev) => `
           <div class="event-item">
             <div class="event-meta">
-              <span class="pill ${ev.kind === 'hit_529' ? 'pill-danger' : ev.kind === 'adjusted' ? 'pill-warn' : 'pill-ok'}">${escapeHtml(ev.kind)}</span>
+              <span class="pill ${ev.category === 'overload_529' ? 'pill-danger' : ev.category === 'cooldown' ? 'pill-purple' : ev.category === 'quota' ? 'pill-warn' : 'pill-info'}">${escapeHtml(ev.category || ev.kind)}</span>
               <span class="muted">${escapeHtml(new Date(ev.timestamp).toLocaleString())}</span>
             </div>
             <div class="muted" style="font-size:12px;">${escapeHtml(ev.message)}</div>
           </div>`
           )
           .join('')
-      : '<div class="muted" style="font-size:12px;">暂无该账号的 529 命中或调权事件记录。</div>';
-    body.innerHTML = `<div class="drawer-section"><h4>近期 529 与调度事件（${events.length}）</h4><div class="events-list" style="max-height:none;">${listHtml}</div></div>`;
+      : '<div class="muted" style="font-size:12px;">暂无该账号的风控、额度、静置或调度事件记录。</div>';
+    body.innerHTML = `<div class="drawer-section"><h4>近期风控与调度事件（${events.length}）</h4><div class="events-list" style="max-height:none;">${listHtml}</div></div>`;
   }
 }
 
@@ -1815,13 +1517,14 @@ async function handleAccountAction(act, cpaName, accountKey) {
   } else if (act === 'cooldown_48h' || act === 'cooldown_release') {
     const hours = act === 'cooldown_48h' ? 48 : 0;
     try {
-      const snap = await api(`/api/accounts/${encodeURIComponent(cpaName)}/cooldown`, {
+      const snap = await api('/api/protection/cooldown', {
         method: 'POST',
-        body: { hours, reason: '手动静置隔离', restore_routing: true },
+        body: { cpa_names: [cpaName], hours, reason: '手动静置隔离', restore_routing: true },
       });
-      state.healthEngine = snap;
+      state.protection = snap;
+      protectionCtrl?.updateFromExternalSnapshot(snap);
       showToast(hours > 0 ? `已将 ${cpaName} 静置隔离 48h` : `已解除 ${cpaName} 的静置隔离`);
-      await loadAccounts();
+      await loadAccounts({ refreshProtection: false });
     } catch (err) {
       showToast(err.message, true);
     }
@@ -1830,11 +1533,12 @@ async function handleAccountAction(act, cpaName, accountKey) {
     if (state.drawer.cpaName === cpaName) renderAccountDrawer();
     showToast(`正在对 ${cpaName} 发送 input_audio 探针…`);
     try {
-      const snap = await api('/api/health-engine/run?sync=true', {
+      const snap = await api('/api/protection/inspect?sync=true', {
         method: 'POST',
         body: { cpa_names: [cpaName], mode: 'audio_only' },
       });
-      state.healthEngine = snap;
+      state.protection = snap;
+      protectionCtrl?.updateFromExternalSnapshot(snap);
       const rec = snap.accounts?.[cpaName];
       const msg = rec?.audio_status === 'ok'
         ? `音频探针通过：${cpaName}`
@@ -1846,7 +1550,7 @@ async function handleAccountAction(act, cpaName, accountKey) {
       showToast(err.message, true);
     } finally {
       state.busy.probingAudioName = null;
-      await loadAccounts();
+      await loadAccounts({ refreshProtection: false });
     }
   } else if (act === 'siwc_bind') {
     const acct = state.accounts.find((a) => a.cpa_name === cpaName);
@@ -1937,14 +1641,15 @@ function openRoutingModal(acct) {
       root.querySelector('#rtCancel').addEventListener('click', closeModal);
       root.querySelector('#rtResetBtn').addEventListener('click', async () => {
         try {
-          const snap = await api('/api/priority-guard/reset', {
+          const snap = await api('/api/protection/reset-529', {
             method: 'POST',
             body: { cpa_name: acct.cpa_name },
           });
-          state.priorityGuard = snap;
+          state.protection = snap;
+          protectionCtrl?.updateFromExternalSnapshot(snap);
           closeModal();
-          showToast(`已清零 ${acct.cpa_name} 的 529 计数并恢复优先级`);
-          await loadAccounts();
+          showToast(`已清零 ${acct.cpa_name} 的 529 计数并按仲裁器恢复优先级`);
+          await loadAccounts({ refreshProtection: false });
         } catch (err) {
           showToast(err.message, true);
         }
@@ -1960,316 +1665,11 @@ function openRoutingModal(acct) {
               locked: root.querySelector('#rtLocked').checked,
             },
           });
-          state.priorityGuard = snap;
+          state.protection = snap;
+          protectionCtrl?.updateFromExternalSnapshot(snap);
           closeModal();
           showToast('优先级与权重已热更新到 CPA');
-          await loadAccounts();
-        } catch (err) {
-          showToast(err.message, true);
-        }
-      });
-    }
-  );
-}
-
-function openPriorityGuardModal() {
-  const g = state.priorityGuard || {};
-  const p = g.policy || {
-    enabled: false,
-    poll_interval_sec: 15,
-    window_minutes: 60,
-    dedup_seconds: 10,
-    sync_weight: true,
-    tiers: [
-      { min_hits: 0, priority: 100, weight: 10 },
-      { min_hits: 1, priority: 80, weight: 5 },
-      { min_hits: 2, priority: 50, weight: 2 },
-      { min_hits: 3, priority: 10, weight: 1 },
-    ],
-  };
-  const tiers = p.tiers || [];
-  const tierRowsHtml = tiers
-    .map(
-      (t, idx) => `
-      <div class="tier-row" data-idx="${idx}">
-        <input type="number" class="tier-hits" min="0" value="${t.min_hits}" ${idx === 0 ? 'readonly title="起始档位固定为 0 次"' : ''}>
-        <input type="number" class="tier-prio" min="-1000" max="100000" value="${t.priority}">
-        <input type="number" class="tier-weight" min="0" max="1000000" value="${t.weight}">
-      </div>`
-    )
-    .join('');
-
-  const events = g.recent_events || [];
-  const eventsHtml = events.length
-    ? events
-        .slice(0, 20)
-        .map(
-          (ev) => `
-        <div class="event-item">
-          <div class="event-meta">
-            <span class="pill ${ev.kind === 'hit_529' ? 'pill-danger' : ev.kind === 'adjusted' ? 'pill-warn' : 'pill-ok'}">${escapeHtml(ev.kind)}</span>
-            <strong>${escapeHtml(ev.cpa_name)}</strong>
-            <span class="muted">${escapeHtml(new Date(ev.timestamp).toLocaleTimeString())}</span>
-          </div>
-          <div class="muted" style="font-size:12px;">${escapeHtml(ev.message)}</div>
-        </div>`
-        )
-        .join('')
-    : '<div class="muted" style="font-size:12px;">暂无 529 命中或调权记录。</div>';
-
-  openModal(
-    '529 智能降权策略与记录',
-    `<form id="guardPolicyForm">
-      <div class="inline-pair">
-        <label style="flex:1;"><span>滑动统计窗口（分钟）</span>
-          <input id="gpWindowMin" type="number" min="5" max="1440" value="${p.window_minutes ?? 60}" required>
-        </label>
-        <label style="flex:1;"><span>巡检间隔（秒）</span>
-          <input id="gpPollSec" type="number" min="5" max="300" value="${p.poll_interval_sec ?? 15}" required>
-        </label>
-        <label style="flex:1;"><span>防抖去重（秒）</span>
-          <input id="gpDedupSec" type="number" min="1" max="300" value="${p.dedup_seconds ?? 10}" required>
-        </label>
-      </div>
-      <label class="inline-check" style="margin-top:8px;">
-        <input id="gpSyncWeight" type="checkbox" ${p.sync_weight !== false ? 'checked' : ''}>
-        <span>同时按阶梯调整 weight（配合 CPA <code>weighted-round-robin</code> 策略）</span>
-      </label>
-      <label class="inline-check" style="margin-top:6px;">
-        <input id="gpClearAffinity" type="checkbox" ${Boolean(p.clear_affinity_on_degrade) ? 'checked' : ''}>
-        <span>降权时自动清理该账号的粘性会话绑定（不推荐：易致跨号连续对话连坐）</span>
-      </label>
-      <div style="margin-top:10px;">
-        <div class="tier-head muted" style="font-size:12px;">
-          <span>触发次数 &ge;</span><span>目标 Priority</span><span>目标 Weight</span>
-        </div>
-        <div id="gpTiersBox" class="tier-list">${tierRowsHtml}</div>
-      </div>
-      <div class="btn-row" style="justify-content:flex-end;margin-top:12px;">
-        <button type="button" class="btn btn-secondary" id="gpCancel">关闭</button>
-        <button type="submit" class="btn btn-primary">保存策略</button>
-      </div>
-    </form>
-    <div style="border-top:1px solid var(--border);padding-top:10px;margin-top:4px;">
-      <strong style="font-size:13px;">最近事件（最多 20 条）</strong>
-      <div class="events-list">${eventsHtml}</div>
-    </div>`,
-    (root) => {
-      root.querySelector('#gpCancel').addEventListener('click', closeModal);
-      root.querySelector('#guardPolicyForm').addEventListener('submit', async (e) => {
-        e.preventDefault();
-        const rows = [...root.querySelectorAll('.tier-row')];
-        const parsedTiers = rows.map((row) => ({
-          min_hits: Number(row.querySelector('.tier-hits').value),
-          priority: Number(row.querySelector('.tier-prio').value),
-          weight: Number(row.querySelector('.tier-weight').value),
-        }));
-        try {
-          const snap = await api('/api/priority-guard/policy', {
-            method: 'PUT',
-            body: {
-              window_minutes: Number(root.querySelector('#gpWindowMin').value),
-              poll_interval_sec: Number(root.querySelector('#gpPollSec').value),
-              dedup_seconds: Number(root.querySelector('#gpDedupSec').value),
-              sync_weight: root.querySelector('#gpSyncWeight').checked,
-              clear_affinity_on_degrade: root.querySelector('#gpClearAffinity').checked,
-              tiers: parsedTiers,
-            },
-          });
-          state.priorityGuard = snap;
-          closeModal();
-          showToast('529 降权策略已保存');
-          await loadAccounts();
-        } catch (err) {
-          showToast(err.message, true);
-        }
-      });
-    }
-  );
-}
-
-function openHealthEngineModal() {
-  const h = state.healthEngine || {};
-  const p = h.policy || {};
-  const n = p.notifications || {};
-  const events = h.recent_events || [];
-  const eventsHtml = events.length
-    ? events
-        .slice(0, 20)
-        .map(
-          (ev) => `
-        <div class="event-item">
-          <div class="event-meta">
-            <span class="pill ${ev.kind.includes('unavailable') || ev.kind.includes('degraded') || ev.kind === 'error' ? 'pill-danger' : ev.kind === 'adjusted' ? 'pill-warn' : 'pill-ok'}">${escapeHtml(ev.kind)}</span>
-            ${ev.cpa_name ? `<strong>${escapeHtml(ev.cpa_name)}</strong>` : ''}
-            <span class="muted">${escapeHtml(new Date(ev.timestamp).toLocaleTimeString())}</span>
-          </div>
-          <div class="muted" style="font-size:12px;">${escapeHtml(ev.message)}</div>
-        </div>`
-        )
-        .join('')
-    : '<div class="muted" style="font-size:12px;">暂无健康巡检事件记录。</div>';
-
-  openModal(
-    '健康巡检引擎 & 通知配置（音频探针 + 糖果 1+2）',
-    `<form id="healthPolicyForm" class="assistant-stack">
-      <div class="inline-pair">
-        <label style="flex:1;"><span>定时周期（分钟）</span>
-          <input id="hpInterval" type="number" min="10" max="1440" value="${p.interval_minutes ?? 180}" required>
-        </label>
-        <label style="flex:1;"><span>测试模型</span>
-          <input id="hpModel" type="text" value="${escapeHtml(p.model || 'gpt-6.3-astra')}" required>
-        </label>
-        <label style="flex:1;"><span>推理强度</span>
-          <select id="hpEffort">
-            ${['none', 'low', 'medium', 'high', 'xhigh', 'max']
-              .map((ef) => `<option value="${ef}" ${(p.effort || 'low') === ef ? 'selected' : ''}>${ef}</option>`)
-              .join('')}
-          </select>
-        </label>
-      </div>
-      <div class="inline-pair">
-        <label style="flex:1;"><span>正常 Priority</span>
-          <input id="hpNormPrio" type="number" min="-1000" max="100000" value="${p.normal_priority ?? 100}">
-        </label>
-        <label style="flex:1;"><span>正常 Weight</span>
-          <input id="hpNormWeight" type="number" min="0" max="1000000" value="${p.normal_weight ?? 10}">
-        </label>
-        <label style="flex:1;"><span>降智 Priority</span>
-          <input id="hpDegPrio" type="number" min="-1000" max="100000" value="${p.degraded_priority ?? 0}">
-        </label>
-        <label style="flex:1;"><span>降智 Weight</span>
-          <input id="hpDegWeight" type="number" min="0" max="1000000" value="${p.degraded_weight ?? 0}">
-        </label>
-      </div>
-      <label><span>糖果恢复复测等待（秒）</span>
-        <input id="hpRecDelay" type="number" min="0" max="1800" value="${p.candy_recovery_delay_sec ?? 240}">
-      </label>
-      <div class="inline-pair">
-        <label style="flex:1;"><span>静置冷却（小时）</span>
-          <input id="hpCooldownHours" type="number" min="1" max="720" value="${p.cooldown_hours ?? 48}">
-        </label>
-        <label style="flex:1;"><span>529 触发静置次数</span>
-          <input id="hpCooldown529" type="number" min="0" max="50" value="${p.cooldown_on_529_hits ?? 4}">
-        </label>
-        <label style="flex:1;"><span>新号天数界限</span>
-          <input id="hpNewDays" type="number" min="1" max="365" value="${p.new_account_days ?? 14}">
-        </label>
-      </div>
-      <div class="inline-pair">
-        <label style="flex:1;"><span>新号周限额阈值 (%)</span>
-          <input id="hpNewWkPct" type="number" min="10" max="100" value="${p.new_account_weekly_limit_pct ?? 80}">
-        </label>
-        <label style="flex:1;"><span>老号周限额阈值 (%)</span>
-          <input id="hpOldWkPct" type="number" min="10" max="100" value="${p.old_account_weekly_limit_pct ?? 95}">
-        </label>
-        <label style="flex:1;"><span>5h 窗口阈值 (%)</span>
-          <input id="hp5hPct" type="number" min="10" max="100" value="${p.five_hour_limit_pct ?? 90}">
-        </label>
-      </div>
-      <div class="settings-toggles" style="margin-top:4px;padding-top:8px;">
-        <label class="inline-check"><input id="hpAudio" type="checkbox" ${p.enable_audio_probe !== false ? 'checked' : ''}><span>启用 input_audio 音频探针</span></label>
-        <label class="inline-check"><input id="hpCandy" type="checkbox" ${p.enable_candy_eval !== false ? 'checked' : ''}><span>启用内置糖果 1+2 复测</span></label>
-        <label class="inline-check"><input id="hpCooldownEn" type="checkbox" ${p.cooldown_enabled !== false ? 'checked' : ''}><span>启用 48h 静置隔离舱（跳过唤醒）</span></label>
-        <label class="inline-check"><input id="hpQuotaBrake" type="checkbox" ${p.quota_brake_enabled !== false ? 'checked' : ''}><span>启用周额度安全水位软熔断</span></label>
-        <label class="inline-check"><input id="hpRefreshQuota" type="checkbox" ${p.refresh_quota_on_inspect !== false ? 'checked' : ''}><span>巡检前刷新 wham/usage 额度</span></label>
-        <label class="inline-check"><input id="hpSkipFree" type="checkbox" ${p.skip_free !== false ? 'checked' : ''}><span>跳过 Free 订阅账号</span></label>
-        <label class="inline-check"><input id="hpAdjust" type="checkbox" ${p.adjust_priority !== false ? 'checked' : ''}><span>自动调整 Priority</span></label>
-        <label class="inline-check"><input id="hpSyncW" type="checkbox" ${p.sync_weight !== false ? 'checked' : ''}><span>同步调整 Weight</span></label>
-        <label class="inline-check"><input id="hpClearAff" type="checkbox" ${Boolean(p.clear_affinity_on_degrade) ? 'checked' : ''}><span>降权时清理粘性会话（不推荐：易连坐）</span></label>
-      </div>
-      <div class="modal-section-title">通知渠道（ntfy / Bark）</div>
-      <div class="inline-pair">
-        <label style="flex:1;"><span>ntfy Server</span>
-          <input id="hpNtfyServer" type="url" value="${escapeHtml(n.ntfy_server || 'https://ntfy.sh')}">
-        </label>
-        <label style="flex:1;"><span>ntfy Topic（留空不发送）</span>
-          <input id="hpNtfyTopic" type="text" value="${escapeHtml(n.ntfy_topic || '')}" placeholder="my-cpa-alerts">
-        </label>
-      </div>
-      <div class="inline-pair">
-        <label style="flex:1;"><span>ntfy 用户名（可选）</span>
-          <input id="hpNtfyUser" type="text" value="${escapeHtml(n.ntfy_username || '')}">
-        </label>
-        <label style="flex:1;"><span>ntfy 密码 / Token</span>
-          <input id="hpNtfyPass" type="password" autocomplete="new-password" placeholder="${n.ntfy_password_set ? `已配置 (${n.ntfy_password_masked})，留空不变` : '可选'}">
-        </label>
-      </div>
-      ${n.ntfy_password_set ? '<label class="inline-check"><input id="hpClearNtfyPass" type="checkbox"><span>清空已保存 ntfy 密码</span></label>' : ''}
-      <label><span>Bark 推送 URL（留空不变或填写新地址）</span>
-        <input id="hpBarkUrl" type="url" placeholder="${n.bark_url_set ? `已配置 (${n.bark_url_masked})，留空不变` : 'https://api.day.app/<your-key>'}">
-      </label>
-      ${n.bark_url_set ? '<label class="inline-check"><input id="hpClearBark" type="checkbox"><span>清空已保存 Bark URL</span></label>' : ''}
-      <div class="btn-row" style="justify-content:space-between;margin-top:8px;">
-        <button type="button" class="btn btn-secondary btn-sm" id="hpTestNotifBtn">发送测试通知</button>
-        <div class="btn-row">
-          <button type="button" class="btn btn-secondary" id="hpCancel">关闭</button>
-          <button type="submit" class="btn btn-primary">保存配置</button>
-        </div>
-      </div>
-    </form>
-    <div style="border-top:1px solid var(--border);padding-top:10px;margin-top:6px;">
-      <strong style="font-size:13px;">最近巡检事件（最多 20 条）</strong>
-      <div class="events-list">${eventsHtml}</div>
-    </div>`,
-    (root) => {
-      root.querySelector('#hpCancel').addEventListener('click', closeModal);
-      root.querySelector('#hpTestNotifBtn').addEventListener('click', async () => {
-        try {
-          const res = await api('/api/health-engine/test-notification', { method: 'POST', body: {} });
-          if (res.ok) {
-            showToast(`测试通知发送成功：${(res.sent || []).join(', ')}`);
-          } else {
-            showToast(`测试通知失败：${(res.errors || []).join('; ')}`, true);
-          }
-        } catch (err) {
-          showToast(err.message, true);
-        }
-      });
-      root.querySelector('#healthPolicyForm').addEventListener('submit', async (e) => {
-        e.preventDefault();
-        try {
-          const snap = await api('/api/health-engine/policy', {
-            method: 'PUT',
-            body: {
-              interval_minutes: Number(root.querySelector('#hpInterval').value),
-              model: root.querySelector('#hpModel').value.trim(),
-              effort: root.querySelector('#hpEffort').value,
-              normal_priority: Number(root.querySelector('#hpNormPrio').value),
-              normal_weight: Number(root.querySelector('#hpNormWeight').value),
-              degraded_priority: Number(root.querySelector('#hpDegPrio').value),
-              degraded_weight: Number(root.querySelector('#hpDegWeight').value),
-              candy_recovery_delay_sec: Number(root.querySelector('#hpRecDelay').value),
-              cooldown_enabled: root.querySelector('#hpCooldownEn').checked,
-              cooldown_hours: Number(root.querySelector('#hpCooldownHours').value),
-              cooldown_on_529_hits: Number(root.querySelector('#hpCooldown529').value),
-              quota_brake_enabled: root.querySelector('#hpQuotaBrake').checked,
-              refresh_quota_on_inspect: root.querySelector('#hpRefreshQuota').checked,
-              new_account_days: Number(root.querySelector('#hpNewDays').value),
-              new_account_weekly_limit_pct: Number(root.querySelector('#hpNewWkPct').value),
-              old_account_weekly_limit_pct: Number(root.querySelector('#hpOldWkPct').value),
-              five_hour_limit_pct: Number(root.querySelector('#hp5hPct').value),
-              enable_audio_probe: root.querySelector('#hpAudio').checked,
-              enable_candy_eval: root.querySelector('#hpCandy').checked,
-              skip_free: root.querySelector('#hpSkipFree').checked,
-              adjust_priority: root.querySelector('#hpAdjust').checked,
-              sync_weight: root.querySelector('#hpSyncW').checked,
-              clear_affinity_on_degrade: root.querySelector('#hpClearAff').checked,
-              notifications: {
-                ntfy_server: root.querySelector('#hpNtfyServer').value.trim(),
-                ntfy_topic: root.querySelector('#hpNtfyTopic').value.trim(),
-                ntfy_username: root.querySelector('#hpNtfyUser').value.trim(),
-                ntfy_password: root.querySelector('#hpNtfyPass').value || null,
-                clear_ntfy_password: Boolean(root.querySelector('#hpClearNtfyPass')?.checked),
-                bark_url: root.querySelector('#hpBarkUrl').value.trim() || null,
-                clear_bark_url: Boolean(root.querySelector('#hpClearBark')?.checked),
-              },
-            },
-          });
-          state.healthEngine = snap;
-          closeModal();
-          showToast('健康巡检与通知配置已保存');
-          renderHealthEngine();
+          await loadAccounts({ refreshProtection: false });
         } catch (err) {
           showToast(err.message, true);
         }
@@ -3780,6 +3180,7 @@ async function loadHealthAndSettings() {
     .join('');
 
   $('cfgCpaUrl').value = settings.cpa_base_url || '';
+  if ($('cfgCpaConfigPath')) $('cfgCpaConfigPath').value = settings.cpa_config_path || '';
   $('cfgCpaKey').value = '';
   $('cfgCpaKey').placeholder = settings.cpa_management_key_set
     ? `已配置 (${settings.cpa_management_key_masked})，留空不修改`
@@ -3797,74 +3198,6 @@ async function loadHealthAndSettings() {
   if ($('cfgAutoPrune')) $('cfgAutoPrune').checked = Boolean(settings.auto_prune_missing_accounts);
 }
 
-async function loadSafetyAudit() {
-  const bar = $('antiBanSafetyBar');
-  if (!bar) return;
-  try {
-    const audit = await api('/api/safety/audit');
-    state.safetyAudit = audit;
-    renderSafetyAudit();
-  } catch {
-    bar.classList.add('hidden');
-  }
-}
-
-function renderSafetyAudit() {
-  const bar = $('antiBanSafetyBar');
-  const audit = state.safetyAudit;
-  if (!bar || !audit) return;
-  bar.classList.remove('hidden');
-  const issues = audit.issues || [];
-  bar.classList.toggle('safety-ok', issues.length === 0);
-  if (!issues.length) {
-    bar.innerHTML = `
-      <div class="safety-audit-list">
-        <div class="safety-audit-item">
-          <span class="pill pill-ok pill-xs">防封控已加固</span>
-          <span class="muted">降权不强拆粘性、静置隔离舱与周额度软熔断已启用，且存量账号均已开启 WebSockets。</span>
-        </div>
-      </div>
-      <div class="btn-row">
-        <button type="button" class="btn btn-ghost btn-sm" id="viewCpaSafetyYamlBtn">查看 CPA 防连坐配置</button>
-      </div>`;
-  } else {
-    const itemsHtml = issues.slice(0, 4).map((it) => {
-      const cls = it.severity === 'high' ? 'pill-danger' : 'pill-warn';
-      return `<div class="safety-audit-item"><span class="pill ${cls} pill-xs">${it.severity === 'high' ? '高危' : '提示'}</span><strong>${escapeHtml(it.title)}</strong></div>`;
-    }).join('');
-    bar.innerHTML = `
-      <div class="safety-audit-list">${itemsHtml}</div>
-      <div class="btn-row">
-        ${audit.auto_fixable_count > 0 ? `<button type="button" class="btn btn-primary btn-sm" id="applySafetyDefaultsBtn">一键加固 &amp; 补齐 WS</button>` : ''}
-        <button type="button" class="btn btn-secondary btn-sm" id="viewCpaSafetyYamlBtn">查看 CPA 防连坐配置</button>
-      </div>`;
-  }
-  bar.querySelector('#viewCpaSafetyYamlBtn')?.addEventListener('click', () => {
-    openModal(
-      '推荐 CPA config.yaml 防连坐路由配置',
-      `<div style="font-size:13px;line-height:1.55;">
-        <p class="muted" style="margin:0 0 8px;">将以下片段写入 <code>/home/ubuntu/cliproxyapi/config.yaml</code> 并重启 <code>cliproxyapi.service</code>，可彻底杜绝半截对话跨号接力连坐：</p>
-        <pre style="margin:0;padding:12px;border-radius:8px;background:var(--bg);border:1px solid var(--border);font-size:12px;overflow:auto;">${escapeHtml(audit.recommended_cpa_yaml || '')}</pre>
-      </div>`
-    );
-  });
-  bar.querySelector('#applySafetyDefaultsBtn')?.addEventListener('click', async () => {
-    const btn = bar.querySelector('#applySafetyDefaultsBtn');
-    if (btn) { btn.disabled = true; btn.innerHTML = '<span class="spinner-sm"></span> 加固中…'; }
-    try {
-      const res = await api('/api/safety/apply', { method: 'POST' });
-      state.safetyAudit = res.audit;
-      const wsUpd = res.websockets?.updated ?? 0;
-      showToast(`防封控默认策略已加固，已补齐 ${wsUpd} 个账号的 WebSockets`);
-      renderSafetyAudit();
-      await loadAccounts();
-    } catch (err) {
-      showToast(`加固失败：${err.message}`, true);
-      if (btn) { btn.disabled = false; btn.textContent = '一键加固 & 补齐 WS'; }
-    }
-  });
-}
-
 async function bootstrapApp() {
   showAppShell();
   const [, , , , activeRes] = await Promise.all([
@@ -3874,8 +3207,8 @@ async function bootstrapApp() {
     loadHealthAndSettings(),
     api('/api/login/active'),
   ]);
+  protectionCtrl?.loadAudit().catch(() => {});
   loadCandyEval().catch(() => {});
-  loadSafetyAudit().catch(() => {});
   if (activeRes.session) {
     state.activeSession = activeRes.session;
     renderWorkspace();
@@ -4027,22 +3360,72 @@ function bindEvents() {
   });
   $('openVaultModalBtn').addEventListener('click', openVaultManagerModal);
   $('wsOpenVaultBtn').addEventListener('click', openVaultManagerModal);
-  $('checkAuthBtn')?.addEventListener('click', async () => {
-    const btn = $('checkAuthBtn');
+  $('syncQuotasBtn')?.addEventListener('click', async () => {
+    const btn = $('syncQuotasBtn');
     btn.disabled = true;
     const oldText = btn.textContent;
-    btn.innerHTML = '<span class="spinner-sm"></span> 检测中…';
+    btn.innerHTML = '<span class="spinner-sm"></span> 同步中…';
     try {
-      const res = await api('/api/accounts/check-auth', { method: 'POST' });
-      const c = res.counts || {};
-      showToast(`登录态检测完成：有效 ${c.ok ?? 0} · 需续登 ${c.requires_sign_in ?? 0} · 异常 ${c.error ?? 0}`);
-      await loadAccounts();
+      const res = await api('/api/protection/sync-quotas', { method: 'POST', body: {} });
+      state.protection = res.snapshot;
+      protectionCtrl?.updateFromExternalSnapshot(res.snapshot);
+      showToast(`同步完成：检测 ${res.probed ?? 0} · 需续登 ${res.counts?.requires_sign_in ?? 0} · 额度刹车 ${res.throttled_count ?? 0}`);
+      await loadAccounts({ refreshProtection: false });
     } catch (err) {
-      showToast(`检测登录态失败：${err.message}`, true);
+      showToast(`同步失败：${err.message}`, true);
     } finally {
       btn.disabled = false;
       btn.textContent = oldText;
     }
+  });
+  $('accountsSelectAllCb')?.addEventListener('change', (e) => {
+    const selectable = getFilteredSortedAccounts().filter((a) => !a.vault_only && !a.missing_in_cpa);
+    if (e.target.checked) selectable.forEach((a) => state.selectedAccounts.add(a.cpa_name));
+    else selectable.forEach((a) => state.selectedAccounts.delete(a.cpa_name));
+    updateAccountsBatchBar();
+    renderAccounts();
+  });
+  $('accountsBatchClearBtn')?.addEventListener('click', () => {
+    state.selectedAccounts.clear();
+    updateAccountsBatchBar();
+    renderAccounts();
+  });
+  $('accountsBatchBar')?.querySelectorAll('[data-bact]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const names = Array.from(state.selectedAccounts);
+      if (!names.length) return;
+      const bact = btn.dataset.bact;
+      btn.disabled = true;
+      try {
+        if (bact === 'cooldown_48h' || bact === 'cooldown_release') {
+          const snap = await api('/api/protection/cooldown', {
+            method: 'POST',
+            body: { cpa_names: names, hours: bact === 'cooldown_48h' ? 48 : 0, reason: '批量手动操作', restore_routing: true },
+          });
+          state.protection = snap;
+          protectionCtrl?.updateFromExternalSnapshot(snap);
+          showToast(bact === 'cooldown_48h' ? `已批量静置 ${names.length} 个账号 48h` : `已批量解除 ${names.length} 个账号静置`);
+        } else if (bact === 'sync_quota') {
+          const res = await api('/api/protection/sync-quotas', { method: 'POST', body: { cpa_names: names } });
+          state.protection = res.snapshot;
+          protectionCtrl?.updateFromExternalSnapshot(res.snapshot);
+          showToast(`已同步 ${res.probed ?? 0} 个账号额度与登录态`);
+        } else if (bact === 'enable_ws') {
+          const res = await api('/api/accounts/enable-websockets', { method: 'POST', body: { cpa_names: names } });
+          showToast(`已为 ${res.updated ?? 0} 个账号开启 WebSockets`);
+        } else if (bact === 'audio_probe') {
+          const snap = await api('/api/protection/inspect?sync=true', { method: 'POST', body: { mode: 'audio_only', cpa_names: names } });
+          state.protection = snap;
+          protectionCtrl?.updateFromExternalSnapshot(snap);
+          showToast(`已完成 ${names.length} 个账号音频探针检测`);
+        }
+        await loadAccounts({ refreshProtection: false });
+      } catch (err) {
+        showToast(err.message, true);
+      } finally {
+        btn.disabled = false;
+      }
+    });
   });
   $('refreshAccountsBtn').addEventListener('click', () => loadAccounts().then(() => showToast('账号列表已刷新')));
   $('openNewLoginBtn').addEventListener('click', () => openBindOrLoginModal('new'));
@@ -4139,89 +3522,7 @@ function bindEvents() {
     }
   });
 
-  $('guardEnabledToggle').addEventListener('change', async (e) => {
-    const enabled = e.target.checked;
-    try {
-      const snap = await api('/api/priority-guard/policy', {
-        method: 'PUT',
-        body: { enabled },
-      });
-      state.priorityGuard = snap;
-      showToast(enabled ? '已开启 529 智能降权守护' : '已暂停 529 智能降权守护');
-      await loadAccounts();
-    } catch (err) {
-      e.target.checked = !enabled;
-      showToast(err.message, true);
-    }
-  });
-
-  $('guardPollBtn').addEventListener('click', async () => {
-    if (state.busy.pollingGuard) return;
-    state.busy.pollingGuard = true;
-    renderPriorityGuard();
-    try {
-      const snap = await api('/api/priority-guard/poll', { method: 'POST' });
-      state.priorityGuard = snap;
-      showToast(`巡检完成：窗口内 529 共 ${snap.total_hits_window ?? 0} 次`);
-      await loadAccounts();
-    } catch (err) {
-      showToast(err.message, true);
-    } finally {
-      state.busy.pollingGuard = false;
-      renderPriorityGuard();
-    }
-  });
-
-  $('guardConfigBtn').addEventListener('click', openPriorityGuardModal);
-
-  $('guardResetAllBtn').addEventListener('click', async () => {
-    if (!confirm('确认清零所有未锁定账号的 529 计数，并恢复到起始优先级吗？')) return;
-    try {
-      const snap = await api('/api/priority-guard/reset', { method: 'POST', body: {} });
-      state.priorityGuard = snap;
-      showToast('已重置所有未锁定账号的 529 计数与优先级');
-      await loadAccounts();
-    } catch (err) {
-      showToast(err.message, true);
-    }
-  });
-
-  // Unified Health Engine (audio probe + candy 1+2 + notifications)
-  $('healthEnabledToggle')?.addEventListener('change', async (e) => {
-    const enabled = e.target.checked;
-    try {
-      const snap = await api('/api/health-engine/policy', {
-        method: 'PUT',
-        body: { enabled },
-      });
-      state.healthEngine = snap;
-      showToast(enabled ? '已开启定时健康巡检引擎' : '已切换为手动巡检模式');
-      renderHealthEngine();
-    } catch (err) {
-      e.target.checked = !enabled;
-      showToast(err.message, true);
-    }
-  });
-
-  const triggerHealthRun = async (mode) => {
-    try {
-      const res = await api('/api/health-engine/run', {
-        method: 'POST',
-        body: { mode },
-      });
-      state.healthEngine = res.engine;
-      renderHealthEngine();
-      scheduleHealthPolling();
-      showToast(mode === 'audio_only' ? '已启动全池音频探针巡检' : '已启动完整健康巡检（音频探针 + 糖果 1+2）');
-    } catch (err) {
-      showToast(err.message, true);
-    }
-  };
-  $('healthAudioBtn')?.addEventListener('click', () => triggerHealthRun('audio_only'));
-  $('healthRunBtn')?.addEventListener('click', () => triggerHealthRun('full'));
-  $('healthConfigBtn')?.addEventListener('click', openHealthEngineModal);
-
-  $('gotoHealthTabBtn')?.addEventListener('click', () => switchTab('health'));
+  $('gotoProtectionTabBtn')?.addEventListener('click', () => switchTab('protection'));
   $('enableAllWsBtn')?.addEventListener('click', async () => {
     const btn = $('enableAllWsBtn');
     btn.disabled = true;
@@ -4230,33 +3531,13 @@ function bindEvents() {
     try {
       const res = await api('/api/accounts/enable-websockets', { method: 'POST' });
       showToast(`WebSockets 补齐完成：新开启 ${res.updated ?? 0} 个，已开启 ${res.already_enabled ?? 0} 个${res.errors?.length ? `（失败 ${res.errors.length}）` : ''}`);
-      await Promise.all([loadAccounts(), loadSafetyAudit()]);
+      await Promise.all([loadAccounts(), protectionCtrl?.loadAudit()]);
     } catch (err) {
       showToast(`补齐 WebSockets 失败：${err.message}`, true);
     } finally {
       btn.disabled = false;
       btn.textContent = oldText;
     }
-  });
-  $('refreshQuotaBtn')?.addEventListener('click', async () => {
-    const btn = $('refreshQuotaBtn');
-    btn.disabled = true;
-    const oldText = btn.textContent;
-    btn.innerHTML = '<span class="spinner-sm"></span> 拉取中…';
-    try {
-      const res = await api('/api/accounts/refresh-quota', { method: 'POST' });
-      showToast(`额度刷新完成：检测 ${res.checked ?? 0} 个 · 触发软刹车 ${res.throttled_count ?? 0} 个 · 需续登 ${res.counts?.requires_sign_in ?? 0} 个`);
-      await loadAccounts();
-    } catch (err) {
-      showToast(`刷新额度失败：${err.message}`, true);
-    } finally {
-      btn.disabled = false;
-      btn.textContent = oldText;
-    }
-  });
-  $('refreshHealthTabBtn')?.addEventListener('click', async () => {
-    await Promise.all([loadAccounts(), loadCandyEval(), loadSafetyAudit()]);
-    showToast('健康与降权状态已刷新');
   });
   $('candyRefreshBtn')?.addEventListener('click', () => loadCandyEval().then(() => showToast('降智测试结果已刷新')));
   $('candyClearBtn')?.addEventListener('click', async () => {
@@ -4288,22 +3569,6 @@ function bindEvents() {
     if (e.target.checked) visible.forEach((r) => state.evalSelected.add(r.cpa_name));
     else visible.forEach((r) => state.evalSelected.delete(r.cpa_name));
     renderCandyEval();
-  });
-  $('healthProgToggleLogBtn')?.addEventListener('click', () => {
-    healthLogExpanded = !healthLogExpanded;
-    renderHealthProgress();
-  });
-  $('eventsHistoryToggleBtn')?.addEventListener('click', () => {
-    eventsHistoryOpen = !eventsHistoryOpen;
-    renderEventsHistory();
-  });
-  $('eventsHistoryTabs')?.querySelectorAll('.filter-pill').forEach((btn) => {
-    btn.addEventListener('click', () => {
-      eventsHistoryTab = btn.dataset.evtab || 'health';
-      eventsHistoryOpen = true;
-      $('eventsHistoryTabs').querySelectorAll('.filter-pill').forEach((b) => b.classList.toggle('active', b === btn));
-      renderEventsHistory();
-    });
   });
   $('evalFilterPills')?.querySelectorAll('.filter-pill').forEach((btn) => {
     btn.addEventListener('click', () => {
@@ -4597,6 +3862,7 @@ function bindEvents() {
         body: {
           cpa_base_url: $('cfgCpaUrl').value.trim(),
           cpa_management_key: $('cfgCpaKey').value.trim() || null,
+          cpa_config_path: $('cfgCpaConfigPath')?.value.trim() ?? '',
           default_os: $('cfgDefaultOs').value,
           display_width: Number($('cfgWidth').value),
           display_height: Number($('cfgHeight').value),
@@ -4620,6 +3886,8 @@ function bindEvents() {
 
 (async function init() {
   initTheme();
+  initProtectionController();
+  protectionCtrl?.bindEvents();
   bindEvents();
   if (!state.token) {
     showAuthGate();

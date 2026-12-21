@@ -1,0 +1,276 @@
+"""Safe read-only inspection and optional comment-preserving hardening of CPA config.yaml."""
+
+from __future__ import annotations
+
+import os
+import re
+import shutil
+import tempfile
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+import yaml
+
+RECOMMENDED_ROUTING: dict[str, Any] = {
+    "strategy": "round-robin",
+    "session-affinity": True,
+    "session-affinity-ttl": "24h",
+    "session-affinity-subagents": True,
+    "session-affinity-rebind-on": "never",
+}
+
+RECOMMENDED_CPA_YAML = (
+    "routing:\n"
+    '  strategy: "round-robin"\n'
+    "  session-affinity: true\n"
+    '  session-affinity-ttl: "24h"\n'
+    "  session-affinity-subagents: true\n"
+    '  session-affinity-rebind-on: "never"'
+)
+
+_DEFAULT_CANDIDATES = (
+    Path.home() / "cliproxyapi" / "config.yaml",
+    Path("/etc/cliproxyapi/config.yaml"),
+)
+
+_ROUTING_HEADER_RE = re.compile(r"^routing:\s*(?:#.*)?$")
+_KEY_LINE_RE = re.compile(r"^(\s+)([A-Za-z0-9_-]+)\s*:(.*)$")
+
+
+def _format_yaml_scalar(value: Any) -> str:
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, str):
+        return f'"{value}"'
+    return str(value)
+
+
+def resolve_cpa_config_path(configured_path: str = "") -> dict[str, Any]:
+    """Resolve explicit or auto-detected local CPA config.yaml path without reading secrets."""
+    cleaned = (configured_path or "").strip()
+    if cleaned:
+        p = Path(cleaned).expanduser()
+        exists = p.is_file()
+        writable = False
+        if exists:
+            writable = os.access(p, os.W_OK)
+        return {
+            "configured_path": cleaned,
+            "resolved_path": str(p.resolve()) if exists else str(p),
+            "exists": exists,
+            "writable": writable,
+            "auto_detected": False,
+        }
+
+    for candidate in _DEFAULT_CANDIDATES:
+        if candidate.is_file():
+            return {
+                "configured_path": "",
+                "resolved_path": str(candidate.resolve()),
+                "exists": True,
+                "writable": os.access(candidate, os.W_OK),
+                "auto_detected": True,
+            }
+    return {
+        "configured_path": "",
+        "resolved_path": None,
+        "exists": False,
+        "writable": False,
+        "auto_detected": False,
+    }
+
+
+def read_local_cpa_routing(path: Path) -> dict[str, Any]:
+    """Read ONLY the 5 non-secret routing keys from a local CPA config.yaml."""
+    try:
+        if not path.is_file():
+            return {"available": False, "source": "local_file"}
+        data = yaml.safe_load(path.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            return {"available": False, "source": "local_file"}
+        routing = data.get("routing")
+        if not isinstance(routing, dict):
+            routing = {}
+        return {
+            "available": True,
+            "source": "local_file",
+            "strategy": routing.get("strategy"),
+            "session_affinity": (
+                routing.get("session-affinity")
+                if "session-affinity" in routing
+                else routing.get("session_affinity")
+            ),
+            "session_affinity_ttl": routing.get("session-affinity-ttl") or routing.get("session_affinity_ttl"),
+            "session_affinity_subagents": (
+                routing.get("session-affinity-subagents")
+                if "session-affinity-subagents" in routing
+                else routing.get("session_affinity_subagents")
+            ),
+            "session_affinity_rebind_on": (
+                routing.get("session-affinity-rebind-on")
+                or routing.get("session_affinity_rebind_on")
+            ),
+        }
+    except Exception:
+        return {"available": False, "source": "local_file"}
+
+
+def _patch_routing_yaml_text(original: str, updates: dict[str, Any]) -> tuple[str, list[str]]:
+    """Surgically update/insert keys inside the top-level routing: block while preserving comments."""
+    eol = "\r\n" if "\r\n" in original else "\n"
+    lines = original.splitlines()
+    had_trailing_nl = original.endswith("\n")
+
+    start_idx: int | None = None
+    for idx, line in enumerate(lines):
+        if _ROUTING_HEADER_RE.match(line):
+            start_idx = idx
+            break
+
+    changed_keys: list[str] = []
+    if start_idx is None:
+        out = list(lines)
+        if out and out[-1].strip() != "":
+            out.append("")
+        out.append("routing:")
+        for k, v in updates.items():
+            out.append(f"  {k}: {_format_yaml_scalar(v)}")
+            changed_keys.append(k)
+        result = eol.join(out) + eol
+        return result, changed_keys
+
+    # Determine end of routing block (exclusive) and child indentation
+    end_idx = len(lines)
+    child_indent = "  "
+    saw_indented = False
+    for idx in range(start_idx + 1, len(lines)):
+        line = lines[idx]
+        stripped = line.strip()
+        if not stripped:
+            continue
+        if stripped.startswith("#"):
+            if line[0].isspace():
+                continue
+            # Top-level comment ends the block
+            end_idx = idx
+            break
+        if line[0].isspace():
+            if not saw_indented:
+                leading = line[: len(line) - len(line.lstrip(" "))]
+                if leading:
+                    child_indent = leading
+                saw_indented = True
+            continue
+        end_idx = idx
+        break
+
+    seen_keys: set[str] = set()
+    # Update existing matching keys inside routing block (only direct children matching child_indent)
+    for idx in range(start_idx + 1, end_idx):
+        m = _KEY_LINE_RE.match(lines[idx])
+        if not m:
+            continue
+        indent, key, rest = m.group(1), m.group(2), m.group(3)
+        if len(indent) != len(child_indent):
+            continue
+        if key not in updates:
+            continue
+        seen_keys.add(key)
+        desired_val = _format_yaml_scalar(updates[key])
+        # Preserve inline comment if present (outside quotes)
+        comment = ""
+        raw_val = rest
+        in_quote: str | None = None
+        for ci, ch in enumerate(rest):
+            if ch in ("'", '"') and (ci == 0 or rest[ci - 1] != "\\"):
+                if in_quote == ch:
+                    in_quote = None
+                elif in_quote is None:
+                    in_quote = ch
+            elif ch == "#" and in_quote is None and ci > 0 and rest[ci - 1].isspace():
+                comment = "  " + rest[ci:].strip()
+                raw_val = rest[:ci]
+                break
+        if raw_val.strip().strip('"').strip("'") != str(desired_val).strip('"'):
+            changed_keys.append(key)
+        elif str(updates[key]).lower() == "true" and raw_val.strip() != "true":
+            changed_keys.append(key)
+        elif str(updates[key]).lower() == "false" and raw_val.strip() != "false":
+            changed_keys.append(key)
+        lines[idx] = f"{indent}{key}: {desired_val}{comment}"
+
+    # Find last non-blank line inside routing block to insert missing keys cleanly
+    missing = [k for k in updates if k not in seen_keys]
+    if missing:
+        insert_at = end_idx
+        while insert_at > start_idx + 1 and lines[insert_at - 1].strip() == "":
+            insert_at -= 1
+        new_lines = [f"{child_indent}{k}: {_format_yaml_scalar(updates[k])}" for k in missing]
+        lines[insert_at:insert_at] = new_lines
+        changed_keys.extend(missing)
+
+    result = eol.join(lines) + (eol if had_trailing_nl else "")
+    return result, changed_keys
+
+
+def apply_cpa_routing_hardening(path_str: str) -> dict[str, Any]:
+    """Backup and atomically harden the routing section of a local CPA config.yaml."""
+    cleaned = (path_str or "").strip()
+    if not cleaned:
+        raise ValueError("未指定 CPA config.yaml 路径")
+    target = Path(cleaned).expanduser()
+    if not target.is_file():
+        raise FileNotFoundError(f"找不到 CPA 配置文件：{target}")
+    if target.suffix.lower() not in (".yaml", ".yml"):
+        raise ValueError(f"仅支持 .yaml / .yml 配置文件：{target.name}")
+
+    original_text = target.read_text(encoding="utf-8")
+    parsed_before = yaml.safe_load(original_text)
+    if not isinstance(parsed_before, dict):
+        raise ValueError("CPA 配置文件根节点不是有效的 YAML 映射对象")
+
+    updated_text, changed_keys = _patch_routing_yaml_text(original_text, RECOMMENDED_ROUTING)
+    parsed_after = yaml.safe_load(updated_text)
+    if not isinstance(parsed_after, dict) or not isinstance(parsed_after.get("routing"), dict):
+        raise ValueError("写入前校验失败：routing 段格式无效")
+    routing_after = parsed_after["routing"]
+    for k, expected in RECOMMENDED_ROUTING.items():
+        if routing_after.get(k) != expected:
+            raise ValueError(f"写入前校验失败：routing.{k} = {routing_after.get(k)!r}，期望 {expected!r}")
+
+    orig_mode = target.stat().st_mode & 0o777
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
+    backup_path = target.with_name(f"{target.name}.bak.cockpit.{stamp}")
+    shutil.copy2(target, backup_path)
+    try:
+        os.chmod(backup_path, orig_mode)
+    except OSError:
+        pass
+
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{target.name}.", suffix=".tmp", dir=str(target.parent))
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(updated_text)
+            fh.flush()
+            os.fsync(fh.fileno())
+        try:
+            os.chmod(tmp_path, orig_mode)
+        except OSError:
+            pass
+        os.replace(tmp_path, target)
+    except BaseException:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+    return {
+        "ok": True,
+        "path": str(target.resolve()),
+        "backup_path": str(backup_path.resolve()),
+        "changed_keys": changed_keys,
+        "restart_hint": "systemctl --user restart cliproxyapi.service",
+    }

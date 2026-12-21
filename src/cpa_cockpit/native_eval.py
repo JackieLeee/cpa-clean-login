@@ -547,7 +547,7 @@ class NativeEvalService:
         cpa = self._cpa_client_provider()
         creds = await cpa.list_codex_credentials(include_proxy_url=False)
         target_set = set(cpa_names or [])
-        hst = self.store.get_health_engine_state() if run_all else None
+        pst = self.store.get_protection_state() if run_all else None
         now_ts = time.time()
         selected: list[dict[str, Any]] = []
         busy = 0
@@ -557,10 +557,10 @@ class NativeEvalService:
                 continue
             if not run_all and name not in target_set:
                 continue
-            if run_all and hst is not None:
-                from .inspection_engine import is_account_in_cooldown
+            if run_all and pst is not None:
+                from .protection_engine import is_account_in_cooldown
 
-                if is_account_in_cooldown(hst.accounts.get(name), now_ts):
+                if is_account_in_cooldown(pst.accounts.get(name), now_ts):
                     continue
             if name in self._running:
                 busy += 1
@@ -594,22 +594,22 @@ class NativeEvalService:
                             if len(b["audio"]) > MAX_RECORDS_PER_ACCOUNT:
                                 b["audio"] = b["audio"][-MAX_RECORDS_PER_ACCOUNT:]
                             await self._save()
-                        # Keep Health Engine account record in sync so KPIs & Accounts tab reflect fresh probes
+                        # Keep ProtectionEngine account record in sync so KPIs & Accounts tab reflect fresh probes
                         try:
-                            from .models import AccountHealthRecord
+                            from .models import ProtectionAccountRecord
 
-                            hst = self.store.get_health_engine_state()
-                            hrec = hst.accounts.get(name) or AccountHealthRecord(cpa_name=name)
-                            hrec.audio_status = res.get("status")  # type: ignore[assignment]
-                            hrec.audio_http_status = res.get("http_status")
-                            hrec.audio_message = str(res.get("message") or "")[:240]
-                            hrec.audio_checked_at = now_iso
+                            pst = self.store.get_protection_state()
+                            prec = pst.accounts.get(name) or ProtectionAccountRecord(cpa_name=name)
+                            prec.audio_status = res.get("status")  # type: ignore[assignment]
+                            prec.audio_http_status = res.get("http_status")
+                            prec.audio_message = str(res.get("message") or "")[:240]
+                            prec.audio_checked_at = now_iso
                             if res.get("status") == "unavailable":
-                                hrec.health_verdict = "degraded"
-                            elif res.get("status") == "ok" and hrec.candy_status != "degraded":
-                                hrec.health_verdict = "healthy"
-                            hst.accounts[name] = hrec
-                            await self.store.save_health_engine_state(hst)
+                                prec.health_verdict = "degraded"
+                            elif res.get("status") == "ok" and prec.candy_status != "degraded":
+                                prec.health_verdict = "healthy"
+                            pst.accounts[name] = prec
+                            await self.store.save_protection_state(pst)
                         except Exception:
                             pass
                     elif kind == "siwc":

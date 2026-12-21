@@ -96,6 +96,7 @@ class AppConfig(BaseModel):
 
     cpa_base_url: str = "http://127.0.0.1:8317"
     cpa_management_key: str = ""
+    cpa_config_path: str = ""
     admin_token: str = ""
     listen_host: str = "0.0.0.0"
     listen_port: int = 8320
@@ -128,6 +129,7 @@ class SettingsPublic(BaseModel):
     cpa_base_url: str
     cpa_management_key_set: bool
     cpa_management_key_masked: str
+    cpa_config_path: str = ""
     listen_host: str
     listen_port: int
     display_width: int
@@ -153,6 +155,7 @@ class SettingsUpdateRequest(BaseModel):
 
     cpa_base_url: str | None = None
     cpa_management_key: str | None = None
+    cpa_config_path: str | None = None
     display_width: int | None = Field(default=None, ge=800, le=3840)
     display_height: int | None = Field(default=None, ge=600, le=2160)
     default_os: OsFamily | None = None
@@ -456,93 +459,27 @@ def default_priority_tiers() -> list[PriorityTier]:
     ]
 
 
-class PriorityGuardPolicy(BaseModel):
-    """Policy governing automatic 529 detection and priority/weight scaling."""
-
-    enabled: bool = False
-    poll_interval_sec: int = Field(default=15, ge=5, le=300)
-    window_minutes: int = Field(default=60, ge=5, le=1440)
-    dedup_seconds: int = Field(default=10, ge=1, le=300)
-    sync_weight: bool = True
-    clear_affinity_on_degrade: bool = False
-    tiers: list[PriorityTier] = Field(default_factory=default_priority_tiers)
-    locked_accounts: list[str] = Field(default_factory=list)
-
-    @field_validator("tiers")
-    @classmethod
-    def validate_tiers(cls, value: list[PriorityTier]) -> list[PriorityTier]:
-        if not value:
-            raise ValueError("At least one priority tier is required")
-        by_hits: dict[int, PriorityTier] = {}
-        for tier in value:
-            by_hits[tier.min_hits] = tier
-        ordered = [by_hits[k] for k in sorted(by_hits.keys())]
-        if ordered[0].min_hits != 0:
-            raise ValueError("First priority tier must start at min_hits=0")
-        return ordered
-
-    @field_validator("locked_accounts")
-    @classmethod
-    def normalize_locked_accounts(cls, value: list[str]) -> list[str]:
-        seen: set[str] = set()
-        cleaned: list[str] = []
-        for item in value:
-            s = (item or "").strip()
-            if s and s not in seen:
-                seen.add(s)
-                cleaned.append(s)
-        return cleaned
+def _normalize_str_list(value: list[str]) -> list[str]:
+    seen: set[str] = set()
+    cleaned: list[str] = []
+    for item in value:
+        s = (item or "").strip()
+        if s and s not in seen:
+            seen.add(s)
+            cleaned.append(s)
+    return cleaned
 
 
-class PriorityGuardPolicyUpdate(BaseModel):
-    """Partial update payload for PriorityGuardPolicy."""
-
-    enabled: bool | None = None
-    poll_interval_sec: int | None = Field(default=None, ge=5, le=300)
-    window_minutes: int | None = Field(default=None, ge=5, le=1440)
-    dedup_seconds: int | None = Field(default=None, ge=1, le=300)
-    sync_weight: bool | None = None
-    clear_affinity_on_degrade: bool | None = None
-    tiers: list[PriorityTier] | None = None
-    locked_accounts: list[str] | None = None
-
-
-class Account529Record(BaseModel):
-    """Per-credential 529 hit history and applied CPA routing state."""
-
-    cpa_name: str
-    hit_timestamps: list[float] = Field(default_factory=list)
-    total_hits: int = 0
-    last_hit_at: str | None = None
-    last_hit_source: Literal["log", "credential_status", "manual"] | None = None
-    last_hit_excerpt: str | None = None
-    managed_priority: int | None = None
-    managed_weight: int | None = None
-    last_applied_at: str | None = None
-    last_seen_cred_error_sig: str | None = None
-
-
-class PriorityGuardEvent(BaseModel):
-    """Audit event recorded by PriorityGuardService."""
-
-    timestamp: str = Field(default_factory=utc_now_iso)
-    cpa_name: str
-    kind: Literal["hit_529", "adjusted", "recovered", "reset", "manual", "cooldown"]
-    message: str
-    priority: int | None = None
-    weight: int | None = None
-
-
-class PriorityGuardState(BaseModel):
-    """Persisted state for the 529 priority guard."""
-
-    policy: PriorityGuardPolicy = Field(default_factory=PriorityGuardPolicy)
-    last_log_timestamp: int | None = None
-    last_poll_at: str | None = None
-    last_error: str | None = None
-    logs_disabled: bool = False
-    accounts: dict[str, Account529Record] = Field(default_factory=dict)
-    recent_events: list[PriorityGuardEvent] = Field(default_factory=list)
+def _validate_priority_tiers(value: list[PriorityTier]) -> list[PriorityTier]:
+    if not value:
+        raise ValueError("At least one priority tier is required")
+    by_hits: dict[int, PriorityTier] = {}
+    for tier in value:
+        by_hits[tier.min_hits] = tier
+    ordered = [by_hits[k] for k in sorted(by_hits.keys())]
+    if ordered[0].min_hits != 0:
+        raise ValueError("First priority tier must start at min_hits=0")
+    return ordered
 
 
 class AccountRoutingUpdateRequest(BaseModel):
@@ -551,12 +488,6 @@ class AccountRoutingUpdateRequest(BaseModel):
     priority: int | None = Field(default=None, ge=-1000, le=100000)
     weight: int | None = Field(default=None, ge=0, le=1000000)
     locked: bool | None = None
-
-
-class PriorityGuardResetRequest(BaseModel):
-    """Reset 529 counters and restore tier-0 routing for one or all credentials."""
-
-    cpa_name: str | None = None
 
 
 class SavedAccountCredential(BaseModel):
@@ -603,10 +534,31 @@ class EmailCodeFetchRequest(BaseModel):
     proxy_id: str | None = None
 
 
-# ---- Unified Health & Inspection Engine (Candy Eval + Audio Probe + Notifications) ----
+# ---- Unified Protection Center v2 (Single Arbiter: Quota + 529 + Cooldown + Health + Alerts) ----
 
 AudioProbeStatus = Literal["ok", "unavailable", "error"]
 HealthVerdict = Literal["healthy", "degraded", "unknown", "free_skipped"]
+ProtectionPresetName = Literal["conservative", "balanced", "throughput", "custom"]
+ProtectionVerdictState = Literal[
+    "disabled",
+    "requires_sign_in",
+    "locked",
+    "cooldown",
+    "quota_brake",
+    "health_degraded",
+    "overload_529",
+    "healthy",
+]
+ProtectionEventCategory = Literal[
+    "routing",
+    "quota",
+    "cooldown",
+    "overload_529",
+    "health",
+    "audit",
+    "notify",
+    "error",
+]
 
 
 class NotificationConfig(BaseModel):
@@ -629,9 +581,92 @@ class NotificationConfigUpdate(BaseModel):
     clear_bark_url: bool = False
 
 
-class HealthEnginePolicy(BaseModel):
-    """Unified policy for scheduled candy eval + input_audio probe + priority routing."""
+class NotificationTestRequest(BaseModel):
+    title: str = "CPA Cockpit 测试通知"
+    message: str = "如果你收到这条消息，说明 ntfy / Bark 通知配置正常。"
 
+
+class RoutingPolicyConfig(BaseModel):
+    adjust_priority: bool = True
+    sync_weight: bool = True
+    normal_priority: int = Field(default=100, ge=-1000, le=100000)
+    normal_weight: int = Field(default=10, ge=0, le=1000000)
+    degraded_priority: int = Field(default=0, ge=-1000, le=100000)
+    degraded_weight: int = Field(default=0, ge=0, le=1000000)
+    clear_affinity_on_degrade: bool = False
+    locked_accounts: list[str] = Field(default_factory=list)
+
+    @field_validator("locked_accounts")
+    @classmethod
+    def normalize_locked_accounts(cls, value: list[str]) -> list[str]:
+        return _normalize_str_list(value)
+
+
+class RoutingPolicyUpdate(BaseModel):
+    adjust_priority: bool | None = None
+    sync_weight: bool | None = None
+    normal_priority: int | None = Field(default=None, ge=-1000, le=100000)
+    normal_weight: int | None = Field(default=None, ge=0, le=1000000)
+    degraded_priority: int | None = Field(default=None, ge=-1000, le=100000)
+    degraded_weight: int | None = Field(default=None, ge=0, le=1000000)
+    clear_affinity_on_degrade: bool | None = None
+    locked_accounts: list[str] | None = None
+
+
+class QuotaGuardConfig(BaseModel):
+    enabled: bool = False
+    interval_minutes: int = Field(default=15, ge=5, le=360)
+    new_account_days: int = Field(default=14, ge=1, le=365)
+    new_account_weekly_limit_pct: int = Field(default=80, ge=10, le=100)
+    old_account_weekly_limit_pct: int = Field(default=95, ge=10, le=100)
+    five_hour_limit_pct: int = Field(default=90, ge=10, le=100)
+
+
+class QuotaGuardUpdate(BaseModel):
+    enabled: bool | None = None
+    interval_minutes: int | None = Field(default=None, ge=5, le=360)
+    new_account_days: int | None = Field(default=None, ge=1, le=365)
+    new_account_weekly_limit_pct: int | None = Field(default=None, ge=10, le=100)
+    old_account_weekly_limit_pct: int | None = Field(default=None, ge=10, le=100)
+    five_hour_limit_pct: int | None = Field(default=None, ge=10, le=100)
+
+
+class Overload529Config(BaseModel):
+    enabled: bool = False
+    poll_interval_sec: int = Field(default=15, ge=5, le=300)
+    window_minutes: int = Field(default=60, ge=5, le=1440)
+    dedup_seconds: int = Field(default=10, ge=1, le=300)
+    cooldown_on_hits: int = Field(default=4, ge=0, le=50)
+    tiers: list[PriorityTier] = Field(default_factory=default_priority_tiers)
+
+    @field_validator("tiers")
+    @classmethod
+    def validate_tiers(cls, value: list[PriorityTier]) -> list[PriorityTier]:
+        return _validate_priority_tiers(value)
+
+
+class Overload529Update(BaseModel):
+    enabled: bool | None = None
+    poll_interval_sec: int | None = Field(default=None, ge=5, le=300)
+    window_minutes: int | None = Field(default=None, ge=5, le=1440)
+    dedup_seconds: int | None = Field(default=None, ge=1, le=300)
+    cooldown_on_hits: int | None = Field(default=None, ge=0, le=50)
+    tiers: list[PriorityTier] | None = None
+
+
+class CooldownConfig(BaseModel):
+    enabled: bool = True
+    hours: int = Field(default=48, ge=1, le=720)
+    skip_probes_in_cooldown: bool = True
+
+
+class CooldownUpdate(BaseModel):
+    enabled: bool | None = None
+    hours: int | None = Field(default=None, ge=1, le=720)
+    skip_probes_in_cooldown: bool | None = None
+
+
+class HealthProbeConfig(BaseModel):
     enabled: bool = False
     interval_minutes: int = Field(default=180, ge=10, le=1440)
     model: str = "gpt-6.3-astra"
@@ -642,29 +677,16 @@ class HealthEnginePolicy(BaseModel):
     audio_probe_url: str = "https://chatgpt.com/backend-api/codex/responses"
     audio_probe_concurrency: int = Field(default=3, ge=1, le=10)
     candy_recovery_delay_sec: int = Field(default=240, ge=0, le=1800)
-    candy_max_wait_minutes: int = Field(default=30, ge=2, le=120)
-    adjust_priority: bool = True
-    normal_priority: int = Field(default=100, ge=-1000, le=100000)
-    normal_weight: int = Field(default=10, ge=0, le=1000000)
-    degraded_priority: int = Field(default=0, ge=-1000, le=100000)
-    degraded_weight: int = Field(default=0, ge=0, le=1000000)
-    sync_weight: bool = True
-    clear_affinity_on_degrade: bool = False
-    cooldown_enabled: bool = True
-    cooldown_hours: int = Field(default=48, ge=1, le=720)
-    cooldown_on_529_hits: int = Field(default=4, ge=0, le=50)
-    quota_brake_enabled: bool = True
-    refresh_quota_on_inspect: bool = True
-    new_account_days: int = Field(default=14, ge=1, le=365)
-    new_account_weekly_limit_pct: int = Field(default=80, ge=10, le=100)
-    old_account_weekly_limit_pct: int = Field(default=95, ge=10, le=100)
-    five_hour_limit_pct: int = Field(default=90, ge=10, le=100)
     include_patterns: list[str] = Field(default_factory=list)
     exclude_patterns: list[str] = Field(default_factory=list)
-    notifications: NotificationConfig = Field(default_factory=NotificationConfig)
+
+    @field_validator("include_patterns", "exclude_patterns")
+    @classmethod
+    def normalize_patterns(cls, value: list[str]) -> list[str]:
+        return _normalize_str_list(value)
 
 
-class HealthEnginePolicyUpdate(BaseModel):
+class HealthProbeUpdate(BaseModel):
     enabled: bool | None = None
     interval_minutes: int | None = Field(default=None, ge=10, le=1440)
     model: str | None = None
@@ -675,45 +697,48 @@ class HealthEnginePolicyUpdate(BaseModel):
     audio_probe_url: str | None = None
     audio_probe_concurrency: int | None = Field(default=None, ge=1, le=10)
     candy_recovery_delay_sec: int | None = Field(default=None, ge=0, le=1800)
-    candy_max_wait_minutes: int | None = Field(default=None, ge=2, le=120)
-    adjust_priority: bool | None = None
-    normal_priority: int | None = Field(default=None, ge=-1000, le=100000)
-    normal_weight: int | None = Field(default=None, ge=0, le=1000000)
-    degraded_priority: int | None = Field(default=None, ge=-1000, le=100000)
-    degraded_weight: int | None = Field(default=None, ge=0, le=1000000)
-    sync_weight: bool | None = None
-    clear_affinity_on_degrade: bool | None = None
-    cooldown_enabled: bool | None = None
-    cooldown_hours: int | None = Field(default=None, ge=1, le=720)
-    cooldown_on_529_hits: int | None = Field(default=None, ge=0, le=50)
-    quota_brake_enabled: bool | None = None
-    refresh_quota_on_inspect: bool | None = None
-    new_account_days: int | None = Field(default=None, ge=1, le=365)
-    new_account_weekly_limit_pct: int | None = Field(default=None, ge=10, le=100)
-    old_account_weekly_limit_pct: int | None = Field(default=None, ge=10, le=100)
-    five_hour_limit_pct: int | None = Field(default=None, ge=10, le=100)
     include_patterns: list[str] | None = None
     exclude_patterns: list[str] | None = None
+
+
+class ProtectionPolicy(BaseModel):
+    """Unified anti-ban protection and scheduling policy."""
+
+    preset: ProtectionPresetName = "balanced"
+    routing: RoutingPolicyConfig = Field(default_factory=RoutingPolicyConfig)
+    quota_guard: QuotaGuardConfig = Field(default_factory=QuotaGuardConfig)
+    overload_529: Overload529Config = Field(default_factory=Overload529Config)
+    cooldown: CooldownConfig = Field(default_factory=CooldownConfig)
+    health_probe: HealthProbeConfig = Field(default_factory=HealthProbeConfig)
+    notifications: NotificationConfig = Field(default_factory=NotificationConfig)
+
+
+class ProtectionPolicyUpdate(BaseModel):
+    preset: ProtectionPresetName | None = None
+    routing: RoutingPolicyUpdate | None = None
+    quota_guard: QuotaGuardUpdate | None = None
+    overload_529: Overload529Update | None = None
+    cooldown: CooldownUpdate | None = None
+    health_probe: HealthProbeUpdate | None = None
     notifications: NotificationConfigUpdate | None = None
 
 
-class AccountHealthRecord(BaseModel):
-    """Per-account latest audio probe and candy eval verdict."""
+class ProtectionAccountRecord(BaseModel):
+    """Unified per-account risk, quota, cooldown, 529, and health probe state."""
 
     cpa_name: str
-    audio_status: AudioProbeStatus | None = None
-    audio_http_status: int | None = None
-    audio_message: str | None = None
-    audio_checked_at: str | None = None
-    candy_status: Literal["pass", "degraded", "inconclusive"] | None = None
-    candy_message: str | None = None
-    candy_checked_at: str | None = None
+    # 529 overload history
+    hit_timestamps: list[float] = Field(default_factory=list)
+    total_529_hits: int = 0
+    last_529_at: str | None = None
+    last_529_source: Literal["log", "credential_status", "manual"] | None = None
+    last_529_excerpt: str | None = None
+    last_seen_cred_error_sig: str | None = None
+    # Auth validity (wham/usage)
     auth_status: Literal["ok", "requires_sign_in", "error", "unknown"] | None = None
     auth_message: str | None = None
     auth_checked_at: str | None = None
-    cooldown_started_at: str | None = None
-    cooldown_until: str | None = None
-    cooldown_reason: str | None = None
+    # Quota soft-brake
     five_hour_used_pct: float | None = None
     five_hour_reset_at: str | None = None
     weekly_used_pct: float | None = None
@@ -722,38 +747,68 @@ class AccountHealthRecord(BaseModel):
     quota_throttled: bool = False
     quota_throttle_reason: str | None = None
     quota_throttled_until: str | None = None
+    # Cooldown quarantine
+    cooldown_started_at: str | None = None
+    cooldown_until: str | None = None
+    cooldown_reason: str | None = None
+    # Health probes
+    audio_status: AudioProbeStatus | None = None
+    audio_http_status: int | None = None
+    audio_message: str | None = None
+    audio_checked_at: str | None = None
+    candy_status: Literal["pass", "degraded", "inconclusive"] | None = None
+    candy_message: str | None = None
+    candy_checked_at: str | None = None
     health_verdict: HealthVerdict = "unknown"
+    # Routing sync tracking
+    managed_priority: int | None = None
+    managed_weight: int | None = None
+    last_applied_at: str | None = None
     last_transition_at: str | None = None
 
 
-class HealthEngineEvent(BaseModel):
+class ProtectionEvent(BaseModel):
     timestamp: str = Field(default_factory=utc_now_iso)
     cpa_name: str | None = None
-    kind: Literal["audio_ok", "audio_unavailable", "candy_pass", "candy_degraded", "adjusted", "recovered", "run", "notify", "error", "cooldown", "quota_brake"]
+    category: ProtectionEventCategory
+    kind: str
     message: str
+    priority: int | None = None
+    weight: int | None = None
 
 
-class HealthEngineState(BaseModel):
-    policy: HealthEnginePolicy = Field(default_factory=HealthEnginePolicy)
-    last_run_at: str | None = None
-    last_run_summary: str | None = None
+class ProtectionState(BaseModel):
+    schema_version: int = 2
+    policy: ProtectionPolicy = Field(default_factory=ProtectionPolicy)
+    last_log_timestamp: int | None = None
+    logs_disabled: bool = False
+    last_529_poll_at: str | None = None
+    last_quota_sync_at: str | None = None
+    last_health_run_at: str | None = None
+    last_health_summary: str | None = None
     last_error: str | None = None
-    candy_plugin_available: bool | None = None
-    accounts: dict[str, AccountHealthRecord] = Field(default_factory=dict)
-    recent_events: list[HealthEngineEvent] = Field(default_factory=list)
+    accounts: dict[str, ProtectionAccountRecord] = Field(default_factory=dict)
+    recent_events: list[ProtectionEvent] = Field(default_factory=list)
 
 
-class HealthRunRequest(BaseModel):
-    cpa_names: list[str] | None = None
+class ProtectionInspectRequest(BaseModel):
     mode: Literal["full", "audio_only", "candy_only"] = "full"
+    cpa_names: list[str] | None = None
 
 
-class NotificationTestRequest(BaseModel):
-    title: str = "CPA Cockpit 测试通知"
-    message: str = "如果你收到这条消息，说明 ntfy / Bark 通知配置正常。"
-
-
-class AccountCooldownRequest(BaseModel):
-    hours: float = Field(default=48.0, ge=0.0, le=720.0)
+class ProtectionCooldownBatchRequest(BaseModel):
+    cpa_names: list[str] = Field(min_length=1)
+    hours: float = Field(ge=0.0, le=720.0)
     reason: str = "手动静置"
     restore_routing: bool = True
+
+
+class ProtectionReset529Request(BaseModel):
+    cpa_name: str | None = None
+
+
+class SafetyApplyRequest(BaseModel):
+    harden_cockpit: bool = True
+    enable_websockets: bool = True
+    write_cpa_config: bool = False
+    cpa_config_path: str | None = None

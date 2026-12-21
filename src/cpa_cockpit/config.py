@@ -11,6 +11,7 @@ ENV_DATA_DIR = "CPA_COCKPIT_DATA_DIR"
 ENV_ADMIN_TOKEN = "CPA_COCKPIT_ADMIN_TOKEN"
 ENV_CPA_BASE_URL = "CPA_BASE_URL"
 ENV_CPA_MANAGEMENT_KEY = "CPA_MANAGEMENT_KEY"
+ENV_CPA_CONFIG_PATH = "CPA_CONFIG_PATH"
 ENV_LISTEN_HOST = "CPA_COCKPIT_HOST"
 ENV_LISTEN_PORT = "CPA_COCKPIT_PORT"
 
@@ -53,6 +54,8 @@ def apply_env_overrides(cfg: AppConfig) -> AppConfig:
         updates["cpa_base_url"] = v.rstrip("/")
     if v := os.environ.get(ENV_CPA_MANAGEMENT_KEY, "").strip():
         updates["cpa_management_key"] = v
+    if v := os.environ.get(ENV_CPA_CONFIG_PATH, "").strip():
+        updates["cpa_config_path"] = v
     if v := _get_env(ENV_LISTEN_HOST, LEGACY_ENV_LISTEN_HOST):
         updates["listen_host"] = v
     if v := _get_env(ENV_LISTEN_PORT, LEGACY_ENV_LISTEN_PORT):
@@ -79,6 +82,7 @@ def to_public_settings(cfg: AppConfig) -> SettingsPublic:
         cpa_base_url=cfg.cpa_base_url,
         cpa_management_key_set=bool(cfg.cpa_management_key),
         cpa_management_key_masked=mask_secret(cfg.cpa_management_key),
+        cpa_config_path=cfg.cpa_config_path,
         listen_host=cfg.listen_host,
         listen_port=cfg.listen_port,
         display_width=cfg.display_width,

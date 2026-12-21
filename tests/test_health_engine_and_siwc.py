@@ -16,14 +16,16 @@ from fastapi.testclient import TestClient
 from cpa_cockpit.app import create_app
 from cpa_cockpit.audio_probe import build_tiny_silent_wav_base64, classify_audio_probe_response
 from cpa_cockpit.cpa_client import CPAClient
-from cpa_cockpit.inspection_engine import HealthEngineService
 from cpa_cockpit.models import (
     AccountRoutingUpdateRequest,
-    HealthEnginePolicyUpdate,
+    HealthProbeUpdate,
     NotificationConfig,
     NotificationConfigUpdate,
+    ProtectionPolicyUpdate,
+    RoutingPolicyUpdate,
 )
 from cpa_cockpit.notifications import send_notifications
+from cpa_cockpit.protection_engine import ProtectionEngine
 from cpa_cockpit.session_manager import SessionManager
 from cpa_cockpit.storage import StateStore
 from test_app_and_vnc import _headers
@@ -294,31 +296,29 @@ async def test_health_engine_audio_candy_lock_free_affinity_and_notify(tmp_store
     async def noop_sleep(_sec: float) -> None:
         return None
 
-    # Lock idx-lock in PriorityGuardService (shared lock list!)
-    from cpa_cockpit.priority_guard import PriorityGuardService
-
-    guard = PriorityGuardService(tmp_store, lambda: CPAClient("http://cpa.test", "k", transport=mock_cpa.transport()))
-    await guard.set_account_routing(
-        "codex-locked@icloud.com-plus.json",
-        AccountRoutingUpdateRequest(locked=True),
-    )
-
-    engine = HealthEngineService(
+    engine = ProtectionEngine(
         tmp_store,
         lambda: CPAClient("http://cpa.test", "k", transport=mock_cpa.transport()),
-        candy_poll_interval_sec=0.0,
         sleep_fn=noop_sleep,
         notify_transport=httpx.MockTransport(notif_handler),
     )
+    await engine.set_account_routing(
+        "codex-locked@icloud.com-plus.json",
+        AccountRoutingUpdateRequest(locked=True),
+    )
     snap = await engine.update_policy(
-        HealthEnginePolicyUpdate(
-            model="gpt-6.3-astra",
-            candy_recovery_delay_sec=0,
-            normal_priority=100,
-            normal_weight=10,
-            degraded_priority=0,
-            degraded_weight=0,
-            clear_affinity_on_degrade=True,
+        ProtectionPolicyUpdate(
+            routing=RoutingPolicyUpdate(
+                normal_priority=100,
+                normal_weight=10,
+                degraded_priority=0,
+                degraded_weight=0,
+                clear_affinity_on_degrade=True,
+            ),
+            health_probe=HealthProbeUpdate(
+                model="gpt-6.3-astra",
+                candy_recovery_delay_sec=0,
+            ),
             notifications=NotificationConfigUpdate(
                 ntfy_server="https://ntfy.example.com",
                 ntfy_topic="alerts",
@@ -331,15 +331,13 @@ async def test_health_engine_audio_candy_lock_free_affinity_and_notify(tmp_store
     dumped = json.dumps(snap)
     assert "top-secret-password" not in dumped
     assert "secret-bark" not in dumped
-    assert stat.S_IMODE(os.stat(tmp_store.health_engine_path).st_mode) == 0o600
+    assert stat.S_IMODE(os.stat(tmp_store.protection_path).st_mode) == 0o600
 
-    res = await engine.run_once(mode="full")
+    res = await engine.run_health_inspection(mode="full")
     accts = res["accounts"]
 
-    # Free account skipped
     assert accts["codex-free@icloud.com-free.json"]["health_verdict"] == "free_skipped"
 
-    # Audio-bad account degraded to P=0/W=0 and session affinity cleared with %2B encoding
     bad_cred = next(c for c in mock_cpa.credentials if c["name"] == "codex-audio-bad+1@icloud.com-plus.json")
     assert bad_cred["priority"] == 0
     assert bad_cred["weight"] == 0
@@ -349,34 +347,29 @@ async def test_health_engine_audio_candy_lock_free_affinity_and_notify(tmp_store
     assert mock_cpa.cleared_affinity[0][0] == "codex-audio-bad+1@icloud.com-plus.json"
     assert "%2B" in mock_cpa.cleared_affinity[0][1]
 
-    # Previously degraded account recovered after audio ok + candy 1+2 pass
     rec_cred = next(c for c in mock_cpa.credentials if c["name"] == "codex-recover@icloud.com-plus.json")
     assert rec_cred["priority"] == 100
     assert rec_cred["weight"] == 10
     assert accts["codex-recover@icloud.com-plus.json"]["audio_status"] == "ok"
     assert accts["codex-recover@icloud.com-plus.json"]["candy_status"] == "pass"
 
-    # Locked account was NOT adjusted even though audio probe & candy failed
     lock_cred = next(c for c in mock_cpa.credentials if c["name"] == "codex-locked@icloud.com-plus.json")
     assert lock_cred["priority"] == 100
     assert lock_cred["weight"] == 10
 
-    # Both degradation and recovery notifications were delivered to ntfy + Bark
     assert len(notified) == 4
 
 
 @pytest.mark.asyncio
 async def test_health_engine_works_without_external_candy_plugin(tmp_store: StateStore) -> None:
     mock_cpa = MockHealthCPA()
-    mock_cpa.candy_plugin_installed = False  # Even with plugin absent, native eval runs BOTH audio & candy!
-    engine = HealthEngineService(
+    mock_cpa.candy_plugin_installed = False
+    engine = ProtectionEngine(
         tmp_store,
         lambda: CPAClient("http://cpa.test", "k", transport=mock_cpa.transport()),
-        candy_poll_interval_sec=0.0,
         sleep_fn=lambda _s: __import__("asyncio").sleep(0),
     )
-    res = await engine.run_once(mode="full")
-    assert res["candy_plugin_available"] is True
+    res = await engine.run_health_inspection(mode="full")
     assert res["last_error"] is None
     assert res["accounts"]["codex-audio-bad+1@icloud.com-plus.json"]["audio_status"] == "unavailable"
     assert res["accounts"]["codex-audio-bad+1@icloud.com-plus.json"]["candy_status"] == "degraded"
@@ -422,10 +415,11 @@ def test_siwc_bind_isolated_flow_and_health_endpoints(
     app = create_app(store=tmp_store, session_manager=manager)
 
     with TestClient(app) as client:
-        # HTML markers for Batch 2 UI
+        # HTML markers for Protection Control Center v2 UI
         idx = client.get("/").text
-        assert 'id="healthEngineBar"' in idx
-        assert 'id="healthEnabledToggle"' in idx
+        assert 'id="protHealthToggle"' in idx
+        assert 'id="protQuotaToggle"' in idx
+        assert 'id="prot529Toggle"' in idx
         assert 'id="fcHealthBad"' in idx
 
         # Create proxy and bind to existing credential
@@ -468,9 +462,9 @@ def test_siwc_bind_isolated_flow_and_health_endpoints(
         assert done["auto_check_job_id"] is None
         assert tmp_store.get_identity(acct_key) == orig_identity
 
-        # Health Engine REST endpoints (sync single-account audio probe)
+        # Protection Center REST endpoints (sync single-account audio probe)
         he_run = client.post(
-            "/api/health-engine/run?sync=true",
+            "/api/protection/inspect?sync=true",
             headers=_headers(),
             json={"cpa_names": [target], "mode": "audio_only"},
         )
@@ -484,15 +478,17 @@ def test_siwc_bind_isolated_flow_and_health_endpoints(
         assert matched["health_verdict"] == "degraded"
 
         # test-notification fails cleanly when not configured
-        tn = client.post("/api/health-engine/test-notification", headers=_headers(), json={})
+        tn = client.post("/api/protection/test-notification", headers=_headers(), json={})
         assert tn.status_code == 200
         assert tn.json()["ok"] is False
 
-        # Dedicated Health & Guard tab + redesigned native eval workbench markers exist
-        assert 'id="tab-health"' in idx
+        # Dedicated Protection Center v2 + standalone Eval tab markers exist
+        assert 'id="tab-protection"' in idx
+        assert 'id="tab-eval"' in idx
         assert 'id="candyEvalPanel"' in idx
-        assert 'id="gotoHealthTabBtn"' in idx
-        assert 'id="hkHealthy"' in idx
+        assert 'id="gotoProtectionTabBtn"' in idx
+        assert 'id="protectionPolicyForm"' in idx
+        assert 'id="quarantineQueueCard"' in idx
         assert 'id="evalSelectAllCb"' in idx
 
         # Native self-contained eval endpoints (ZERO external plugin dependency)
@@ -559,19 +555,18 @@ def test_siwc_bind_isolated_flow_and_health_endpoints(
         st3 = client.get("/api/eval/state", headers=_headers()).json()
         assert all(not a["candies"] and not a["pelicans"] for a in st3["accounts"])
 
-        # Scheduled health engine exposes next_run_at & built-in candy availability
-        he_off = client.get("/api/health-engine", headers=_headers()).json()
-        assert he_off["next_run_at"] is None
-        assert he_off["candy_plugin_available"] is True
-        he_on = client.put(
-            "/api/health-engine/policy",
+        # Scheduled protection engine exposes next_run_at & live health_progress
+        pr_off = client.get("/api/protection", headers=_headers()).json()
+        assert pr_off["schedulers"]["health_probe"]["next_run_at"] is None
+        pr_on = client.put(
+            "/api/protection/policy",
             headers=_headers(),
-            json={"enabled": True, "interval_minutes": 180},
+            json={"health_probe": {"enabled": True, "interval_minutes": 180}},
         )
-        assert he_on.status_code == 200
-        assert he_on.json()["next_run_at"] is not None
-        assert "progress" in he_on.json()
-        assert isinstance(he_on.json()["progress"]["live_logs"], list)
+        assert pr_on.status_code == 200
+        assert pr_on.json()["schedulers"]["health_probe"]["next_run_at"] is not None
+        assert "health_progress" in pr_on.json()
+        assert isinstance(pr_on.json()["health_progress"]["live_logs"], list)
 
 
 def test_classify_auth_probe_and_proxy_history(tmp_store: StateStore) -> None:
@@ -600,32 +595,27 @@ def test_classify_auth_probe_and_proxy_history(tmp_store: StateStore) -> None:
 
 @pytest.mark.asyncio
 async def test_priority_guard_does_not_clobber_health_degraded_accounts(tmp_store: StateStore) -> None:
-    from cpa_cockpit.models import AccountHealthRecord, PriorityGuardPolicyUpdate
-    from cpa_cockpit.priority_guard import PriorityGuardService
+    from cpa_cockpit.models import Overload529Update, ProtectionAccountRecord
 
     mock_cpa = MockHealthCPA()
-    # Both accounts currently demoted at P=0
     mock_cpa.credentials[0]["priority"] = 0  # codex-audio-bad
     mock_cpa.credentials[1]["priority"] = 0  # codex-recover
 
-    # Mark codex-audio-bad as degraded in Health Engine
-    hst = tmp_store.get_health_engine_state()
-    hst.policy.adjust_priority = True
-    hst.accounts["codex-audio-bad+1@icloud.com-plus.json"] = AccountHealthRecord(
+    pst = tmp_store.get_protection_state()
+    pst.policy.routing.adjust_priority = True
+    pst.accounts["codex-audio-bad+1@icloud.com-plus.json"] = ProtectionAccountRecord(
         cpa_name="codex-audio-bad+1@icloud.com-plus.json",
         audio_status="unavailable",
         health_verdict="degraded",
     )
-    await tmp_store.save_health_engine_state(hst)
+    await tmp_store.save_protection_state(pst)
 
     cpa_client = CPAClient("http://127.0.0.1:8317", "k", transport=mock_cpa.transport())
-    guard = PriorityGuardService(tmp_store, lambda: cpa_client)
-    await guard.update_policy(PriorityGuardPolicyUpdate(enabled=True))
-    await guard.poll_once(apply_changes=True)
+    engine = ProtectionEngine(tmp_store, lambda: cpa_client)
+    await engine.update_policy(ProtectionPolicyUpdate(overload_529=Overload529Update(enabled=True)))
+    await engine.scan_529_once()
 
-    # Health-degraded account MUST stay at P=0 despite 529=0!
     assert mock_cpa.credentials[0]["priority"] == 0
-    # Healthy account with 529=0 recovers to P=100 normally!
     assert mock_cpa.credentials[1]["priority"] == 100
 
 

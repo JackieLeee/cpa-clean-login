@@ -380,6 +380,10 @@ def test_novnc_static_assets_and_index_served(tmp_store: StateStore) -> None:
         assert js_gz.headers.get("content-encoding") == "gzip"
         assert "no-cache" in js_gz.headers.get("cache-control", "")
 
+        prot_js = client.get("/protection.js")
+        assert prot_js.status_code == 200
+        assert "no-cache" in prot_js.headers.get("cache-control", "")
+
         # Regression: openBindOrLoginModal must read #loginProxySelect BEFORE calling closeModal()
         app_js = js_gz.text
         assert "import RFB from" not in app_js
@@ -447,7 +451,7 @@ def test_totp_endpoint(tmp_store: StateStore) -> None:
         assert bad_resp.status_code == 400
 
 
-def test_priority_guard_api_endpoints(tmp_store: StateStore) -> None:
+def test_protection_api_endpoints(tmp_store: StateStore) -> None:
     fake_cpa = FakeCPAServer()
     fake_cpa.log_lines = [
         "2026-12-19T01:10:00Z [WARN] auth=codex-existing@example.com.json Selected model is at capacity"
@@ -459,30 +463,31 @@ def test_priority_guard_api_endpoints(tmp_store: StateStore) -> None:
     app = create_app(store=tmp_store, session_manager=manager)
 
     with TestClient(app) as client:
-        assert client.get("/api/priority-guard").status_code == 401
+        assert client.get("/api/protection").status_code == 401
 
-        g0 = client.get("/api/priority-guard", headers=_headers()).json()
-        assert g0["policy"]["enabled"] is False
+        p0 = client.get("/api/protection", headers=_headers()).json()
+        assert p0["policy"]["overload_529"]["enabled"] is False
 
-        # Enable policy -> triggers immediate poll -> detects 529 -> drops priority 100 -> 80, weight 10 -> 5
+        # Enable 529 guard -> triggers immediate scan -> drops priority 100 -> 80, weight 10 -> 5
         pol = client.put(
-            "/api/priority-guard/policy",
+            "/api/protection/policy",
             headers=_headers(),
-            json={"enabled": True},
+            json={"overload_529": {"enabled": True}},
         )
         assert pol.status_code == 200
         snap = pol.json()
         acct_snap = snap["accounts"]["codex-existing@example.com.json"]
-        assert acct_snap["hits_window"] == 1
-        assert acct_snap["cpa_priority"] == 80
-        assert acct_snap["cpa_weight"] == 5
+        assert acct_snap["hits_529_window"] == 1
+        assert fake_cpa.credentials[0]["priority"] == 80
+        assert fake_cpa.credentials[0]["weight"] == 5
 
-        # Merged /api/accounts includes routing and 529 fields
+        # Merged /api/accounts includes routing, verdict, and 529 fields
         accts = client.get("/api/accounts", headers=_headers()).json()
         row = accts["accounts"][0]
         assert row["cpa_priority"] == 80
         assert row["cpa_weight"] == 5
         assert row["hits_529_window"] == 1
+        assert row["protection_state"] == "overload_529"
         assert accts["stats"]["degraded_529"] == 1
 
         # Manual routing adjustment + lock
@@ -502,11 +507,11 @@ def test_priority_guard_api_endpoints(tmp_store: StateStore) -> None:
             json={"locked": False},
         )
         rst = client.post(
-            "/api/priority-guard/reset",
+            "/api/protection/reset-529",
             headers=_headers(),
             json={"cpa_name": "codex-existing@example.com.json"},
         )
         assert rst.status_code == 200
         assert fake_cpa.credentials[0]["priority"] == 100
         assert fake_cpa.credentials[0]["weight"] == 10
-        assert rst.json()["accounts"]["codex-existing@example.com.json"]["hits_window"] == 0
+        assert rst.json()["accounts"]["codex-existing@example.com.json"]["hits_529_window"] == 0

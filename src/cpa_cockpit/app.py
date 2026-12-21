@@ -22,12 +22,9 @@ from .credentials_vault import (
 )
 from .models import (
     AccountBindRequest,
-    AccountCooldownRequest,
     AccountRoutingUpdateRequest,
     ClashYamlImportRequest,
     EmailCodeFetchRequest,
-    HealthEnginePolicyUpdate,
-    HealthRunRequest,
     LocalClashImportRequest,
     LoginCallbackRequest,
     LoginConflictResolveRequest,
@@ -36,13 +33,16 @@ from .models import (
     LoginRotateFingerprintRequest,
     LoginStartRequest,
     NotificationTestRequest,
-    PriorityGuardPolicyUpdate,
-    PriorityGuardResetRequest,
+    ProtectionCooldownBatchRequest,
+    ProtectionInspectRequest,
+    ProtectionPolicyUpdate,
+    ProtectionReset529Request,
     ProxyCreateRequest,
     ProxyRangeImportRequest,
     ProxyScoreBatchRequest,
     ProxyUpdateRequest,
     RotateFingerprintRequest,
+    SafetyApplyRequest,
     SavedAccountCredential,
     SettingsUpdateRequest,
     TotpRequest,
@@ -89,17 +89,15 @@ def create_app(
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
-        manager.priority_guard.start()
-        manager.health_engine.start()
+        manager.protection.start()
         manager.start_prewarm()
         try:
             yield
         finally:
-            await manager.health_engine.stop()
-            await manager.priority_guard.stop()
+            await manager.protection.stop()
             await manager.shutdown()
 
-    app = FastAPI(title="CPA Cockpit", version="0.1.0", lifespan=lifespan)
+    app = FastAPI(title="CPA Cockpit", version="0.2.0", lifespan=lifespan)
     app.add_middleware(GZipMiddleware, minimum_size=512)
 
     @app.middleware("http")
@@ -109,7 +107,7 @@ def create_app(
             path = request.url.path
             if path.startswith("/vendor/novnc/") or path == "/favicon.svg":
                 response.headers.setdefault("Cache-Control", "public, max-age=86400")
-            elif path in ("/", "/app.js", "/styles.css"):
+            elif path in ("/", "/app.js", "/protection.js", "/styles.css"):
                 response.headers.setdefault("Cache-Control", "no-cache")
         return response
 
@@ -353,7 +351,7 @@ def create_app(
 
     @app.post("/api/accounts/{cpa_name}/routing", dependencies=[Depends(require_admin)])
     async def api_set_account_routing(cpa_name: str, body: AccountRoutingUpdateRequest) -> dict[str, Any]:
-        return await manager.priority_guard.set_account_routing(cpa_name, body)
+        return await manager.protection.set_account_routing(cpa_name, body)
 
     @app.post("/api/accounts/{cpa_name}/clear-affinity", dependencies=[Depends(require_admin)])
     async def api_clear_account_affinity(cpa_name: str) -> dict[str, Any]:
@@ -363,52 +361,78 @@ def create_app(
     async def api_account_siwc_status(cpa_name: str) -> dict[str, Any]:
         return await manager.get_cpa_client().get_siwc_status(cpa_name)
 
-    # ---- Priority Guard (529 Auto-Tuner) ----
+    # ---- Unified Protection Center v2 (Single Arbiter) ----
 
-    @app.get("/api/priority-guard", dependencies=[Depends(require_admin)])
-    async def api_get_priority_guard() -> dict[str, Any]:
-        return manager.priority_guard.get_snapshot()
+    @app.get("/api/protection", dependencies=[Depends(require_admin)])
+    async def api_get_protection() -> dict[str, Any]:
+        return manager.protection.get_snapshot()
 
-    @app.put("/api/priority-guard/policy", dependencies=[Depends(require_admin)])
-    async def api_update_priority_guard_policy(body: PriorityGuardPolicyUpdate) -> dict[str, Any]:
-        return await manager.priority_guard.update_policy(body)
+    @app.put("/api/protection/policy", dependencies=[Depends(require_admin)])
+    async def api_update_protection_policy(body: ProtectionPolicyUpdate) -> dict[str, Any]:
+        return await manager.protection.update_policy(body)
 
-    @app.post("/api/priority-guard/poll", dependencies=[Depends(require_admin)])
-    async def api_poll_priority_guard() -> dict[str, Any]:
-        return await manager.priority_guard.poll_once()
+    @app.post("/api/protection/preset/{preset_name}", dependencies=[Depends(require_admin)])
+    async def api_apply_protection_preset(preset_name: str) -> dict[str, Any]:
+        try:
+            return await manager.protection.apply_preset(preset_name)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-    @app.post("/api/priority-guard/reset", dependencies=[Depends(require_admin)])
-    async def api_reset_priority_guard(body: PriorityGuardResetRequest | None = None) -> dict[str, Any]:
+    @app.post("/api/protection/sync-quotas", dependencies=[Depends(require_admin)])
+    async def api_protection_sync_quotas(body: dict[str, Any] | None = None) -> dict[str, Any]:
+        names = None
+        if isinstance(body, dict) and isinstance(body.get("cpa_names"), list):
+            names = [str(n) for n in body["cpa_names"] if n]
+        local_created_map = {a.cpa_name: a.created_at for a in state_store.list_accounts()}
+        return await manager.protection.sync_quotas(cpa_names=names, local_created_map=local_created_map)
+
+    @app.post("/api/protection/scan-529", dependencies=[Depends(require_admin)])
+    async def api_protection_scan_529() -> dict[str, Any]:
+        return await manager.protection.scan_529_once()
+
+    @app.post("/api/protection/reset-529", dependencies=[Depends(require_admin)])
+    async def api_protection_reset_529(body: ProtectionReset529Request | None = None) -> dict[str, Any]:
         target = body.cpa_name if body else None
-        return await manager.priority_guard.reset(cpa_name=target)
+        return await manager.protection.reset_529(cpa_name=target)
 
-    # ---- Unified Health & Inspection Engine ----
-
-    @app.get("/api/health-engine", dependencies=[Depends(require_admin)])
-    async def api_get_health_engine() -> dict[str, Any]:
-        return manager.health_engine.get_snapshot()
-
-    @app.put("/api/health-engine/policy", dependencies=[Depends(require_admin)])
-    async def api_update_health_engine_policy(body: HealthEnginePolicyUpdate) -> dict[str, Any]:
-        return await manager.health_engine.update_policy(body)
-
-    @app.post("/api/health-engine/run", dependencies=[Depends(require_admin)])
-    async def api_run_health_engine(
-        body: HealthRunRequest | None = None,
+    @app.post("/api/protection/inspect", dependencies=[Depends(require_admin)])
+    async def api_protection_inspect(
+        body: ProtectionInspectRequest | None = None,
         sync: bool = Query(default=False),
     ) -> dict[str, Any]:
-        req = body or HealthRunRequest()
+        req = body or ProtectionInspectRequest()
         if sync:
-            return await manager.health_engine.run_once(cpa_names=req.cpa_names, mode=req.mode)
-        started = manager.health_engine.trigger_background_run(cpa_names=req.cpa_names, mode=req.mode)
+            return await manager.protection.run_health_inspection(cpa_names=req.cpa_names, mode=req.mode)
+        started = manager.protection.trigger_health_inspection(cpa_names=req.cpa_names, mode=req.mode)
         if not started:
             raise HTTPException(status_code=409, detail="健康巡检正在运行中，请稍候")
-        return {"started": True, "engine": manager.health_engine.get_snapshot()}
+        return {"started": True, "protection": manager.protection.get_snapshot()}
 
-    @app.post("/api/health-engine/test-notification", dependencies=[Depends(require_admin)])
-    async def api_test_health_notification(body: NotificationTestRequest | None = None) -> dict[str, Any]:
+    @app.post("/api/protection/cooldown", dependencies=[Depends(require_admin)])
+    async def api_protection_cooldown(body: ProtectionCooldownBatchRequest) -> dict[str, Any]:
+        return await manager.protection.set_cooldown_batch(
+            body.cpa_names,
+            hours=body.hours,
+            reason=body.reason,
+            restore_routing=body.restore_routing,
+        )
+
+    @app.post("/api/protection/test-notification", dependencies=[Depends(require_admin)])
+    async def api_protection_test_notification(body: NotificationTestRequest | None = None) -> dict[str, Any]:
         req = body or NotificationTestRequest()
-        return await manager.health_engine.test_notification(req.title, req.message)
+        return await manager.protection.test_notification(req.title, req.message)
+
+    @app.get("/api/protection/safety-audit", dependencies=[Depends(require_admin)])
+    async def api_protection_safety_audit() -> dict[str, Any]:
+        return await manager.get_safety_audit()
+
+    @app.post("/api/protection/safety-apply", dependencies=[Depends(require_admin)])
+    async def api_protection_safety_apply(body: SafetyApplyRequest | None = None) -> dict[str, Any]:
+        req = body or SafetyApplyRequest()
+        try:
+            return await manager.apply_safety_hardening(req)
+        except (FileNotFoundError, ValueError, PermissionError, OSError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     # ---- Native Self-Contained Codex Eval (Zero External Plugin Dependency) ----
 
@@ -421,23 +445,22 @@ def create_app(
         except Exception as exc:
             cpa_error = str(exc)
         summaries = manager.native_eval.get_all_summaries(creds)
-        health_map = manager.health_engine.get_account_health_map()
-        guard_metrics = manager.priority_guard.get_account_metrics_map()
+        p_snap = manager.protection.get_snapshot()
+        p_accounts = p_snap.get("accounts") or {}
         rows: list[dict[str, Any]] = []
         cred_by_name = {str(c.get("name")): c for c in creds if c.get("name")}
         for name, ev in summaries["accounts"].items():
             cred = cred_by_name.get(name, {})
-            hm = health_map.get(name, {})
-            gm = guard_metrics.get(name, {})
+            pm = p_accounts.get(name, {})
             last_ev_audio = ev["audio"][-1] if ev["audio"] else None
-            hm_audio_ts = str(hm.get("audio_checked_at") or "")
+            pm_audio_ts = str(pm.get("audio_checked_at") or "")
             ev_audio_ts = str(last_ev_audio.get("created_at") or "") if last_ev_audio else ""
-            if last_ev_audio and (not hm.get("audio_status") or ev_audio_ts >= hm_audio_ts):
+            if last_ev_audio and (not pm.get("audio_status") or ev_audio_ts >= pm_audio_ts):
                 merged_audio_status = last_ev_audio.get("status")
                 merged_audio_msg = last_ev_audio.get("message")
             else:
-                merged_audio_status = hm.get("audio_status")
-                merged_audio_msg = hm.get("audio_message")
+                merged_audio_status = pm.get("audio_status")
+                merged_audio_msg = pm.get("audio_message")
             rows.append(
                 {
                     "cpa_name": name,
@@ -448,11 +471,13 @@ def create_app(
                     "disabled": bool(cred.get("disabled")),
                     "unavailable": bool(cred.get("unavailable")),
                     "missing_in_cpa": name not in cred_by_name and not cpa_error,
-                    "hits_529_window": gm.get("hits_window", 0),
-                    "routing_locked": gm.get("locked", False),
+                    "hits_529_window": pm.get("hits_529_window", 0),
+                    "routing_locked": pm.get("locked", False),
+                    "in_cooldown": pm.get("in_cooldown", False),
+                    "protection_state": pm.get("protection_state", "healthy"),
                     "audio_status": merged_audio_status,
                     "audio_message": merged_audio_msg,
-                    "health_verdict": hm.get("health_verdict", "unknown"),
+                    "health_verdict": pm.get("health_verdict", "unknown"),
                     "running": ev["running"],
                     "candies": ev["candies"],
                     "pelicans": ev["pelicans"],
@@ -507,51 +532,12 @@ def create_app(
 
     # ---- Login Sessions ----
 
-    @app.post("/api/accounts/check-auth", dependencies=[Depends(require_admin)])
-    async def api_accounts_check_auth(body: dict[str, Any] | None = None) -> dict[str, Any]:
-        names = None
-        if isinstance(body, dict) and isinstance(body.get("cpa_names"), list):
-            names = [str(n) for n in body["cpa_names"] if n]
-        local_created_map = {a.cpa_name: a.created_at for a in state_store.list_accounts()}
-        return await manager.health_engine.check_auth_batch(
-            cpa_names=names,
-            local_created_map=local_created_map,
-        )
-
-    @app.post("/api/accounts/refresh-quota", dependencies=[Depends(require_admin)])
-    async def api_accounts_refresh_quota(body: dict[str, Any] | None = None) -> dict[str, Any]:
-        names = None
-        if isinstance(body, dict) and isinstance(body.get("cpa_names"), list):
-            names = [str(n) for n in body["cpa_names"] if n]
-        local_created_map = {a.cpa_name: a.created_at for a in state_store.list_accounts()}
-        return await manager.health_engine.refresh_quotas_and_apply_brake(
-            cpa_names=names,
-            local_created_map=local_created_map,
-        )
-
     @app.post("/api/accounts/enable-websockets", dependencies=[Depends(require_admin)])
     async def api_accounts_enable_websockets(body: dict[str, Any] | None = None) -> dict[str, Any]:
         names = None
         if isinstance(body, dict) and isinstance(body.get("cpa_names"), list):
             names = [str(n) for n in body["cpa_names"] if n]
         return await manager.enable_websockets_batch(cpa_names=names)
-
-    @app.post("/api/accounts/{cpa_name}/cooldown", dependencies=[Depends(require_admin)])
-    async def api_account_cooldown(cpa_name: str, body: AccountCooldownRequest) -> dict[str, Any]:
-        return await manager.health_engine.set_account_cooldown(
-            cpa_name,
-            hours=body.hours,
-            reason=body.reason,
-            restore_routing=body.restore_routing,
-        )
-
-    @app.get("/api/safety/audit", dependencies=[Depends(require_admin)])
-    async def api_safety_audit() -> dict[str, Any]:
-        return await manager.get_anti_ban_safety_audit()
-
-    @app.post("/api/safety/apply", dependencies=[Depends(require_admin)])
-    async def api_safety_apply() -> dict[str, Any]:
-        return await manager.apply_anti_ban_recommended_defaults()
 
     @app.post("/api/login/start", dependencies=[Depends(require_admin)])
     async def api_login_start(body: LoginStartRequest) -> dict[str, Any]:

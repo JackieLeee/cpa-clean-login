@@ -38,13 +38,14 @@
       </div>
 
       <nav class="tabs" id="navTabs">
-        <button class="tab-btn active" data-tab="accounts">Codex 账号</button>
-        <button class="tab-btn" data-tab="health">健康与降权</button>
+        <button class="tab-btn active" data-tab="accounts">账号总览</button>
+        <button class="tab-btn" data-tab="protection">风控中枢</button>
+        <button class="tab-btn" data-tab="eval">降智评测</button>
         <button class="tab-btn" data-tab="proxies">Clash 代理池</button>
         <button class="tab-btn" data-tab="workspace">
           登录工作台 <span id="activeSessionDot" class="pill pill-warn hidden">进行中</span>
         </button>
-        <button class="tab-btn" data-tab="settings">环境与设置</button>
+        <button class="tab-btn" data-tab="settings">系统设置</button>
       </nav>
 
       <div class="topbar-actions">
@@ -66,10 +67,9 @@
           <div class="btn-row">
             <button id="pruneMissingBtn" class="btn btn-danger hidden" type="button">清理已移除 (0)</button>
             <button id="enableAllWsBtn" class="btn btn-secondary hidden" type="button" title="为未开启 WebSockets 的存量账号批量开启 websockets: true">补齐 WS (0)</button>
-            <button id="refreshQuotaBtn" class="btn btn-secondary" type="button" title="拉取 5h / 周额度并执行安全水位软刹车">刷新额度</button>
+            <button id="syncQuotasBtn" class="btn btn-secondary" type="button" title="通过 wham/usage 同步真实登录态、5h/周额度并执行安全软刹车">同步状态与额度</button>
             <button id="openVaultModalBtn" class="btn btn-secondary" type="button">账号凭据库</button>
-            <button id="checkAuthBtn" class="btn btn-secondary" type="button" title="主动调用 wham/usage 检测真实登录态（识别已失效需续登账号）">测登录态</button>
-            <button id="refreshAccountsBtn" class="btn btn-secondary" type="button">刷新状态</button>
+            <button id="refreshAccountsBtn" class="btn btn-secondary" type="button">刷新列表</button>
             <button id="openNewLoginBtn" class="btn btn-primary" type="button">+ 新增干净登录</button>
           </div>
         </div>
@@ -101,11 +101,23 @@
 
         <div class="compact-status-strip" id="accountsHealthHintBar">
           <div class="compact-status-left">
-            <span id="accHintGuardBadge" class="pill pill-muted">529守护: 已暂停</span>
-            <span id="accHintHealthBadge" class="pill pill-muted">健康巡检: 手动模式</span>
-            <span id="accHintText" class="muted" style="font-size:12px;">已整合音频探针、糖果降智测试（cpa-codex-candy-eval）与 529 智能降权。</span>
+            <span id="accHintGuardBadge" class="pill pill-muted">风控守护: 已暂停</span>
+            <span id="accHintHealthBadge" class="pill pill-muted">健康 0</span>
+            <span id="accHintText" class="muted" style="font-size:12px;">单一裁决仲裁器统一管理额度软刹车、529 阶梯降权、静置隔离池与降智探测。</span>
           </div>
-          <button type="button" class="btn btn-ghost btn-sm" id="gotoHealthTabBtn">前往健康与降权 →</button>
+          <button type="button" class="btn btn-ghost btn-sm" id="gotoProtectionTabBtn">前往风控中枢 →</button>
+        </div>
+
+        <div id="accountsBatchBar" class="batch-bar hidden">
+          <strong id="accountsBatchCount">已选 0 个账号</strong>
+          <div class="btn-row" style="gap:6px;flex-wrap:wrap;">
+            <button type="button" class="btn btn-secondary btn-sm" data-bact="cooldown_48h">批量静置 48h</button>
+            <button type="button" class="btn btn-secondary btn-sm" data-bact="cooldown_release">批量解除静置</button>
+            <button type="button" class="btn btn-secondary btn-sm" data-bact="sync_quota">批量同步额度</button>
+            <button type="button" class="btn btn-secondary btn-sm" data-bact="enable_ws">批量补齐 WS</button>
+            <button type="button" class="btn btn-secondary btn-sm" data-bact="audio_probe">批量测音频</button>
+            <button type="button" class="btn btn-ghost btn-sm" id="accountsBatchClearBtn">取消选择</button>
+          </div>
         </div>
 
         <div class="accounts-toolbar">
@@ -138,13 +150,14 @@
           <table class="accounts-table">
             <thead>
               <tr>
+                <th style="width:36px;text-align:center;"><input id="accountsSelectAllCb" type="checkbox" style="width:auto;" title="全选当前列表"></th>
                 <th>账号 / CPA 凭据</th>
-                <th style="width:94px;">状态</th>
-                <th style="width:178px;">绑定出口</th>
-                <th style="width:132px;">额度 (周 / 5h)</th>
-                <th style="width:152px;">调度 / 529</th>
-                <th style="width:122px;">指纹</th>
-                <th style="width:206px;text-align:right;">操作</th>
+                <th style="width:104px;">裁决状态</th>
+                <th style="width:174px;">绑定出口</th>
+                <th style="width:134px;">额度 (周 / 5h)</th>
+                <th style="width:146px;">调度 / 529</th>
+                <th style="width:116px;">指纹</th>
+                <th style="width:196px;text-align:right;">操作</th>
               </tr>
             </thead>
             <tbody id="accountsTbody"></tbody>
@@ -152,122 +165,313 @@
         </div>
       </section>
 
-      <!-- Tab: Health, 529 Priority Guard & Native Codex Eval -->
-      <section id="tab-health" class="tab-panel">
+      <!-- Tab 2: Unified Protection Control Center v2 -->
+      <section id="tab-protection" class="tab-panel">
         <div class="panel-header" style="margin-bottom:14px;">
           <div>
-            <h2>健康与降权中心</h2>
-            <p class="muted">内置糖果推理评测、<code>input_audio</code> 探针、画鹈鹕测试与 529 自动降权（零外部插件依赖）。</p>
+            <h2>防封控与调度中枢</h2>
+            <p class="muted">单一裁决仲裁器统一管理：独立额度软刹车、529 阶梯降权、静置隔离池与深度降智探测。</p>
           </div>
           <div class="btn-row">
-            <button id="refreshHealthTabBtn" class="btn btn-secondary btn-sm" type="button">刷新状态</button>
+            <button id="refreshProtectionBtn" class="btn btn-secondary btn-sm" type="button">刷新态势</button>
           </div>
         </div>
 
-        <!-- 4 Clickable Summary KPI Cards -->
-        <div class="health-kpi-grid">
-          <button type="button" class="health-kpi kpi-ok" data-hkpi="healthy">
+        <div class="health-kpi-grid kpi-grid-5">
+          <div class="health-kpi kpi-ok">
             <span class="kpi-dot dot-ok"></span>
-            <div>
-              <span class="stat-label">健康 / 正常</span>
-              <strong id="hkHealthy">0</strong>
-            </div>
-          </button>
-          <button type="button" class="health-kpi kpi-danger" data-hkpi="bad">
-            <span class="kpi-dot dot-danger"></span>
-            <div>
-              <span class="stat-label">降智 / 无音频</span>
-              <strong id="hkBad">0</strong>
-            </div>
-          </button>
-          <button type="button" class="health-kpi kpi-warn" data-hkpi="degraded_529">
+            <div><span class="stat-label">健康就绪</span><strong id="pkProtHealthy">0</strong></div>
+          </div>
+          <div class="health-kpi kpi-warn">
             <span class="kpi-dot dot-warn"></span>
-            <div>
-              <span class="stat-label">529 命中 / 降权</span>
-              <strong id="hk529">0</strong>
-            </div>
-          </button>
-          <button type="button" class="health-kpi kpi-muted" data-hkpi="untested">
-            <span class="kpi-dot dot-muted"></span>
-            <div>
-              <span class="stat-label">待评测 / 未知</span>
-              <strong id="hkUntested">0</strong>
-            </div>
-          </button>
-        </div>
-
-        <!-- Anti-Ban Safety Audit Banner -->
-        <div id="antiBanSafetyBar" class="safety-audit-bar hidden"></div>
-
-        <!-- 2-Column Symmetric Control Deck -->
-        <div class="control-deck">
-          <div id="healthEngineBar" class="deck-card">
-            <div class="deck-card-head">
-              <label class="toggle-wrap" for="healthEnabledToggle">
-                <input id="healthEnabledToggle" type="checkbox" class="toggle-input">
-                <span class="toggle-track"><span class="toggle-thumb"></span></span>
-                <strong class="guard-title">自动健康巡检</strong>
-              </label>
-              <span id="healthStatusBadge" class="pill pill-muted">手动模式</span>
-            </div>
-            <p id="healthSummaryText" class="deck-summary">内置糖果 1+2 + gpt-6.3-astra 音频探针 + ntfy/Bark 告警</p>
-            <div class="btn-row deck-actions">
-              <button id="healthRunBtn" class="btn btn-primary btn-sm btn-inline" type="button">全面巡检</button>
-              <button id="healthAudioBtn" class="btn btn-secondary btn-sm btn-inline" type="button">仅测音频</button>
-              <button id="healthConfigBtn" class="btn btn-ghost btn-sm" type="button">策略与通知</button>
-            </div>
+            <div><span class="stat-label">529 降权</span><strong id="pkProt529">0</strong></div>
           </div>
-
-          <div id="priorityGuardBar" class="deck-card">
-            <div class="deck-card-head">
-              <label class="toggle-wrap" for="guardEnabledToggle">
-                <input id="guardEnabledToggle" type="checkbox" class="toggle-input">
-                <span class="toggle-track"><span class="toggle-thumb"></span></span>
-                <strong class="guard-title">529 智能降权守护</strong>
-              </label>
-              <span id="guardStatusBadge" class="pill pill-muted">已暂停</span>
-            </div>
-            <p id="guardSummaryText" class="deck-summary">滑动窗口统计 529 命中，阶梯调权并自动清粘性会话。</p>
-            <div class="btn-row deck-actions">
-              <button id="guardPollBtn" class="btn btn-secondary btn-sm btn-inline" type="button">立即扫描</button>
-              <button id="guardConfigBtn" class="btn btn-secondary btn-sm" type="button">阶梯策略</button>
-              <button id="guardResetAllBtn" class="btn btn-ghost btn-sm" type="button">全部重置</button>
-            </div>
-            <div id="guardLogsDisabledHint" class="alert alert-warn hidden" style="margin:8px 0 0;padding:7px 10px;font-size:11px;">
-              <span>CPA 未开启 <code>logging-to-file: true</code>，当前仅靠凭据状态兜底识别 529。</span>
-            </div>
+          <div class="health-kpi kpi-warn">
+            <span class="kpi-dot dot-warn"></span>
+            <div><span class="stat-label">额度休眠</span><strong id="pkProtQuota">0</strong></div>
+          </div>
+          <div class="health-kpi stat-kpi-purple">
+            <span class="kpi-dot dot-purple"></span>
+            <div><span class="stat-label">静置隔离</span><strong id="pkProtCooldown">0</strong></div>
+          </div>
+          <div class="health-kpi kpi-danger">
+            <span class="kpi-dot dot-danger"></span>
+            <div><span class="stat-label">降智 / 需续登</span><strong id="pkProtBad">0</strong></div>
           </div>
         </div>
 
-        <!-- Live Health Inspection Progress & Process Log -->
-        <div id="healthLiveProgressPanel" class="live-progress-card hidden">
-          <div class="live-progress-head">
-            <div class="btn-row" style="gap:8px;align-items:center;">
-              <span id="healthProgSpinner" class="spinner-sm hidden"></span>
-              <strong id="healthProgPhase" style="font-size:13px;">巡检进度</strong>
-              <span id="healthProgAccount" class="muted cell-ellipsis" style="font-size:12px;max-width:340px;"></span>
-            </div>
-            <div class="btn-row" style="gap:8px;align-items:center;">
-              <span id="healthProgCounter" class="pill pill-info pill-xs">0 / 0</span>
-              <button id="healthProgToggleLogBtn" class="btn btn-ghost btn-sm" type="button">收起日志</button>
-            </div>
-          </div>
-          <div class="progress-track">
-            <div id="healthProgBar" class="progress-fill" style="width:0%;"></div>
-          </div>
-          <pre id="healthLiveLogBox" class="live-log-box"></pre>
+        <div class="sub-tabs" id="protectionSubTabs">
+          <button type="button" class="sub-tab-btn active" data-psub="overview">态势与隔离池</button>
+          <button type="button" class="sub-tab-btn" data-psub="policy">风控策略配置</button>
+          <button type="button" class="sub-tab-btn" data-psub="events">风控事件流</button>
         </div>
 
-        <!-- Always-visible Inspection & 529 Guard Events History -->
-        <div id="healthEventsCard" class="events-history-card">
-          <div class="events-history-head">
-            <div class="filter-pills" id="eventsHistoryTabs">
-              <button type="button" class="filter-pill active" data-evtab="health">健康巡检记录 <span id="evCntHealth">0</span></button>
-              <button type="button" class="filter-pill" data-evtab="guard">529 降权记录 <span id="evCntGuard">0</span></button>
-            </div>
-            <button id="eventsHistoryToggleBtn" class="btn btn-ghost btn-sm" type="button">展开记录</button>
+        <!-- Sub-view 1: Overview & Quarantine Queue -->
+        <div class="prot-subpanel" data-psubpanel="overview">
+          <div class="defense-section">
+            <div id="protectionDefensesGrid" class="defense-grid"></div>
+            <div id="protectionDefenseActions" class="defense-actions-bar"></div>
           </div>
-          <div id="eventsHistoryBody" class="events-history-body hidden"></div>
+
+          <div class="scheduler-deck-3">
+            <div class="deck-card">
+              <div class="deck-card-head">
+                <label class="toggle-wrap" for="protQuotaToggle">
+                  <input id="protQuotaToggle" type="checkbox" class="toggle-input">
+                  <span class="toggle-track"><span class="toggle-thumb"></span></span>
+                  <strong class="guard-title">轻量额度守护</strong>
+                </label>
+                <span id="protQuotaBadge" class="pill pill-muted">已暂停</span>
+              </div>
+              <p id="protQuotaSummary" class="deck-summary">独立拉取 wham/usage，零模型消耗。</p>
+              <div class="btn-row deck-actions">
+                <button id="protSyncQuotaBtn" class="btn btn-primary btn-sm" type="button">立即同步额度</button>
+              </div>
+            </div>
+
+            <div class="deck-card">
+              <div class="deck-card-head">
+                <label class="toggle-wrap" for="prot529Toggle">
+                  <input id="prot529Toggle" type="checkbox" class="toggle-input">
+                  <span class="toggle-track"><span class="toggle-thumb"></span></span>
+                  <strong class="guard-title">529 过载守护</strong>
+                </label>
+                <span id="prot529Badge" class="pill pill-muted">已暂停</span>
+              </div>
+              <p id="prot529Summary" class="deck-summary">滑动窗口统计 529，阶梯降权并联动静置。</p>
+              <div class="btn-row deck-actions">
+                <button id="protScan529Btn" class="btn btn-secondary btn-sm" type="button">立即扫描</button>
+                <button id="protReset529Btn" class="btn btn-ghost btn-sm" type="button">重置计数</button>
+              </div>
+              <div id="protLogsDisabledHint" class="alert alert-warn hidden" style="margin:8px 0 0;padding:7px 10px;font-size:11px;">
+                <span>CPA 未开启 <code>logging-to-file: true</code>，当前仅靠凭据状态兜底识别 529。</span>
+              </div>
+            </div>
+
+            <div class="deck-card">
+              <div class="deck-card-head">
+                <label class="toggle-wrap" for="protHealthToggle">
+                  <input id="protHealthToggle" type="checkbox" class="toggle-input">
+                  <span class="toggle-track"><span class="toggle-thumb"></span></span>
+                  <strong class="guard-title">深度降智巡检</strong>
+                </label>
+                <span id="protHealthBadge" class="pill pill-muted">手动模式</span>
+              </div>
+              <p id="protHealthSummary" class="deck-summary">音频探针 + 内置糖果 1+2 复核。</p>
+              <div class="btn-row deck-actions">
+                <button id="protInspectFullBtn" class="btn btn-primary btn-sm" type="button">全面巡检</button>
+                <button id="protInspectAudioBtn" class="btn btn-secondary btn-sm" type="button">仅测音频</button>
+              </div>
+            </div>
+          </div>
+
+          <div id="healthLiveProgressPanel" class="live-progress-card hidden">
+            <div class="live-progress-head">
+              <div class="btn-row" style="gap:8px;align-items:center;">
+                <span id="healthProgSpinner" class="spinner-sm hidden"></span>
+                <strong id="healthProgPhase" style="font-size:13px;">巡检进度</strong>
+                <span id="healthProgAccount" class="muted cell-ellipsis" style="font-size:12px;max-width:340px;"></span>
+              </div>
+              <div class="btn-row" style="gap:8px;align-items:center;">
+                <span id="healthProgCounter" class="pill pill-info pill-xs">0 / 0</span>
+                <button id="healthProgToggleLogBtn" class="btn btn-ghost btn-sm" type="button">收起日志</button>
+              </div>
+            </div>
+            <div class="progress-track">
+              <div id="healthProgBar" class="progress-fill" style="width:0%;"></div>
+            </div>
+            <pre id="healthLiveLogBox" class="live-log-box"></pre>
+          </div>
+
+          <div id="quarantineQueueCard" class="quarantine-card">
+            <div class="quarantine-card-head">
+              <div class="btn-row" style="gap:8px;align-items:center;">
+                <strong>隔离与休眠队列</strong>
+                <span id="quarantineCountBadge" class="pill pill-purple pill-xs">0</span>
+              </div>
+              <button id="quarantineReleaseAllBtn" class="btn btn-secondary btn-sm hidden" type="button">全部提前放行</button>
+            </div>
+            <div id="quarantineQueueBody" class="quarantine-list"></div>
+          </div>
+        </div>
+
+        <!-- Sub-view 2: Flat Policy Configuration & Presets -->
+        <div class="prot-subpanel hidden" data-psubpanel="policy">
+          <div class="preset-section">
+            <div class="btn-row" style="justify-content:space-between;align-items:center;margin-bottom:8px;">
+              <strong style="font-size:13px;">一键防封预设（保留锁定账号与通知配置）</strong>
+              <span id="protPresetCustomBadge" class="pill pill-info pill-xs hidden">当前：自定义参数</span>
+            </div>
+            <div class="preset-grid" id="protPresetGrid">
+              <button type="button" class="preset-card" data-preset="conservative">
+                <div class="preset-head"><strong>保守防封</strong><span class="pill pill-ok pill-xs">最稳妥</span></div>
+                <span class="muted">10m 额度守护 · 新号75% / 老号90% · 3次529静置48h · 4h低频深检</span>
+              </button>
+              <button type="button" class="preset-card" data-preset="balanced">
+                <div class="preset-head"><strong>均衡日常</strong><span class="pill pill-info pill-xs">推荐</span></div>
+                <span class="muted">15m 额度守护 · 新号80% / 老号95% · 4阶529梯队 · 静置48h</span>
+              </button>
+              <button type="button" class="preset-card" data-preset="throughput">
+                <div class="preset-head"><strong>高吞吐</strong><span class="pill pill-warn pill-xs">激进</span></div>
+                <span class="muted">20m 额度守护 · 新号90% / 老号98% · 6次529静置24h · 低耗音频模式</span>
+              </button>
+            </div>
+          </div>
+
+          <form id="protectionPolicyForm" class="policy-form">
+            <div class="policy-grid">
+              <div class="policy-card">
+                <div class="policy-card-head">
+                  <strong>1. 额度软刹车（wham/usage）</strong>
+                  <label class="toggle-wrap" for="ppQuotaEnabled">
+                    <input id="ppQuotaEnabled" type="checkbox" class="toggle-input">
+                    <span class="toggle-track"><span class="toggle-thumb"></span></span>
+                  </label>
+                </div>
+                <div class="form-grid-2">
+                  <label><span>独立轮询间隔（分钟）</span><input id="ppQuotaInterval" type="number" min="5" max="360"></label>
+                  <label><span>新/老号分界天数</span><input id="ppNewDays" type="number" min="1" max="365"></label>
+                  <label><span>新号周额度刹车（%）</span><input id="ppNewWeekly" type="number" min="10" max="100"></label>
+                  <label><span>老号周额度刹车（%）</span><input id="ppOldWeekly" type="number" min="10" max="100"></label>
+                  <label><span>5h 窗口刹车（%）</span><input id="ppFiveHour" type="number" min="10" max="100"></label>
+                </div>
+              </div>
+
+              <div class="policy-card">
+                <div class="policy-card-head">
+                  <strong>2. 529 过载阶梯与静置触发</strong>
+                  <label class="toggle-wrap" for="pp529Enabled">
+                    <input id="pp529Enabled" type="checkbox" class="toggle-input">
+                    <span class="toggle-track"><span class="toggle-thumb"></span></span>
+                  </label>
+                </div>
+                <div class="form-grid-2">
+                  <label><span>日志扫描间隔（秒）</span><input id="pp529Poll" type="number" min="5" max="300"></label>
+                  <label><span>滑动窗口（分钟）</span><input id="pp529Window" type="number" min="5" max="1440"></label>
+                  <label><span>去重间隔（秒）</span><input id="pp529Dedup" type="number" min="1" max="300"></label>
+                  <label><span>触发静置阈值（0=关闭）</span><input id="pp529CooldownHits" type="number" min="0" max="50"></label>
+                </div>
+                <div class="tier-editor-head">
+                  <span class="muted" style="font-size:12px;">命中阶梯表</span>
+                  <button type="button" class="btn btn-ghost btn-sm" id="protAddTierBtn">+ 新增阶梯</button>
+                </div>
+                <table class="tier-editor-table">
+                  <thead><tr><th>最小命中</th><th>Priority</th><th>Weight</th><th style="width:64px;"></th></tr></thead>
+                  <tbody id="protTierRows"></tbody>
+                </table>
+              </div>
+
+              <div class="policy-card">
+                <div class="policy-card-head">
+                  <strong>3. 静置隔离池与统一路由仲裁</strong>
+                  <label class="toggle-wrap" for="ppCooldownEnabled">
+                    <input id="ppCooldownEnabled" type="checkbox" class="toggle-input">
+                    <span class="toggle-track"><span class="toggle-thumb"></span></span>
+                  </label>
+                </div>
+                <div class="form-grid-2">
+                  <label><span>默认静置时长（小时）</span><input id="ppCooldownHours" type="number" min="1" max="720"></label>
+                  <label class="inline-check" style="margin-top:20px;"><input id="ppCooldownSkip" type="checkbox"><span>静置期间跳过巡检唤醒</span></label>
+                  <label class="inline-check"><input id="ppAdjustPrio" type="checkbox"><span>允许自动写入 CPA 优先级</span></label>
+                  <label class="inline-check"><input id="ppSyncWeight" type="checkbox"><span>同步调整 Weight</span></label>
+                  <label><span>正常 Priority</span><input id="ppNormPrio" type="number" min="-1000" max="100000"></label>
+                  <label><span>正常 Weight</span><input id="ppNormWeight" type="number" min="0" max="1000000"></label>
+                  <label><span>降权/休眠 Priority</span><input id="ppDegPrio" type="number" min="-1000" max="100000"></label>
+                  <label><span>降权/休眠 Weight</span><input id="ppDegWeight" type="number" min="0" max="1000000"></label>
+                </div>
+                <div class="alert alert-warn" style="margin:12px 0 0;padding:8px 10px;">
+                  <label class="inline-check" style="margin:0;">
+                    <input id="ppClearAffinity" type="checkbox">
+                    <span style="font-size:12px;"><strong>高危：</strong>降权时强清粘性会话（易致半截对话跨号连坐，推荐保持关闭）</span>
+                  </label>
+                </div>
+              </div>
+
+              <div class="policy-card">
+                <div class="policy-card-head">
+                  <strong>4. 深度降智巡检与告警通知</strong>
+                  <label class="toggle-wrap" for="ppHealthEnabled">
+                    <input id="ppHealthEnabled" type="checkbox" class="toggle-input">
+                    <span class="toggle-track"><span class="toggle-thumb"></span></span>
+                  </label>
+                </div>
+                <div class="form-grid-2">
+                  <label><span>定时巡检间隔（分钟）</span><input id="ppHealthInterval" type="number" min="10" max="1440"></label>
+                  <label><span>探测模型</span><input id="ppHealthModel" type="text"></label>
+                  <label><span>推理强度</span>
+                    <select id="ppHealthEffort">
+                      <option value="none">none</option><option value="low">low</option><option value="medium">medium</option>
+                      <option value="high">high</option><option value="xhigh">xhigh</option><option value="max">max</option>
+                    </select>
+                  </label>
+                  <label><span>探测并发数</span><input id="ppHealthConc" type="number" min="1" max="10"></label>
+                  <label><span>糖果恢复等待（秒）</span><input id="ppHealthDelay" type="number" min="0" max="1800"></label>
+                  <div style="display:flex;flex-direction:column;gap:6px;justify-content:center;">
+                    <label class="inline-check"><input id="ppHealthAudio" type="checkbox"><span>启用音频探针</span></label>
+                    <label class="inline-check"><input id="ppHealthCandy" type="checkbox"><span>启用糖果 1+2</span></label>
+                    <label class="inline-check"><input id="ppHealthSkipFree" type="checkbox"><span>跳过 Free 账号</span></label>
+                  </div>
+                </div>
+                <div class="form-grid-2" style="margin-top:8px;">
+                  <label><span>包含匹配（每行一条）</span><textarea id="ppHealthInclude" rows="2" placeholder="留空表示全部"></textarea></label>
+                  <label><span>排除匹配（每行一条）</span><textarea id="ppHealthExclude" rows="2" placeholder="*free*"></textarea></label>
+                </div>
+                <div class="settings-section-label" style="margin-top:12px;">告警通道（ntfy / Bark）</div>
+                <div class="form-grid-2">
+                  <label><span>ntfy Server</span><input id="ppNtfyServer" type="url" placeholder="https://ntfy.sh"></label>
+                  <label><span>ntfy Topic</span><input id="ppNtfyTopic" type="text" placeholder="留空则不推送"></label>
+                  <label><span>ntfy 用户名</span><input id="ppNtfyUser" type="text"></label>
+                  <label><span>ntfy 密码/令牌</span><input id="ppNtfyPass" type="password" autocomplete="off"></label>
+                </div>
+                <div class="inline-pair" style="margin-top:8px;">
+                  <input id="ppBarkUrl" type="url" placeholder="Bark URL（可选，如 https://api.day.app/KEY）" style="flex:1;">
+                  <button type="button" class="btn btn-secondary btn-sm" id="protTestNotifBtn">发送测试通知</button>
+                </div>
+              </div>
+            </div>
+
+            <div id="protPolicySaveBar" class="sticky-save-bar hidden">
+              <span class="muted" style="font-size:13px;">你有未保存的风控策略修改</span>
+              <div class="btn-row">
+                <button type="button" class="btn btn-ghost btn-sm" id="protPolicyDiscardBtn">放弃修改</button>
+                <button type="submit" class="btn btn-primary btn-sm" id="protPolicySaveBtn">保存全部风控策略</button>
+              </div>
+            </div>
+          </form>
+        </div>
+
+        <!-- Sub-view 3: Unified Event Timeline -->
+        <div class="prot-subpanel hidden" data-psubpanel="events">
+          <div class="accounts-toolbar">
+            <div class="filter-pills" id="protEventCatPills">
+              <button type="button" class="filter-pill active" data-ecat="all">全部</button>
+              <button type="button" class="filter-pill" data-ecat="quota">额度刹车</button>
+              <button type="button" class="filter-pill" data-ecat="cooldown">静置隔离</button>
+              <button type="button" class="filter-pill" data-ecat="overload_529">529 降权</button>
+              <button type="button" class="filter-pill" data-ecat="health">降智巡检</button>
+              <button type="button" class="filter-pill" data-ecat="routing">路由调权</button>
+              <button type="button" class="filter-pill" data-ecat="audit">体检与通知</button>
+            </div>
+            <div class="toolbar-right">
+              <input id="protEventSearchInput" type="search" class="search-input" placeholder="筛选账号 / 关键词…">
+            </div>
+          </div>
+          <div class="events-history-card">
+            <div id="protEventsList" class="events-history-body"></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Tab 3: Standalone Native Codex Eval Workbench -->
+      <section id="tab-eval" class="tab-panel">
+        <div class="panel-header" style="margin-bottom:14px;">
+          <div>
+            <h2>降智评测工作台</h2>
+            <p class="muted">内置糖果推理评测、<code>input_audio</code> 探针、画鹈鹕测试与 SIWC 状态查询（零外部插件依赖）。</p>
+          </div>
+          <div class="btn-row">
+            <button id="candyRefreshBtn" class="btn btn-secondary btn-sm" type="button">刷新结果</button>
+          </div>
         </div>
 
         <!-- Unified Evaluation & Health Workbench -->
@@ -613,6 +817,10 @@
             <label>
               <span>CPA Management Key（留空则保持不变）</span>
               <input id="cfgCpaKey" type="password" placeholder="已设置或输入新 Management Key" autocomplete="off">
+            </label>
+            <label>
+              <span>CPA 配置文件路径（可选，用于安全体检直写加固）</span>
+              <input id="cfgCpaConfigPath" type="text" placeholder="/home/ubuntu/cliproxyapi/config.yaml">
             </label>
             <label>
               <span>默认模拟系统指纹</span>

@@ -15,29 +15,36 @@ from typing import Any, Callable
 
 from .browser_adapter import check_environment
 from .cpa_client import CPAClient, CPAClientError, diff_new_credential
-from .identity import generate_pinned_identity, summarize_identity
-from .inspection_engine import (
-    HealthEngineService,
-    compute_account_age_days,
-    is_account_in_cooldown,
-    is_account_quota_throttled,
+from .cpa_config_editor import (
+    RECOMMENDED_CPA_YAML,
+    apply_cpa_routing_hardening,
+    read_local_cpa_routing,
+    resolve_cpa_config_path,
 )
+from .identity import generate_pinned_identity, summarize_identity
 from .native_eval import NativeEvalService
 from .models import (
     AccountBindRequest,
     AccountRecord,
     BackgroundJobState,
-    HealthEnginePolicyUpdate,
+    CooldownUpdate,
     IdentityCheckResult,
     LoginMode,
     LoginSessionState,
     OsFamily,
-    PriorityGuardPolicyUpdate,
+    ProtectionPolicyUpdate,
     ProxyScoreResult,
+    QuotaGuardUpdate,
+    RoutingPolicyUpdate,
+    SafetyApplyRequest,
     redact_proxy_secrets,
     utc_now_iso,
 )
-from .priority_guard import PriorityGuardService
+from .protection_engine import (
+    ProtectionEngine,
+    is_account_in_cooldown,
+    is_account_quota_throttled,
+)
 from .proxies import compute_proxy_occupancy, normalize_proxy_url_key, probe_proxies_batch
 from .storage import StateStore, make_account_key
 
@@ -76,8 +83,9 @@ class SessionManager:
         cpa_client_factory: Callable[[str, str], CPAClient] | None = None,
         identity_generator: Callable[..., dict[str, Any]] | None = None,
         worker_command: list[str] | None = None,
-        priority_guard: PriorityGuardService | None = None,
-        health_engine: HealthEngineService | None = None,
+        priority_guard: Any | None = None,
+        health_engine: Any | None = None,
+        protection: ProtectionEngine | None = None,
         native_eval: NativeEvalService | None = None,
         enable_prewarm: bool | None = None,
         auto_probe_enabled: bool = True,
@@ -103,9 +111,8 @@ class SessionManager:
         self._standby_ready: bool = False
         self._standby_task: asyncio.Task[None] | None = None
         self._shutting_down: bool = False
-        self.priority_guard = priority_guard or PriorityGuardService(store, self.get_cpa_client)
         self.native_eval = native_eval or NativeEvalService(store, self.get_cpa_client)
-        self.health_engine = health_engine or HealthEngineService(
+        self.protection = protection or ProtectionEngine(
             store,
             self.get_cpa_client,
             native_eval=self.native_eval,
@@ -371,10 +378,9 @@ class SessionManager:
         except Exception as exc:
             cpa_error = str(exc)
 
-        guard_metrics = self.priority_guard.get_account_metrics_map()
-        h_state = self.store.get_health_engine_state()
-        h_policy = h_state.policy
-        health_map = self.health_engine.get_account_health_map(state=h_state)
+        p_state = self.store.get_protection_state()
+        local_created_map = {a.cpa_name: a.created_at for a in local_accounts}
+        verdict_map = self.protection.get_account_verdict_map(cpa_creds, local_created_map, state=p_state)
         now_ts = time.time()
         merged: list[dict[str, Any]] = []
         seen_cpa_names: set[str] = set()
@@ -390,25 +396,18 @@ class SessionManager:
             cpa_proxy_key = normalize_proxy_url_key(cpa_proxy_url)
 
             drift = False
+            matched_proxy = None
             if bound_proxy is not None:
                 expected_key = normalize_proxy_url_key(bound_proxy.build_url(redact=False))
                 drift = expected_key != cpa_proxy_key
             elif cpa_proxy_key and cpa_proxy_key in proxy_by_url_key:
-                # CPA already points to a known Clash proxy even before local binding
                 matched_proxy = proxy_by_url_key[cpa_proxy_key]
-            else:
-                matched_proxy = None
 
             identity_summary = None
             if rec is not None:
                 identity_summary = summarize_identity(self.store.get_identity(rec.account_key))
-            gm = guard_metrics.get(cpa_name, {})
-            hm = health_map.get(cpa_name, {})
+            vm = verdict_map.get(cpa_name, {})
             email_val = cred.get("email") or (rec.email if rec else None)
-            age_days = compute_account_age_days(cred, rec.created_at if rec else None, now_ts)
-            is_new_acct = (age_days is None) or (age_days < h_policy.new_account_days)
-            in_cd = is_account_in_cooldown(hm, now_ts)
-            q_thr = is_account_quota_throttled(hm, now_ts)
 
             merged.append(
                 {
@@ -419,42 +418,45 @@ class SessionManager:
                     "account_id": cred.get("account_id") or (rec.account_id if rec else None),
                     "plan_type": cred.get("plan_type"),
                     "created_at": cred.get("created_at") or (rec.created_at if rec else None),
-                    "age_days": round(age_days, 1) if age_days is not None else None,
-                    "is_new_account": is_new_acct,
+                    "age_days": vm.get("age_days"),
+                    "is_new_account": vm.get("is_new_account", True),
+                    "protection_state": vm.get("protection_state", "healthy"),
+                    "protection_label": vm.get("protection_label", "健康就绪"),
+                    "protection_reason": vm.get("protection_reason", ""),
                     "cpa_status": cred.get("status"),
                     "cpa_status_message": cred.get("status_message"),
                     "cpa_priority": cred.get("priority") if cred.get("priority") is not None else 0,
                     "cpa_weight": cred.get("weight") if cred.get("weight") is not None else 1,
                     "cpa_websockets": cred.get("websockets"),
-                    "hits_529_window": gm.get("hits_window", 0),
-                    "hits_529_24h": gm.get("hits_24h", 0),
-                    "last_529_at": gm.get("last_hit_at"),
-                    "routing_locked": gm.get("locked", False),
-                    "audio_status": hm.get("audio_status"),
-                    "audio_http_status": hm.get("audio_http_status"),
-                    "audio_message": hm.get("audio_message"),
-                    "audio_checked_at": hm.get("audio_checked_at"),
-                    "candy_status": hm.get("candy_status"),
-                    "candy_message": hm.get("candy_message"),
-                    "candy_checked_at": hm.get("candy_checked_at"),
-                    "auth_status": hm.get("auth_status"),
-                    "auth_message": hm.get("auth_message"),
-                    "auth_checked_at": hm.get("auth_checked_at"),
-                    "in_cooldown": in_cd,
-                    "cooldown_until": hm.get("cooldown_until") if in_cd else None,
-                    "cooldown_reason": hm.get("cooldown_reason") if in_cd else None,
-                    "five_hour_used_pct": hm.get("five_hour_used_pct"),
-                    "five_hour_reset_at": hm.get("five_hour_reset_at"),
-                    "weekly_used_pct": hm.get("weekly_used_pct"),
-                    "weekly_reset_at": hm.get("weekly_reset_at"),
-                    "quota_updated_at": hm.get("quota_updated_at"),
-                    "quota_throttled": q_thr,
-                    "quota_throttle_reason": hm.get("quota_throttle_reason") if q_thr else None,
-                    "health_verdict": hm.get("health_verdict", "unknown"),
+                    "hits_529_window": vm.get("hits_529_window", 0),
+                    "hits_529_24h": vm.get("hits_529_24h", 0),
+                    "last_529_at": vm.get("last_529_at"),
+                    "routing_locked": vm.get("routing_locked", False),
+                    "audio_status": vm.get("audio_status"),
+                    "audio_http_status": vm.get("audio_http_status"),
+                    "audio_message": vm.get("audio_message"),
+                    "audio_checked_at": vm.get("audio_checked_at"),
+                    "candy_status": vm.get("candy_status"),
+                    "candy_message": vm.get("candy_message"),
+                    "candy_checked_at": vm.get("candy_checked_at"),
+                    "auth_status": vm.get("auth_status"),
+                    "auth_message": vm.get("auth_message"),
+                    "auth_checked_at": vm.get("auth_checked_at"),
+                    "in_cooldown": vm.get("in_cooldown", False),
+                    "cooldown_until": vm.get("cooldown_until"),
+                    "cooldown_reason": vm.get("cooldown_reason"),
+                    "five_hour_used_pct": vm.get("five_hour_used_pct"),
+                    "five_hour_reset_at": vm.get("five_hour_reset_at"),
+                    "weekly_used_pct": vm.get("weekly_used_pct"),
+                    "weekly_reset_at": vm.get("weekly_reset_at"),
+                    "quota_updated_at": vm.get("quota_updated_at"),
+                    "quota_throttled": vm.get("quota_throttled", False),
+                    "quota_throttle_reason": vm.get("quota_throttle_reason"),
+                    "health_verdict": vm.get("health_verdict", "unknown"),
                     "disabled": cred.get("disabled", False),
                     "unavailable": cred.get("unavailable", False),
                     "requires_sign_in": bool(
-                        cred.get("requires_sign_in", False) or hm.get("auth_status") == "requires_sign_in"
+                        cred.get("requires_sign_in", False) or vm.get("auth_status") == "requires_sign_in"
                     ),
                     "access_token_expires_at": cred.get("access_token_expires_at"),
                     "last_refresh": cred.get("last_refresh"),
@@ -472,19 +474,6 @@ class SessionManager:
                     "last_login_at": rec.last_login_at if rec else None,
                     "last_identity_check": rec.last_identity_check.model_dump(mode="json") if (rec and rec.last_identity_check) else None,
                     "missing_in_cpa": False,
-                    "created_at": None,
-                    "age_days": None,
-                    "is_new_account": False,
-                    "in_cooldown": False,
-                    "cooldown_until": None,
-                    "cooldown_reason": None,
-                    "five_hour_used_pct": None,
-                    "five_hour_reset_at": None,
-                    "weekly_used_pct": None,
-                    "weekly_reset_at": None,
-                    "quota_updated_at": None,
-                    "quota_throttled": False,
-                    "quota_throttle_reason": None,
                 }
             )
 
@@ -496,8 +485,9 @@ class SessionManager:
                     auto_pruned_count += 1
                     continue
             bound_proxy = proxy_by_id.get(rec.proxy_id) if rec.proxy_id else None
-            gm = guard_metrics.get(rec.cpa_name, {})
-            hm = health_map.get(rec.cpa_name, {})
+            prec = p_state.accounts.get(rec.cpa_name)
+            in_cd = is_account_in_cooldown(prec, now_ts)
+            q_thr = is_account_quota_throttled(prec, now_ts)
             merged.append(
                 {
                     "cpa_name": rec.cpa_name,
@@ -506,23 +496,26 @@ class SessionManager:
                     "has_vault": bool(rec.email and rec.email.strip().lower() in vault_emails),
                     "account_id": rec.account_id,
                     "plan_type": None,
+                    "protection_state": "cooldown" if in_cd else ("quota_brake" if q_thr else "disabled"),
+                    "protection_label": "静置隔离" if in_cd else ("额度休眠" if q_thr else "已移除"),
+                    "protection_reason": "CPA 中已移除凭证",
                     "cpa_status": "missing_in_cpa" if not cpa_error else "unknown",
                     "cpa_status_message": None,
                     "cpa_priority": 0,
                     "cpa_weight": 1,
                     "cpa_websockets": None,
-                    "hits_529_window": gm.get("hits_window", 0),
-                    "hits_529_24h": gm.get("hits_24h", 0),
-                    "last_529_at": gm.get("last_hit_at"),
-                    "routing_locked": gm.get("locked", False),
-                    "audio_status": hm.get("audio_status"),
-                    "audio_http_status": hm.get("audio_http_status"),
-                    "audio_message": hm.get("audio_message"),
-                    "audio_checked_at": hm.get("audio_checked_at"),
-                    "candy_status": hm.get("candy_status"),
-                    "candy_message": hm.get("candy_message"),
-                    "candy_checked_at": hm.get("candy_checked_at"),
-                    "health_verdict": hm.get("health_verdict", "unknown"),
+                    "hits_529_window": 0,
+                    "hits_529_24h": 0,
+                    "last_529_at": prec.last_529_at if prec else None,
+                    "routing_locked": rec.cpa_name in set(p_state.policy.routing.locked_accounts),
+                    "audio_status": prec.audio_status if prec else None,
+                    "audio_http_status": prec.audio_http_status if prec else None,
+                    "audio_message": prec.audio_message if prec else None,
+                    "audio_checked_at": prec.audio_checked_at if prec else None,
+                    "candy_status": prec.candy_status if prec else None,
+                    "candy_message": prec.candy_message if prec else None,
+                    "candy_checked_at": prec.candy_checked_at if prec else None,
+                    "health_verdict": prec.health_verdict if prec else "unknown",
                     "disabled": False,
                     "unavailable": False,
                     "requires_sign_in": False,
@@ -541,16 +534,16 @@ class SessionManager:
                     "created_at": rec.created_at,
                     "age_days": None,
                     "is_new_account": False,
-                    "in_cooldown": is_account_in_cooldown(hm, now_ts),
-                    "cooldown_until": hm.get("cooldown_until") if is_account_in_cooldown(hm, now_ts) else None,
-                    "cooldown_reason": hm.get("cooldown_reason") if is_account_in_cooldown(hm, now_ts) else None,
-                    "five_hour_used_pct": hm.get("five_hour_used_pct"),
-                    "five_hour_reset_at": hm.get("five_hour_reset_at"),
-                    "weekly_used_pct": hm.get("weekly_used_pct"),
-                    "weekly_reset_at": hm.get("weekly_reset_at"),
-                    "quota_updated_at": hm.get("quota_updated_at"),
-                    "quota_throttled": is_account_quota_throttled(hm, now_ts),
-                    "quota_throttle_reason": hm.get("quota_throttle_reason") if is_account_quota_throttled(hm, now_ts) else None,
+                    "in_cooldown": in_cd,
+                    "cooldown_until": prec.cooldown_until if (prec and in_cd) else None,
+                    "cooldown_reason": prec.cooldown_reason if (prec and in_cd) else None,
+                    "five_hour_used_pct": prec.five_hour_used_pct if prec else None,
+                    "five_hour_reset_at": prec.five_hour_reset_at if prec else None,
+                    "weekly_used_pct": prec.weekly_used_pct if prec else None,
+                    "weekly_reset_at": prec.weekly_reset_at if prec else None,
+                    "quota_updated_at": prec.quota_updated_at if prec else None,
+                    "quota_throttled": q_thr,
+                    "quota_throttle_reason": prec.quota_throttle_reason if (prec and q_thr) else None,
                 }
             )
 
@@ -713,12 +706,15 @@ class SessionManager:
             "errors": errors,
         }
 
-    async def get_anti_ban_safety_audit(self) -> dict[str, Any]:
-        """Audit local Cockpit & live CPA routing settings against OpenAI anti-ban risks."""
-        pg = self.store.get_priority_guard_state().policy
-        he = self.store.get_health_engine_state().policy
+    async def get_safety_audit(self) -> dict[str, Any]:
+        """Audit local Cockpit & CPA routing settings across the 4 anti-ban defenses."""
+        cfg = self.store.get_config()
+        pol = self.store.get_protection_state().policy
         cpa = self.get_cpa_client()
+        cpa_config_file = resolve_cpa_config_path(cfg.cpa_config_path)
         cpa_routing = await cpa.get_routing_safety_config()
+        if not cpa_routing.get("available") and cpa_config_file.get("exists") and cpa_config_file.get("resolved_path"):
+            cpa_routing = read_local_cpa_routing(Path(cpa_config_file["resolved_path"]))
 
         ws_missing_count = 0
         try:
@@ -728,7 +724,7 @@ class SessionManager:
             ws_missing_count = 0
 
         issues: list[dict[str, Any]] = []
-        if pg.clear_affinity_on_degrade or he.clear_affinity_on_degrade:
+        if pol.routing.clear_affinity_on_degrade:
             issues.append(
                 {
                     "code": "clear_affinity_enabled",
@@ -748,77 +744,165 @@ class SessionManager:
                     "detail": "原生 Codex 客户端走持久化 Responses WebSocket，建议一键全池补齐 websockets: true。",
                 }
             )
+        if not pol.quota_guard.enabled:
+            issues.append(
+                {
+                    "code": "quota_guard_off",
+                    "severity": "warn",
+                    "auto_fixable": True,
+                    "title": "轻量额度软刹车守护未开启",
+                    "detail": "建议开启独立额度轮询（如每 15 分钟），新号 80% / 老号 95% 自动软刹车。",
+                }
+            )
+        if not pol.cooldown.enabled:
+            issues.append(
+                {
+                    "code": "cooldown_off",
+                    "severity": "warn",
+                    "auto_fixable": True,
+                    "title": "48h 静置隔离池未开启",
+                    "detail": "建议开启静置隔离并跳过冷却号探测，避免反复唤醒已限流账号。",
+                }
+            )
+
+        rebind_on = str(cpa_routing.get("session_affinity_rebind_on") or "").strip().lower()
+        strategy = str(cpa_routing.get("strategy") or "").strip().lower()
+        affinity_on = cpa_routing.get("session_affinity")
         if cpa_routing.get("available"):
-            rebind_on = str(cpa_routing.get("session_affinity_rebind_on") or "").strip().lower()
             if rebind_on and rebind_on != "never":
                 issues.append(
                     {
                         "code": "cpa_rebind_not_never",
                         "severity": "high",
-                        "auto_fixable": False,
+                        "auto_fixable": bool(cpa_config_file.get("exists") and cpa_config_file.get("writable")),
                         "title": f"CPA session-affinity-rebind-on 当前为 {rebind_on}",
-                        "detail": "建议在 CPA config.yaml 改为 \"never\"（并把 TTL 拉长到 24h），杜绝半截对话跨号接力。",
+                        "detail": "建议改为 \"never\"（并把 TTL 拉长到 24h），杜绝半截对话跨号接力。",
                     }
                 )
-            if cpa_routing.get("session_affinity") is False:
+            if affinity_on is False:
                 issues.append(
                     {
                         "code": "cpa_affinity_off",
                         "severity": "high",
-                        "auto_fixable": False,
+                        "auto_fixable": bool(cpa_config_file.get("exists") and cpa_config_file.get("writable")),
                         "title": "CPA session-affinity 未开启",
-                        "detail": "建议在 CPA config.yaml 开启 session-affinity: true 与 session-affinity-subagents: true。",
+                        "detail": "建议开启 session-affinity: true 与 session-affinity-subagents: true。",
                     }
                 )
-            if str(cpa_routing.get("strategy") or "").strip().lower() == "fill-first":
+            if strategy == "fill-first":
                 issues.append(
                     {
                         "code": "cpa_fill_first",
                         "severity": "warn",
-                        "auto_fixable": False,
+                        "auto_fixable": bool(cpa_config_file.get("exists") and cpa_config_file.get("writable")),
                         "title": "CPA 路由策略为 fill-first（易把单号短时间刷爆）",
                         "detail": "建议改为 round-robin 均匀分散流量。",
                     }
                 )
 
-        recommended_yaml = (
-            "routing:\n"
-            '  strategy: "round-robin"\n'
-            "  session-affinity: true\n"
-            '  session-affinity-ttl: "24h"\n'
-            "  session-affinity-subagents: true\n"
-            '  session-affinity-rebind-on: "never"'
+        # Build structured 4-defense cards
+        d1_status = "ok" if (pol.quota_guard.enabled and strategy != "fill-first") else ("warn" if strategy != "fill-first" else "warn")
+        d1_summary = (
+            f"新号 {pol.quota_guard.new_account_weekly_limit_pct}% / 老号 {pol.quota_guard.old_account_weekly_limit_pct}%"
+            if pol.quota_guard.enabled
+            else "额度软刹车未启用"
         )
+        d2_status = "ok" if (pol.cooldown.enabled and pol.cooldown.skip_probes_in_cooldown) else "warn"
+        d2_summary = (
+            f"降智或 {pol.overload_529.cooldown_on_hits} 次 529 → 静置 {pol.cooldown.hours}h"
+            if pol.cooldown.enabled
+            else "静置隔离未启用"
+        )
+        d3_status = "ok" if ws_missing_count == 0 else "warn"
+        d3_summary = "全池已开启 websockets: true" if ws_missing_count == 0 else f"{ws_missing_count} 个账号未开启 WebSockets"
+        linkage_bad = pol.routing.clear_affinity_on_degrade or (cpa_routing.get("available") and (rebind_on and rebind_on != "never" or affinity_on is False))
+        d4_status = "danger" if linkage_bad else ("ok" if cpa_routing.get("available") else "warn")
+        if pol.routing.clear_affinity_on_degrade:
+            d4_summary = "降权会强清粘性会话"
+        elif cpa_routing.get("available") and rebind_on and rebind_on != "never":
+            d4_summary = f"CPA rebind-on={rebind_on}"
+        elif cpa_routing.get("available"):
+            d4_summary = f"rebind-on={rebind_on or '未显式设置'} · TTL={cpa_routing.get('session_affinity_ttl') or '-'}"
+        else:
+            d4_summary = "本机安全，未读取到 CPA config"
+
+        defenses = [
+            {
+                "id": "anti_burst",
+                "title": "防刷量限额",
+                "status": d1_status,
+                "summary": d1_summary,
+                "detail": "独立 wham/usage 水位软刹车 + 均匀轮询，防止单号短时间打满触发降智。",
+            },
+            {
+                "id": "anti_wakeup",
+                "title": "防静置唤醒",
+                "status": d2_status,
+                "summary": d2_summary,
+                "detail": "静置期内自动跳过定时巡检与 529 误恢复，让限流号彻底降温。",
+            },
+            {
+                "id": "anti_tls",
+                "title": "防指纹暴露",
+                "status": d3_status,
+                "summary": d3_summary,
+                "detail": "全池统一开启持久化 WebSockets，与原生 Codex 客户端传输特征对齐。",
+            },
+            {
+                "id": "anti_linkage",
+                "title": "防跨号连坐",
+                "status": d4_status,
+                "summary": d4_summary,
+                "detail": "禁止半截对话跨号接力（clear_affinity=off + rebind-on=\"never\" + TTL 24h）。",
+            },
+        ]
+
         return {
             "ok": len(issues) == 0,
             "auto_fixable_count": sum(1 for i in issues if i.get("auto_fixable")),
             "ws_missing_count": ws_missing_count,
             "cpa_routing": cpa_routing,
+            "cpa_config_file": cpa_config_file,
+            "defenses": defenses,
             "issues": issues,
-            "recommended_cpa_yaml": recommended_yaml,
+            "recommended_cpa_yaml": RECOMMENDED_CPA_YAML,
         }
 
-    async def apply_anti_ban_recommended_defaults(self) -> dict[str, Any]:
-        """One-click harden local anti-ban policies and batch-enable websockets."""
-        await self.priority_guard.update_policy(
-            PriorityGuardPolicyUpdate(clear_affinity_on_degrade=False)
-        )
-        await self.health_engine.update_policy(
-            HealthEnginePolicyUpdate(
-                clear_affinity_on_degrade=False,
-                cooldown_enabled=True,
-                quota_brake_enabled=True,
+    async def apply_safety_hardening(self, req: SafetyApplyRequest) -> dict[str, Any]:
+        """Harden local Cockpit policies, batch-enable websockets, and optionally write CPA config.yaml."""
+        if req.harden_cockpit:
+            await self.protection.update_policy(
+                ProtectionPolicyUpdate(
+                    routing=RoutingPolicyUpdate(clear_affinity_on_degrade=False),
+                    cooldown=CooldownUpdate(enabled=True, skip_probes_in_cooldown=True),
+                    quota_guard=QuotaGuardUpdate(enabled=True),
+                )
             )
-        )
         ws_res: dict[str, Any] = {"total": 0, "already_enabled": 0, "updated": 0, "updated_names": [], "errors": []}
-        try:
-            ws_res = await self.enable_websockets_batch()
-        except Exception as exc:
-            ws_res["errors"] = [str(exc)]
+        if req.enable_websockets:
+            try:
+                ws_res = await self.enable_websockets_batch()
+            except Exception as exc:
+                ws_res["errors"] = [str(exc)]
+
+        cpa_write_res: dict[str, Any] | None = None
+        if req.write_cpa_config:
+            cfg = self.store.get_config()
+            target_info = resolve_cpa_config_path(req.cpa_config_path or cfg.cpa_config_path)
+            path_to_write = target_info.get("resolved_path") or (req.cpa_config_path or cfg.cpa_config_path or "")
+            cpa_write_res = apply_cpa_routing_hardening(str(path_to_write))
+            await self.protection.save_audit_event(
+                f"已备份并加固 CPA 配置：{cpa_write_res['path']}（变更键: {', '.join(cpa_write_res['changed_keys']) or '无'}）",
+                kind="cpa_config_write",
+            )
+            if req.cpa_config_path and req.cpa_config_path.strip():
+                await self.store.save_config(cfg.model_copy(update={"cpa_config_path": req.cpa_config_path.strip()}))
+
         return {
             "applied": True,
             "websockets": ws_res,
-            "audit": await self.get_anti_ban_safety_audit(),
+            "cpa_config_write": cpa_write_res,
+            "audit": await self.get_safety_audit(),
         }
 
     @staticmethod
@@ -1477,7 +1561,7 @@ class SessionManager:
                     # Guarantee CPA credential has exact proxy_url persisted
                     await cpa.patch_credential_proxy(target_name, rt.proxy_url)
                     await self.store.record_proxy_binding(rt.state.proxy_id, (cred or {}).get("email") or target_name)
-                    await self.health_engine.set_account_auth_status(target_name, "ok", "定向续登完成")
+                    await self.protection.set_account_auth_status(target_name, "ok", "定向续登完成")
                     rt.state.result_account_key = final_key
                     rt.state.result_cpa_name = target_name
                     rt.state.status = "done"
@@ -1583,7 +1667,7 @@ class SessionManager:
             )
             await self.store.save_account(updated)
             await self.store.record_proxy_binding(rt.state.proxy_id, updated.email or updated.cpa_name)
-            await self.health_engine.set_account_auth_status(updated.cpa_name, "ok", "重新登录完成")
+            await self.protection.set_account_auth_status(updated.cpa_name, "ok", "重新登录完成")
             await cpa.patch_credential_proxy(updated.cpa_name, rt.proxy_url)
             rt.state.result_account_key = updated.account_key
             rt.state.result_cpa_name = updated.cpa_name
@@ -1603,7 +1687,7 @@ class SessionManager:
             )
             await self.store.promote_staging(session_id, updated, overwrite=True)
             await self.store.record_proxy_binding(rt.state.proxy_id, updated.email or updated.cpa_name)
-            await self.health_engine.set_account_auth_status(updated.cpa_name, "ok", "重新登录完成")
+            await self.protection.set_account_auth_status(updated.cpa_name, "ok", "重新登录完成")
             await cpa.patch_credential_proxy(updated.cpa_name, rt.proxy_url)
             rt.state.result_account_key = updated.account_key
             rt.state.result_cpa_name = updated.cpa_name

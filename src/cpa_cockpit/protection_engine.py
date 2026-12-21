@@ -1,0 +1,1914 @@
+"""Unified anti-ban protection engine with a single deterministic routing arbiter.
+
+Replaces the legacy PriorityGuardService + HealthEngineService dual-engine architecture.
+One state file (protection.json), one arbitration function (compute_account_verdict),
+and three decoupled background schedulers:
+  1. Overload 529 log/status scanner (high frequency, seconds)
+  2. Lightweight quota & auth watcher via wham/usage (medium frequency, minutes, zero LLM tokens)
+  3. Deep health inspection via input_audio probe + built-in candy 1+2 eval (low frequency, hours)
+"""
+
+from __future__ import annotations
+
+import asyncio
+import fnmatch
+import json
+import re
+import time
+from collections import deque
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from typing import Any, Callable
+
+from .audio_probe import probe_credential_audio, probe_credential_auth
+from .cpa_client import CPAClient
+from .models import (
+    AccountRoutingUpdateRequest,
+    CooldownConfig,
+    HealthProbeConfig,
+    NotificationConfig,
+    Overload529Config,
+    PriorityTier,
+    ProtectionAccountRecord,
+    ProtectionEvent,
+    ProtectionEventCategory,
+    ProtectionPolicy,
+    ProtectionPolicyUpdate,
+    ProtectionPresetName,
+    ProtectionState,
+    ProtectionVerdictState,
+    QuotaGuardConfig,
+    RoutingPolicyConfig,
+    utc_now_iso,
+)
+from .notifications import is_notification_configured, send_notifications
+from .storage import StateStore
+
+MAX_RECENT_EVENTS = 160
+MAX_LIVE_LOGS = 200
+RETENTION_SECONDS = 86400.0
+
+_CAPACITY_PHRASES_RE = re.compile(
+    r"(?:"
+    r"selected\s+model\s+is\s+at\s+capacity"
+    r"|model_is_at_capacity"
+    r"|model\s+is\s+at\s+capacity"
+    r"|server_is_overloaded"
+    r"|server\s+is\s+overloaded"
+    r"|overloaded_error"
+    r")",
+    re.IGNORECASE,
+)
+
+_HTTP_529_RE = re.compile(
+    r"(?:"
+    r"status(?:\s*code)?[\s:=]+529\b"
+    r"|http(?:/\d(?:\.\d)?)?[\s:]+529\b"
+    r"|\bcode[\s:=]+529\b"
+    r"|\b529\b(?=[^\n]*(?:overload|capacity|limit|too\s+many|error|codex|upstream))"
+    r"|(?:overload|capacity|upstream|codex|status|error)[^\n]{0,40}\b529\b"
+    r")",
+    re.IGNORECASE,
+)
+
+VERDICT_LABELS: dict[ProtectionVerdictState, str] = {
+    "disabled": "已停用",
+    "requires_sign_in": "需续登",
+    "locked": "已锁定",
+    "cooldown": "静置隔离",
+    "quota_brake": "额度休眠",
+    "health_degraded": "降智/异常",
+    "overload_529": "529 降权",
+    "healthy": "健康就绪",
+}
+
+PROTECTION_PRESETS: dict[str, dict[str, Any]] = {
+    "conservative": {
+        "id": "conservative",
+        "name": "保守防封",
+        "summary": "低水位早刹车 + 3次529即静置48h + 4h低频深检",
+        "badge": "最稳妥",
+    },
+    "balanced": {
+        "id": "balanced",
+        "name": "均衡日常",
+        "summary": "新号80%/老号95%软刹车 + 4阶529梯队 + 48h静置",
+        "badge": "推荐",
+    },
+    "throughput": {
+        "id": "throughput",
+        "name": "高吞吐",
+        "summary": "放宽至90%/98%水位 + 6次529静置24h + 纯音频低耗巡检",
+        "badge": "激进",
+    },
+}
+
+
+def build_preset_policy(name: str, current: ProtectionPolicy) -> ProtectionPolicy:
+    """Build a preset policy while preserving locked accounts and notification credentials."""
+    key = (name or "").strip().lower()
+    if key not in PROTECTION_PRESETS:
+        raise ValueError(f"Unsupported preset: {name!r}")
+
+    locked = list(current.routing.locked_accounts)
+    notif = current.notifications
+
+    if key == "conservative":
+        return ProtectionPolicy(
+            preset="conservative",
+            routing=RoutingPolicyConfig(
+                adjust_priority=True,
+                sync_weight=True,
+                normal_priority=100,
+                normal_weight=10,
+                degraded_priority=0,
+                degraded_weight=0,
+                clear_affinity_on_degrade=False,
+                locked_accounts=locked,
+            ),
+            quota_guard=QuotaGuardConfig(
+                enabled=True,
+                interval_minutes=10,
+                new_account_days=14,
+                new_account_weekly_limit_pct=75,
+                old_account_weekly_limit_pct=90,
+                five_hour_limit_pct=85,
+            ),
+            overload_529=Overload529Config(
+                enabled=True,
+                poll_interval_sec=15,
+                window_minutes=60,
+                dedup_seconds=10,
+                cooldown_on_hits=3,
+                tiers=[
+                    PriorityTier(min_hits=0, priority=100, weight=10),
+                    PriorityTier(min_hits=1, priority=75, weight=4),
+                    PriorityTier(min_hits=2, priority=40, weight=2),
+                ],
+            ),
+            cooldown=CooldownConfig(enabled=True, hours=48, skip_probes_in_cooldown=True),
+            health_probe=HealthProbeConfig(
+                enabled=True,
+                interval_minutes=240,
+                model=current.health_probe.model,
+                effort=current.health_probe.effort,
+                skip_free=True,
+                enable_audio_probe=True,
+                enable_candy_eval=True,
+                audio_probe_url=current.health_probe.audio_probe_url,
+                audio_probe_concurrency=2,
+                candy_recovery_delay_sec=240,
+                include_patterns=list(current.health_probe.include_patterns),
+                exclude_patterns=list(current.health_probe.exclude_patterns),
+            ),
+            notifications=notif,
+        )
+
+    if key == "throughput":
+        return ProtectionPolicy(
+            preset="throughput",
+            routing=RoutingPolicyConfig(
+                adjust_priority=True,
+                sync_weight=True,
+                normal_priority=100,
+                normal_weight=10,
+                degraded_priority=0,
+                degraded_weight=0,
+                clear_affinity_on_degrade=False,
+                locked_accounts=locked,
+            ),
+            quota_guard=QuotaGuardConfig(
+                enabled=True,
+                interval_minutes=20,
+                new_account_days=14,
+                new_account_weekly_limit_pct=90,
+                old_account_weekly_limit_pct=98,
+                five_hour_limit_pct=95,
+            ),
+            overload_529=Overload529Config(
+                enabled=True,
+                poll_interval_sec=15,
+                window_minutes=60,
+                dedup_seconds=10,
+                cooldown_on_hits=6,
+                tiers=[
+                    PriorityTier(min_hits=0, priority=100, weight=10),
+                    PriorityTier(min_hits=1, priority=85, weight=6),
+                    PriorityTier(min_hits=2, priority=60, weight=3),
+                    PriorityTier(min_hits=3, priority=25, weight=1),
+                ],
+            ),
+            cooldown=CooldownConfig(enabled=True, hours=24, skip_probes_in_cooldown=True),
+            health_probe=HealthProbeConfig(
+                enabled=False,
+                interval_minutes=360,
+                model=current.health_probe.model,
+                effort=current.health_probe.effort,
+                skip_free=True,
+                enable_audio_probe=True,
+                enable_candy_eval=False,
+                audio_probe_url=current.health_probe.audio_probe_url,
+                audio_probe_concurrency=3,
+                candy_recovery_delay_sec=240,
+                include_patterns=list(current.health_probe.include_patterns),
+                exclude_patterns=list(current.health_probe.exclude_patterns),
+            ),
+            notifications=notif,
+        )
+
+    # balanced
+    return ProtectionPolicy(
+        preset="balanced",
+        routing=RoutingPolicyConfig(
+            adjust_priority=True,
+            sync_weight=True,
+            normal_priority=100,
+            normal_weight=10,
+            degraded_priority=0,
+            degraded_weight=0,
+            clear_affinity_on_degrade=False,
+            locked_accounts=locked,
+        ),
+        quota_guard=QuotaGuardConfig(
+            enabled=True,
+            interval_minutes=15,
+            new_account_days=14,
+            new_account_weekly_limit_pct=80,
+            old_account_weekly_limit_pct=95,
+            five_hour_limit_pct=90,
+        ),
+        overload_529=Overload529Config(
+            enabled=True,
+            poll_interval_sec=15,
+            window_minutes=60,
+            dedup_seconds=10,
+            cooldown_on_hits=4,
+            tiers=[
+                PriorityTier(min_hits=0, priority=100, weight=10),
+                PriorityTier(min_hits=1, priority=80, weight=5),
+                PriorityTier(min_hits=2, priority=50, weight=2),
+                PriorityTier(min_hits=3, priority=10, weight=1),
+            ],
+        ),
+        cooldown=CooldownConfig(enabled=True, hours=48, skip_probes_in_cooldown=True),
+        health_probe=HealthProbeConfig(
+            enabled=False,
+            interval_minutes=180,
+            model=current.health_probe.model,
+            effort=current.health_probe.effort,
+            skip_free=True,
+            enable_audio_probe=True,
+            enable_candy_eval=True,
+            audio_probe_url=current.health_probe.audio_probe_url,
+            audio_probe_concurrency=3,
+            candy_recovery_delay_sec=240,
+            include_patterns=list(current.health_probe.include_patterns),
+            exclude_patterns=list(current.health_probe.exclude_patterns),
+        ),
+        notifications=notif,
+    )
+
+
+# ---- Pure Utility Helpers ----
+
+def is_529_capacity_text(text: str | None) -> bool:
+    """Return True if log/status text represents a 529 or model-at-capacity event."""
+    if not text:
+        return False
+    return bool(_CAPACITY_PHRASES_RE.search(text) or _HTTP_529_RE.search(text))
+
+
+def match_credential_in_line(line: str, creds: list[dict[str, Any]]) -> str | None:
+    """Attribute a CPA log line to a live Codex credential name in specificity order."""
+    if not line or not creds:
+        return None
+    line_lower = line.lower()
+
+    by_name = sorted(
+        (str(c.get("name") or "") for c in creds if c.get("name")),
+        key=len,
+        reverse=True,
+    )
+    for name in by_name:
+        if name.lower() in line_lower:
+            return name
+
+    stem_pairs: list[tuple[str, str]] = []
+    for c in creds:
+        name = str(c.get("name") or "")
+        if not name:
+            continue
+        stem = name[:-5] if name.lower().endswith(".json") else name
+        if len(stem) >= 6:
+            stem_pairs.append((stem, name))
+    for stem, name in sorted(stem_pairs, key=lambda p: len(p[0]), reverse=True):
+        if stem.lower() in line_lower:
+            return name
+
+    email_pairs = [
+        (str(c.get("email") or "").strip(), str(c.get("name") or ""))
+        for c in creds
+        if c.get("email") and c.get("name")
+    ]
+    for email, name in sorted(email_pairs, key=lambda p: len(p[0]), reverse=True):
+        pat = re.compile(rf"(?<![A-Za-z0-9._%+-]){re.escape(email)}(?![A-Za-z0-9._%+-])", re.IGNORECASE)
+        if pat.search(line):
+            return name
+
+    id_pairs: list[tuple[str, str]] = []
+    for c in creds:
+        name = str(c.get("name") or "")
+        if not name:
+            continue
+        for key in ("auth_index", "id"):
+            tok = str(c.get(key) or "").strip()
+            if len(tok) >= 4:
+                id_pairs.append((tok, name))
+    for tok, name in sorted(id_pairs, key=lambda p: len(p[0]), reverse=True):
+        pat = re.compile(rf"(?<![A-Za-z0-9_-]){re.escape(tok)}(?![A-Za-z0-9_-])")
+        if pat.search(line):
+            return name
+
+    return None
+
+
+def resolve_tier(hits: int, tiers: list[PriorityTier]) -> PriorityTier:
+    selected = tiers[0]
+    for tier in tiers:
+        if hits >= tier.min_hits:
+            selected = tier
+        else:
+            break
+    return selected
+
+
+def parse_iso_ts(val: str | None) -> float | None:
+    if not val or not isinstance(val, str):
+        return None
+    s = val.strip()
+    if not s:
+        return None
+    try:
+        dt = datetime.fromisoformat(s.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(timezone.utc).timestamp()
+    except Exception:
+        return None
+
+
+def _get_field(rec: ProtectionAccountRecord | dict[str, Any] | None, key: str) -> Any:
+    if rec is None:
+        return None
+    if isinstance(rec, dict):
+        return rec.get(key)
+    return getattr(rec, key, None)
+
+
+def is_account_in_cooldown(rec: ProtectionAccountRecord | dict[str, Any] | None, now_ts: float) -> bool:
+    ts = parse_iso_ts(_get_field(rec, "cooldown_until"))
+    return ts is not None and ts > now_ts
+
+
+def is_account_quota_throttled(rec: ProtectionAccountRecord | dict[str, Any] | None, now_ts: float) -> bool:
+    if not bool(_get_field(rec, "quota_throttled")):
+        return False
+    until_raw = _get_field(rec, "quota_throttled_until")
+    if until_raw is None:
+        return True
+    ts = parse_iso_ts(until_raw)
+    return ts is None or ts > now_ts
+
+
+def compute_account_age_days(
+    cred: dict[str, Any],
+    local_created_at: str | None,
+    now_ts: float,
+) -> float | None:
+    candidates = [
+        parse_iso_ts(local_created_at),
+        parse_iso_ts(cred.get("created_at")),
+        parse_iso_ts(cred.get("adopted_at")),
+    ]
+    valid = [t for t in candidates if t is not None]
+    if not valid:
+        return None
+    return max(0.0, (now_ts - min(valid)) / 86400.0)
+
+
+def _is_free_plan(plan_type: Any) -> bool:
+    return str(plan_type or "").strip().lower() == "free"
+
+
+def _matches_patterns(name: str, email: str | None, patterns: list[str]) -> bool:
+    for pat in patterns:
+        if fnmatch.fnmatchcase(name, pat) or (email and fnmatch.fnmatchcase(email, pat)):
+            return True
+    return False
+
+
+def _extract_cred_error_text(cred: dict[str, Any]) -> str:
+    parts: list[str] = []
+    for field in ("status_message", "last_error"):
+        val = cred.get(field)
+        if isinstance(val, str) and val.strip():
+            parts.append(val.strip())
+        elif val is not None and not isinstance(val, bool):
+            parts.append(json.dumps(val, ensure_ascii=False, sort_keys=True))
+    ms = cred.get("model_states")
+    if isinstance(ms, dict) and ms:
+        parts.append(json.dumps(ms, ensure_ascii=False, sort_keys=True))
+    return " | ".join(parts)
+
+
+# ---- Single Deterministic Arbiter ----
+
+@dataclass(frozen=True)
+class ArbiterDecision:
+    state: ProtectionVerdictState
+    label: str
+    reason: str
+    target_priority: int | None
+    target_weight: int | None
+    controllable: bool
+    window_529_hits: int
+    in_cooldown: bool
+    quota_throttled: bool
+
+
+def compute_account_verdict(
+    cred: dict[str, Any],
+    rec: ProtectionAccountRecord | None,
+    policy: ProtectionPolicy,
+    now_ts: float,
+) -> ArbiterDecision:
+    """Resolve an account's single canonical protection state and target routing.
+
+    Strict precedence:
+      disabled > requires_sign_in > locked > cooldown > quota_brake
+      > health_degraded > overload_529 > healthy
+    """
+    cpa_name = str(cred.get("name") or (rec.cpa_name if rec else ""))
+    window_cutoff = now_ts - float(policy.overload_529.window_minutes) * 60.0
+    window_hits = (
+        sum(1 for ts in rec.hit_timestamps if ts >= window_cutoff)
+        if rec and rec.hit_timestamps
+        else 0
+    )
+    in_cd = is_account_in_cooldown(rec, now_ts)
+    q_thr = is_account_quota_throttled(rec, now_ts)
+    locked = cpa_name in set(policy.routing.locked_accounts)
+    deg_p = policy.routing.degraded_priority
+    deg_w = policy.routing.degraded_weight if policy.routing.sync_weight else None
+    norm_p = policy.routing.normal_priority
+    norm_w = policy.routing.normal_weight if policy.routing.sync_weight else None
+
+    if bool(cred.get("disabled")):
+        return ArbiterDecision(
+            state="disabled",
+            label=VERDICT_LABELS["disabled"],
+            reason="CPA 凭证已禁用",
+            target_priority=None,
+            target_weight=None,
+            controllable=False,
+            window_529_hits=window_hits,
+            in_cooldown=in_cd,
+            quota_throttled=q_thr,
+        )
+
+    if bool(cred.get("requires_sign_in")) or (rec is not None and rec.auth_status == "requires_sign_in"):
+        msg = (rec.auth_message if rec and rec.auth_message else "") or "需要重新 OAuth 登录"
+        return ArbiterDecision(
+            state="requires_sign_in",
+            label=VERDICT_LABELS["requires_sign_in"],
+            reason=msg,
+            target_priority=None,
+            target_weight=None,
+            controllable=False,
+            window_529_hits=window_hits,
+            in_cooldown=in_cd,
+            quota_throttled=q_thr,
+        )
+
+    if locked:
+        return ArbiterDecision(
+            state="locked",
+            label=VERDICT_LABELS["locked"],
+            reason="已人工锁定调度优先级",
+            target_priority=None,
+            target_weight=None,
+            controllable=False,
+            window_529_hits=window_hits,
+            in_cooldown=in_cd,
+            quota_throttled=q_thr,
+        )
+
+    if in_cd:
+        return ArbiterDecision(
+            state="cooldown",
+            label=VERDICT_LABELS["cooldown"],
+            reason=(rec.cooldown_reason if rec and rec.cooldown_reason else "静置隔离中"),
+            target_priority=deg_p,
+            target_weight=deg_w,
+            controllable=True,
+            window_529_hits=window_hits,
+            in_cooldown=True,
+            quota_throttled=q_thr,
+        )
+
+    if q_thr:
+        return ArbiterDecision(
+            state="quota_brake",
+            label=VERDICT_LABELS["quota_brake"],
+            reason=(rec.quota_throttle_reason if rec and rec.quota_throttle_reason else "额度触及安全水位"),
+            target_priority=deg_p,
+            target_weight=deg_w,
+            controllable=True,
+            window_529_hits=window_hits,
+            in_cooldown=False,
+            quota_throttled=True,
+        )
+
+    if rec is not None and (
+        rec.health_verdict == "degraded"
+        or rec.audio_status == "unavailable"
+        or rec.candy_status == "degraded"
+    ):
+        h_reasons: list[str] = []
+        if rec.audio_status == "unavailable":
+            h_reasons.append("音频拒收")
+        if rec.candy_status == "degraded":
+            h_reasons.append("糖果降智")
+        return ArbiterDecision(
+            state="health_degraded",
+            label=VERDICT_LABELS["health_degraded"],
+            reason=" + ".join(h_reasons) or "健康巡检异常",
+            target_priority=deg_p,
+            target_weight=deg_w,
+            controllable=True,
+            window_529_hits=window_hits,
+            in_cooldown=False,
+            quota_throttled=False,
+        )
+
+    if window_hits > 0:
+        tier = resolve_tier(window_hits, policy.overload_529.tiers)
+        return ArbiterDecision(
+            state="overload_529",
+            label=VERDICT_LABELS["overload_529"],
+            reason=f"窗口内 529 命中 {window_hits} 次",
+            target_priority=tier.priority,
+            target_weight=tier.weight if policy.routing.sync_weight else None,
+            controllable=True,
+            window_529_hits=window_hits,
+            in_cooldown=False,
+            quota_throttled=False,
+        )
+
+    return ArbiterDecision(
+        state="healthy",
+        label=VERDICT_LABELS["healthy"],
+        reason="正常参与路由调度",
+        target_priority=norm_p,
+        target_weight=norm_w,
+        controllable=True,
+        window_529_hits=0,
+        in_cooldown=False,
+        quota_throttled=False,
+    )
+
+
+class ProtectionEngine:
+    """Single unified anti-ban engine managing 529 guard, quota brake, cooldown, and health probes."""
+
+    def __init__(
+        self,
+        store: StateStore,
+        cpa_client_provider: Callable[[], CPAClient],
+        *,
+        native_eval: Any | None = None,
+        now_fn: Callable[[], float] | None = None,
+        sleep_fn: Callable[[float], Any] | None = None,
+        notify_transport: Any | None = None,
+    ) -> None:
+        self.store = store
+        self._cpa_client_provider = cpa_client_provider
+        if native_eval is None:
+            from .native_eval import NativeEvalService
+
+            native_eval = NativeEvalService(store, cpa_client_provider)
+        self._native_eval = native_eval
+        self._now = now_fn or time.time
+        self._sleep = sleep_fn or asyncio.sleep
+        self._notify_transport = notify_transport
+
+        self._lock_529 = asyncio.Lock()
+        self._lock_quota = asyncio.Lock()
+        self._lock_health = asyncio.Lock()
+        self._stop_event = asyncio.Event()
+
+        self._task_529: asyncio.Task[None] | None = None
+        self._task_quota: asyncio.Task[None] | None = None
+        self._task_health: asyncio.Task[None] | None = None
+        self._manual_health_task: asyncio.Task[None] | None = None
+
+        self._seen_lines: deque[str] = deque(maxlen=1200)
+        self._seen_lines_set: set[str] = set()
+
+        self._quota_running = False
+        self._quota_next_run_at: float | None = None
+        self._health_running = False
+        self._health_next_run_at: float | None = None
+        self._current_phase: str | None = None
+        self._progress: dict[str, Any] = {
+            "total": 0,
+            "done": 0,
+            "phase_label": "",
+            "current_account": "",
+            "started_at": None,
+            "finished_at": None,
+            "live_logs": [],
+        }
+
+    # ---- Lifecycle & 3 Independent Loops ----
+
+    def start(self) -> None:
+        self._stop_event.clear()
+        if self._task_529 is None or self._task_529.done():
+            self._task_529 = asyncio.create_task(self._loop_529(), name="protection-529-loop")
+        if self._task_quota is None or self._task_quota.done():
+            self._task_quota = asyncio.create_task(self._loop_quota(), name="protection-quota-loop")
+        if self._task_health is None or self._task_health.done():
+            self._task_health = asyncio.create_task(self._loop_health(), name="protection-health-loop")
+
+    async def stop(self) -> None:
+        self._stop_event.set()
+        for t in (self._task_529, self._task_quota, self._task_health, self._manual_health_task):
+            if t is not None and not t.done():
+                t.cancel()
+                try:
+                    await t
+                except (asyncio.CancelledError, Exception):
+                    pass
+        self._task_529 = None
+        self._task_quota = None
+        self._task_health = None
+        self._manual_health_task = None
+        self._quota_next_run_at = None
+        self._health_next_run_at = None
+
+    async def _loop_529(self) -> None:
+        while not self._stop_event.is_set():
+            try:
+                pol = self.store.get_protection_state().policy.overload_529
+                if pol.enabled:
+                    await self.scan_529_once()
+                wait_sec = max(5, int(pol.poll_interval_sec))
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                wait_sec = 15
+            try:
+                await asyncio.wait_for(self._stop_event.wait(), timeout=wait_sec)
+                break
+            except asyncio.TimeoutError:
+                continue
+
+    async def _loop_quota(self) -> None:
+        while not self._stop_event.is_set():
+            try:
+                st = self.store.get_protection_state()
+                pol = st.policy.quota_guard
+                if not pol.enabled:
+                    self._quota_next_run_at = None
+                    try:
+                        await asyncio.wait_for(self._stop_event.wait(), timeout=15.0)
+                        break
+                    except asyncio.TimeoutError:
+                        continue
+                interval_sec = max(300.0, float(pol.interval_minutes) * 60.0)
+                now = self._now()
+                if self._quota_next_run_at is None:
+                    last_ts = parse_iso_ts(st.last_quota_sync_at)
+                    self._quota_next_run_at = (last_ts + interval_sec) if (last_ts and last_ts + interval_sec > now) else (now + interval_sec)
+                wait_sec = max(1.0, min(30.0, self._quota_next_run_at - now))
+                if now >= self._quota_next_run_at:
+                    await self.sync_quotas()
+                    self._quota_next_run_at = self._now() + interval_sec
+                    continue
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                wait_sec = 30.0
+            try:
+                await asyncio.wait_for(self._stop_event.wait(), timeout=wait_sec)
+                break
+            except asyncio.TimeoutError:
+                continue
+
+    async def _loop_health(self) -> None:
+        while not self._stop_event.is_set():
+            try:
+                st = self.store.get_protection_state()
+                pol = st.policy.health_probe
+                if not pol.enabled:
+                    self._health_next_run_at = None
+                    try:
+                        await asyncio.wait_for(self._stop_event.wait(), timeout=15.0)
+                        break
+                    except asyncio.TimeoutError:
+                        continue
+                interval_sec = max(600.0, float(pol.interval_minutes) * 60.0)
+                now = self._now()
+                if self._health_next_run_at is None:
+                    last_ts = parse_iso_ts(st.last_health_run_at)
+                    self._health_next_run_at = (last_ts + interval_sec) if (last_ts and last_ts + interval_sec > now) else (now + interval_sec)
+                wait_sec = max(1.0, min(30.0, self._health_next_run_at - now))
+                if now >= self._health_next_run_at:
+                    await self.run_health_inspection(mode="full")
+                    self._health_next_run_at = self._now() + interval_sec
+                    continue
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                wait_sec = 30.0
+            try:
+                await asyncio.wait_for(self._stop_event.wait(), timeout=wait_sec)
+                break
+            except asyncio.TimeoutError:
+                continue
+
+    # ---- Helpers ----
+
+    def _ensure_record(self, st: ProtectionState, cpa_name: str) -> ProtectionAccountRecord:
+        rec = st.accounts.get(cpa_name)
+        if rec is None:
+            rec = ProtectionAccountRecord(cpa_name=cpa_name)
+            st.accounts[cpa_name] = rec
+        return rec
+
+    def _append_event(self, st: ProtectionState, event: ProtectionEvent) -> None:
+        st.recent_events.append(event)
+        if len(st.recent_events) > MAX_RECENT_EVENTS:
+            st.recent_events = st.recent_events[-MAX_RECENT_EVENTS:]
+
+    def record_audit_event(self, message: str, *, kind: str = "audit") -> None:
+        """Append an audit event (fire-and-forget async save done by caller via save_audit_event)."""
+        st = self.store.get_protection_state()
+        self._append_event(st, ProtectionEvent(category="audit", kind=kind, message=message))
+
+    async def save_audit_event(self, message: str, *, kind: str = "audit") -> None:
+        st = self.store.get_protection_state()
+        self._append_event(st, ProtectionEvent(category="audit", kind=kind, message=message))
+        await self.store.save_protection_state(st)
+
+    def _push_log(self, msg: str) -> None:
+        ts = datetime.now(timezone.utc).strftime("%H:%M:%S")
+        logs: list[str] = list(self._progress.get("live_logs") or [])
+        logs.append(f"[{ts}] {msg}")
+        if len(logs) > MAX_LIVE_LOGS:
+            logs = logs[-MAX_LIVE_LOGS:]
+        self._progress["live_logs"] = logs
+
+    def _remember_line(self, line: str) -> bool:
+        if line in self._seen_lines_set:
+            return False
+        if len(self._seen_lines) == self._seen_lines.maxlen:
+            oldest = self._seen_lines.popleft()
+            self._seen_lines_set.discard(oldest)
+        self._seen_lines.append(line)
+        self._seen_lines_set.add(line)
+        return True
+
+    def _record_529_hit(
+        self,
+        rec: ProtectionAccountRecord,
+        *,
+        now_ts: float,
+        dedup_seconds: int,
+        source: str,
+        excerpt: str,
+    ) -> bool:
+        if rec.hit_timestamps and (now_ts - rec.hit_timestamps[-1]) < dedup_seconds:
+            return False
+        rec.hit_timestamps.append(now_ts)
+        rec.total_529_hits += 1
+        rec.last_529_at = datetime.fromtimestamp(now_ts, tz=timezone.utc).isoformat()
+        rec.last_529_source = source  # type: ignore[assignment]
+        rec.last_529_excerpt = excerpt[:220]
+        return True
+
+    def _public_policy(self, policy: ProtectionPolicy) -> dict[str, Any]:
+        data = policy.model_dump(mode="json")
+        notif = dict(data.get("notifications") or {})
+        pw = notif.pop("ntfy_password", "")
+        bark = notif.pop("bark_url", "")
+        notif["ntfy_password_set"] = bool(pw)
+        notif["bark_url_set"] = bool(bark)
+        notif["configured"] = is_notification_configured(policy.notifications)
+        data["notifications"] = notif
+        return data
+
+    # ---- Core Single-Arbiter Reconciler ----
+
+    async def _reconcile_routing(
+        self,
+        cpa: CPAClient,
+        cred: dict[str, Any],
+        rec: ProtectionAccountRecord,
+        policy: ProtectionPolicy,
+        now_ts: float,
+        st: ProtectionState,
+        *,
+        reason_override: str | None = None,
+    ) -> dict[str, Any] | None:
+        """Apply single-arbiter routing target to CPA only when needed."""
+        decision = compute_account_verdict(cred, rec, policy, now_ts)
+        if not policy.routing.adjust_priority or not decision.controllable or decision.target_priority is None:
+            return None
+
+        cpa_name = str(cred.get("name") or rec.cpa_name)
+        cur_prio = cred.get("priority") if cred.get("priority") is not None else 0
+        cur_weight = cred.get("weight") if cred.get("weight") is not None else 1
+        target_p = decision.target_priority
+        target_w = decision.target_weight
+
+        need_p = cur_prio != target_p
+        need_w = target_w is not None and cur_weight != target_w
+        if not (need_p or need_w):
+            return None
+
+        await cpa.patch_credential_routing(cpa_name, priority=target_p, weight=target_w)
+        # Keep in-memory cred synced for subsequent callers in the same batch
+        cred["priority"] = target_p
+        if target_w is not None:
+            cred["weight"] = target_w
+
+        is_degrade = target_p < cur_prio or (
+            target_p == cur_prio and target_w is not None and target_w < cur_weight
+        )
+        affinity_note = ""
+        if is_degrade and policy.routing.clear_affinity_on_degrade:
+            try:
+                aff = await cpa.clear_session_affinity(cpa_name)
+                affinity_note = f"，已清粘性 {aff.get('removed', 0)} 条"
+            except Exception as aff_exc:
+                affinity_note = f"，清粘性失败({aff_exc})"
+
+        now_iso = datetime.fromtimestamp(now_ts, tz=timezone.utc).isoformat()
+        rec.managed_priority = target_p
+        rec.managed_weight = target_w if target_w is not None else cur_weight
+        rec.last_applied_at = now_iso
+        rec.last_transition_at = now_iso
+
+        reason_text = reason_override or decision.reason
+        w_note = f", W {cur_weight}→{target_w}" if target_w is not None else ""
+        line = f"{cpa_name}：P {cur_prio}→{target_p}{w_note}（{reason_text}）{affinity_note}"
+        self._append_event(
+            st,
+            ProtectionEvent(
+                cpa_name=cpa_name,
+                category="routing",
+                kind="adjusted" if is_degrade else "recovered",
+                message=line,
+                priority=target_p,
+                weight=target_w,
+            ),
+        )
+        return {"is_degrade": is_degrade, "line": line, "decision": decision}
+
+    # ---- Quota Evaluation ----
+
+    def _evaluate_quota_brake(
+        self,
+        quota: dict[str, Any],
+        policy: ProtectionPolicy,
+        cred: dict[str, Any],
+        local_created_at: str | None,
+        now_ts: float,
+    ) -> tuple[bool, str | None, str | None]:
+        qp = policy.quota_guard
+        age_days = compute_account_age_days(cred, local_created_at, now_ts)
+        is_new = (age_days is None) or (age_days < qp.new_account_days)
+        w_cap = qp.new_account_weekly_limit_pct if is_new else qp.old_account_weekly_limit_pct
+        wk_pct = quota.get("weekly_used_pct")
+        fh_pct = quota.get("five_hour_used_pct")
+        wk_rst = quota.get("weekly_reset_at")
+        fh_rst = quota.get("five_hour_reset_at")
+        tag = "新号" if is_new else "老号"
+        if quota.get("limit_reached"):
+            return True, f"{tag}已触发上游限额", wk_rst or fh_rst
+        if wk_pct is not None and float(wk_pct) >= w_cap:
+            return True, f"{tag}周额度 {float(wk_pct):.0f}% ≥ {w_cap}%", wk_rst or fh_rst
+        if fh_pct is not None and float(fh_pct) >= qp.five_hour_limit_pct:
+            return True, f"5h 额度 {float(fh_pct):.0f}% ≥ {qp.five_hour_limit_pct}%", fh_rst or wk_rst
+        return False, None, None
+
+    # ---- Snapshot & Verdict Map ----
+
+    def get_snapshot(self, *, state: ProtectionState | None = None) -> dict[str, Any]:
+        st = state or self.store.get_protection_state()
+        pol = st.policy
+        now_ts = self._now()
+        window_cutoff = now_ts - float(pol.overload_529.window_minutes) * 60.0
+        cutoff_24h = now_ts - RETENTION_SECONDS
+        locked_set = set(pol.routing.locked_accounts)
+
+        counts: dict[str, int] = {
+            "healthy": 0,
+            "overload_529": 0,
+            "quota_brake": 0,
+            "cooldown": 0,
+            "health_degraded": 0,
+            "requires_sign_in": 0,
+            "locked": 0,
+            "disabled": 0,
+        }
+        accounts_out: dict[str, dict[str, Any]] = {}
+        quarantine_queue: list[dict[str, Any]] = []
+
+        for name, rec in st.accounts.items():
+            hits_w = sum(1 for ts in rec.hit_timestamps if ts >= window_cutoff)
+            hits_24 = sum(1 for ts in rec.hit_timestamps if ts >= cutoff_24h)
+            pseudo_cred = {"name": name, "disabled": False, "requires_sign_in": False}
+            dec = compute_account_verdict(pseudo_cred, rec, pol, now_ts)
+            counts[dec.state] = counts.get(dec.state, 0) + 1
+            dump = rec.model_dump(mode="json")
+            dump.update(
+                {
+                    "protection_state": dec.state,
+                    "protection_label": dec.label,
+                    "protection_reason": dec.reason,
+                    "hits_529_window": hits_w,
+                    "hits_529_24h": hits_24,
+                    "locked": name in locked_set,
+                    "in_cooldown": dec.in_cooldown,
+                    "quota_throttled": dec.quota_throttled,
+                }
+            )
+            accounts_out[name] = dump
+            if dec.state in ("cooldown", "quota_brake", "health_degraded"):
+                until_iso = rec.cooldown_until if dec.in_cooldown else (rec.quota_throttled_until if dec.quota_throttled else None)
+                quarantine_queue.append(
+                    {
+                        "cpa_name": name,
+                        "state": dec.state,
+                        "label": dec.label,
+                        "reason": dec.reason,
+                        "until": until_iso,
+                        "started_at": rec.cooldown_started_at if dec.in_cooldown else rec.quota_updated_at,
+                        "weekly_used_pct": rec.weekly_used_pct,
+                        "five_hour_used_pct": rec.five_hour_used_pct,
+                        "audio_status": rec.audio_status,
+                        "candy_status": rec.candy_status,
+                    }
+                )
+
+        quarantine_queue.sort(key=lambda q: (0 if q["state"] == "cooldown" else (1 if q["state"] == "health_degraded" else 2), q["cpa_name"]))
+
+        def _iso_or_none(ts: float | None) -> str | None:
+            return datetime.fromtimestamp(ts, tz=timezone.utc).isoformat() if ts else None
+
+        return {
+            "schema_version": st.schema_version,
+            "policy": self._public_policy(pol),
+            "presets": list(PROTECTION_PRESETS.values()),
+            "schedulers": {
+                "quota_guard": {
+                    "enabled": pol.quota_guard.enabled,
+                    "running": self._quota_running,
+                    "interval_minutes": pol.quota_guard.interval_minutes,
+                    "last_run_at": st.last_quota_sync_at,
+                    "next_run_at": _iso_or_none(self._quota_next_run_at) if pol.quota_guard.enabled else None,
+                },
+                "overload_529": {
+                    "enabled": pol.overload_529.enabled,
+                    "running": self._lock_529.locked(),
+                    "poll_interval_sec": pol.overload_529.poll_interval_sec,
+                    "last_run_at": st.last_529_poll_at,
+                    "logs_disabled": st.logs_disabled,
+                },
+                "health_probe": {
+                    "enabled": pol.health_probe.enabled,
+                    "running": self._health_running,
+                    "interval_minutes": pol.health_probe.interval_minutes,
+                    "last_run_at": st.last_health_run_at,
+                    "last_summary": st.last_health_summary,
+                    "next_run_at": _iso_or_none(self._health_next_run_at) if pol.health_probe.enabled else None,
+                    "current_phase": self._current_phase,
+                },
+            },
+            "health_progress": dict(self._progress),
+            "logs_disabled": st.logs_disabled,
+            "last_error": st.last_error,
+            "counts": counts,
+            "quarantine_queue": quarantine_queue,
+            "accounts": accounts_out,
+            "recent_events": [e.model_dump(mode="json") for e in reversed(st.recent_events)],
+        }
+
+    def get_account_verdict_map(
+        self,
+        creds: list[dict[str, Any]],
+        local_created_map: dict[str, str | None],
+        *,
+        state: ProtectionState | None = None,
+    ) -> dict[str, dict[str, Any]]:
+        st = state or self.store.get_protection_state()
+        pol = st.policy
+        now_ts = self._now()
+        cutoff_24h = now_ts - RETENTION_SECONDS
+        locked_set = set(pol.routing.locked_accounts)
+        out: dict[str, dict[str, Any]] = {}
+
+        for cred in creds:
+            name = str(cred.get("name") or "")
+            if not name:
+                continue
+            rec = st.accounts.get(name)
+            dec = compute_account_verdict(cred, rec, pol, now_ts)
+            age_days = compute_account_age_days(cred, local_created_map.get(name), now_ts)
+            is_new = (age_days is None) or (age_days < pol.quota_guard.new_account_days)
+            hits_24h = sum(1 for ts in rec.hit_timestamps if ts >= cutoff_24h) if rec else 0
+            out[name] = {
+                "protection_state": dec.state,
+                "protection_label": dec.label,
+                "protection_reason": dec.reason,
+                "age_days": round(age_days, 1) if age_days is not None else None,
+                "is_new_account": is_new,
+                "hits_529_window": dec.window_529_hits,
+                "hits_529_24h": hits_24h,
+                "last_529_at": rec.last_529_at if rec else None,
+                "routing_locked": name in locked_set,
+                "in_cooldown": dec.in_cooldown,
+                "cooldown_until": rec.cooldown_until if (rec and dec.in_cooldown) else None,
+                "cooldown_reason": rec.cooldown_reason if (rec and dec.in_cooldown) else None,
+                "five_hour_used_pct": rec.five_hour_used_pct if rec else None,
+                "five_hour_reset_at": rec.five_hour_reset_at if rec else None,
+                "weekly_used_pct": rec.weekly_used_pct if rec else None,
+                "weekly_reset_at": rec.weekly_reset_at if rec else None,
+                "quota_updated_at": rec.quota_updated_at if rec else None,
+                "quota_throttled": dec.quota_throttled,
+                "quota_throttle_reason": rec.quota_throttle_reason if (rec and dec.quota_throttled) else None,
+                "auth_status": rec.auth_status if rec else None,
+                "auth_message": rec.auth_message if rec else None,
+                "auth_checked_at": rec.auth_checked_at if rec else None,
+                "audio_status": rec.audio_status if rec else None,
+                "audio_http_status": rec.audio_http_status if rec else None,
+                "audio_message": rec.audio_message if rec else None,
+                "audio_checked_at": rec.audio_checked_at if rec else None,
+                "candy_status": rec.candy_status if rec else None,
+                "candy_message": rec.candy_message if rec else None,
+                "candy_checked_at": rec.candy_checked_at if rec else None,
+                "health_verdict": rec.health_verdict if rec else "unknown",
+            }
+        return out
+
+    # ---- Policy & Presets ----
+
+    async def update_policy(self, patch: ProtectionPolicyUpdate) -> dict[str, Any]:
+        st = self.store.get_protection_state()
+        pol = st.policy
+        was_529_enabled = pol.overload_529.enabled
+        was_quota_enabled = pol.quota_guard.enabled
+        was_health_enabled = pol.health_probe.enabled
+
+        routing = pol.routing.model_copy(update=patch.routing.model_dump(exclude_none=True)) if patch.routing else pol.routing
+        quota = pol.quota_guard.model_copy(update=patch.quota_guard.model_dump(exclude_none=True)) if patch.quota_guard else pol.quota_guard
+        ov529 = pol.overload_529.model_copy(update=patch.overload_529.model_dump(exclude_none=True)) if patch.overload_529 else pol.overload_529
+        cooldown = pol.cooldown.model_copy(update=patch.cooldown.model_dump(exclude_none=True)) if patch.cooldown else pol.cooldown
+        hp_updates = patch.health_probe.model_dump(exclude_none=True) if patch.health_probe else {}
+        if "model" in hp_updates and isinstance(hp_updates["model"], str):
+            hp_updates["model"] = hp_updates["model"].strip() or pol.health_probe.model
+        health = pol.health_probe.model_copy(update=hp_updates) if hp_updates else pol.health_probe
+
+        notif = pol.notifications
+        if patch.notifications is not None:
+            np = patch.notifications
+            nu: dict[str, Any] = {}
+            if np.ntfy_server is not None:
+                nu["ntfy_server"] = np.ntfy_server.strip()
+            if np.ntfy_topic is not None:
+                nu["ntfy_topic"] = np.ntfy_topic.strip()
+            if np.ntfy_username is not None:
+                nu["ntfy_username"] = np.ntfy_username.strip()
+            if np.clear_ntfy_password:
+                nu["ntfy_password"] = ""
+            elif np.ntfy_password is not None and np.ntfy_password != "":
+                nu["ntfy_password"] = np.ntfy_password
+            if np.clear_bark_url:
+                nu["bark_url"] = ""
+            elif np.bark_url is not None and np.bark_url.strip() != "":
+                nu["bark_url"] = np.bark_url.strip()
+            notif = notif.model_copy(update=nu)
+
+        preset: ProtectionPresetName = patch.preset if patch.preset is not None else "custom"
+        st.policy = ProtectionPolicy(
+            preset=preset,
+            routing=routing,
+            quota_guard=quota,
+            overload_529=ov529,
+            cooldown=cooldown,
+            health_probe=health,
+            notifications=notif,
+        )
+
+        now = self._now()
+        if quota.enabled and (not was_quota_enabled or patch.quota_guard and patch.quota_guard.interval_minutes is not None):
+            self._quota_next_run_at = now + max(300.0, float(quota.interval_minutes) * 60.0)
+        elif not quota.enabled:
+            self._quota_next_run_at = None
+
+        if health.enabled and (not was_health_enabled or patch.health_probe and patch.health_probe.interval_minutes is not None):
+            self._health_next_run_at = now + max(600.0, float(health.interval_minutes) * 60.0)
+        elif not health.enabled:
+            self._health_next_run_at = None
+
+        await self.store.save_protection_state(st)
+
+        if ov529.enabled and not was_529_enabled:
+            return await self.scan_529_once()
+        return self.get_snapshot(state=st)
+
+    async def apply_preset(self, preset_name: str) -> dict[str, Any]:
+        st = self.store.get_protection_state()
+        st.policy = build_preset_policy(preset_name, st.policy)
+        now = self._now()
+        self._quota_next_run_at = (
+            now + max(300.0, float(st.policy.quota_guard.interval_minutes) * 60.0)
+            if st.policy.quota_guard.enabled
+            else None
+        )
+        self._health_next_run_at = (
+            now + max(600.0, float(st.policy.health_probe.interval_minutes) * 60.0)
+            if st.policy.health_probe.enabled
+            else None
+        )
+        label = PROTECTION_PRESETS[st.policy.preset]["name"]
+        self._append_event(
+            st,
+            ProtectionEvent(category="audit", kind="preset", message=f"已应用风控预设：{label}"),
+        )
+        await self.store.save_protection_state(st)
+        return self.get_snapshot(state=st)
+
+    # ---- Auth & Manual Sync Hooks ----
+
+    async def set_account_auth_status(self, cpa_name: str, status: str, message: str = "") -> None:
+        st = self.store.get_protection_state()
+        rec = self._ensure_record(st, cpa_name)
+        rec.auth_status = status  # type: ignore[assignment]
+        rec.auth_message = message[:220]
+        rec.auth_checked_at = utc_now_iso()
+        await self.store.save_protection_state(st)
+
+    async def sync_manual_audio_probe(self, cpa_name: str, res: dict[str, Any], now_iso: str) -> None:
+        st = self.store.get_protection_state()
+        rec = self._ensure_record(st, cpa_name)
+        rec.audio_status = res.get("status")  # type: ignore[assignment]
+        rec.audio_http_status = res.get("http_status")
+        rec.audio_message = str(res.get("message") or "")[:240]
+        rec.audio_checked_at = now_iso
+        if res.get("status") == "unavailable":
+            rec.health_verdict = "degraded"
+        elif res.get("status") == "ok" and rec.candy_status != "degraded":
+            rec.health_verdict = "healthy"
+        await self.store.save_protection_state(st)
+
+    # ---- Account Routing & Batch Cooldown ----
+
+    async def set_account_routing(self, cpa_name: str, req: AccountRoutingUpdateRequest) -> dict[str, Any]:
+        cpa = self._cpa_client_provider()
+        if req.priority is not None or req.weight is not None:
+            await cpa.patch_credential_routing(cpa_name, priority=req.priority, weight=req.weight)
+
+        st = self.store.get_protection_state()
+        rec = self._ensure_record(st, cpa_name)
+        locked_list = list(st.policy.routing.locked_accounts)
+        if req.locked is True and cpa_name not in locked_list:
+            locked_list.append(cpa_name)
+        elif req.locked is False and cpa_name in locked_list:
+            locked_list.remove(cpa_name)
+        st.policy = st.policy.model_copy(
+            update={"routing": st.policy.routing.model_copy(update={"locked_accounts": locked_list})}
+        )
+        if req.priority is not None:
+            rec.managed_priority = req.priority
+        if req.weight is not None:
+            rec.managed_weight = req.weight
+        rec.last_applied_at = utc_now_iso()
+        parts: list[str] = []
+        if req.priority is not None:
+            parts.append(f"P={req.priority}")
+        if req.weight is not None:
+            parts.append(f"W={req.weight}")
+        if req.locked is not None:
+            parts.append("锁定" if req.locked else "解锁")
+        self._append_event(
+            st,
+            ProtectionEvent(
+                cpa_name=cpa_name,
+                category="routing",
+                kind="manual",
+                message=f"手动调度：{', '.join(parts) or '无变更'}",
+                priority=req.priority,
+                weight=req.weight,
+            ),
+        )
+        await self.store.save_protection_state(st)
+        return self.get_snapshot(state=st)
+
+    async def set_cooldown_batch(
+        self,
+        cpa_names: list[str],
+        *,
+        hours: float,
+        reason: str = "手动静置",
+        restore_routing: bool = True,
+    ) -> dict[str, Any]:
+        names = [n.strip() for n in cpa_names if n and n.strip()]
+        if not names:
+            return self.get_snapshot()
+
+        cpa = self._cpa_client_provider()
+        creds = await cpa.list_codex_credentials(include_proxy_url=False)
+        cred_map = {str(c.get("name")): c for c in creds if c.get("name")}
+        st = self.store.get_protection_state()
+        now_ts = self._now()
+        errors: list[str] = []
+
+        for name in names:
+            rec = self._ensure_record(st, name)
+            if hours > 0:
+                rec.cooldown_started_at = datetime.fromtimestamp(now_ts, tz=timezone.utc).isoformat()
+                rec.cooldown_until = datetime.fromtimestamp(now_ts + float(hours) * 3600.0, tz=timezone.utc).isoformat()
+                rec.cooldown_reason = (reason or "手动静置").strip()[:160]
+                self._append_event(
+                    st,
+                    ProtectionEvent(
+                        cpa_name=name,
+                        category="cooldown",
+                        kind="entered",
+                        message=f"进入静置隔离 {hours:g}h（{rec.cooldown_reason}）",
+                    ),
+                )
+            else:
+                rec.cooldown_started_at = None
+                rec.cooldown_until = None
+                rec.cooldown_reason = None
+                if restore_routing and rec.health_verdict == "degraded":
+                    rec.health_verdict = "unknown"
+                self._append_event(
+                    st,
+                    ProtectionEvent(
+                        cpa_name=name,
+                        category="cooldown",
+                        kind="released",
+                        message="已手动提前解除静置隔离",
+                    ),
+                )
+
+            cred = cred_map.get(name)
+            if cred is not None and (hours > 0 or restore_routing):
+                try:
+                    await self._reconcile_routing(cpa, cred, rec, st.policy, now_ts, st)
+                except Exception as exc:
+                    errors.append(f"{name}: {exc}")
+
+        st.last_error = "; ".join(errors) if errors else None
+        await self.store.save_protection_state(st)
+        return self.get_snapshot(state=st)
+
+    # ---- Quota & Auth Watcher ----
+
+    async def sync_quotas(
+        self,
+        *,
+        cpa_names: list[str] | None = None,
+        local_created_map: dict[str, str | None] | None = None,
+    ) -> dict[str, Any]:
+        if self._lock_quota.locked():
+            return {"probed": 0, "counts": {}, "throttled_count": 0, "snapshot": self.get_snapshot()}
+
+        async with self._lock_quota:
+            self._quota_running = True
+            try:
+                cpa = self._cpa_client_provider()
+                creds = await cpa.list_codex_credentials(include_proxy_url=False)
+                if cpa_names:
+                    wanted = set(cpa_names)
+                    creds = [c for c in creds if c.get("name") in wanted]
+                if local_created_map is None:
+                    local_created_map = {a.cpa_name: a.created_at for a in self.store.list_accounts()}
+
+                sem = asyncio.Semaphore(6)
+                results: dict[str, dict[str, Any]] = {}
+
+                async def _probe_one(cred: dict[str, Any]) -> None:
+                    name = str(cred.get("name") or "")
+                    if not name:
+                        return
+                    async with sem:
+                        results[name] = await probe_credential_auth(cpa, cred)
+
+                await asyncio.gather(*(_probe_one(c) for c in creds))
+
+                now_ts = self._now()
+                now_iso = datetime.fromtimestamp(now_ts, tz=timezone.utc).isoformat()
+                st = self.store.get_protection_state()
+                cred_by_name = {str(c.get("name")): c for c in creds if c.get("name")}
+                counts = {"ok": 0, "requires_sign_in": 0, "error": 0, "unknown": 0}
+                throttled_count = 0
+                errors: list[str] = []
+
+                for name, res in results.items():
+                    rec = self._ensure_record(st, name)
+                    status = str(res.get("status") or "unknown")
+                    if status not in counts:
+                        status = "unknown"
+                    counts[status] += 1
+                    rec.auth_status = status  # type: ignore[assignment]
+                    rec.auth_message = str(res.get("message") or "")
+                    rec.auth_checked_at = now_iso
+
+                    quota = res.get("quota")
+                    cred = cred_by_name.get(name, {})
+                    if isinstance(quota, dict):
+                        rec.five_hour_used_pct = quota.get("five_hour_used_pct")
+                        rec.five_hour_reset_at = quota.get("five_hour_reset_at")
+                        rec.weekly_used_pct = quota.get("weekly_used_pct")
+                        rec.weekly_reset_at = quota.get("weekly_reset_at")
+                        rec.quota_updated_at = now_iso
+
+                        if st.policy.quota_guard.enabled:
+                            should_brake, reason, until_iso = self._evaluate_quota_brake(
+                                quota, st.policy, cred, local_created_map.get(name), now_ts
+                            )
+                            if should_brake:
+                                was_thr = rec.quota_throttled
+                                rec.quota_throttled = True
+                                rec.quota_throttle_reason = reason
+                                rec.quota_throttled_until = until_iso
+                                if not was_thr:
+                                    self._append_event(
+                                        st,
+                                        ProtectionEvent(
+                                            cpa_name=name,
+                                            category="quota",
+                                            kind="brake_on",
+                                            message=f"额度软刹车：{reason}，已休眠降权",
+                                        ),
+                                    )
+                            elif rec.quota_throttled:
+                                rec.quota_throttled = False
+                                rec.quota_throttle_reason = None
+                                rec.quota_throttled_until = None
+                                self._append_event(
+                                    st,
+                                    ProtectionEvent(
+                                        cpa_name=name,
+                                        category="quota",
+                                        kind="brake_off",
+                                        message="额度窗口已重置回落，解除软刹车",
+                                    ),
+                                )
+
+                    if is_account_quota_throttled(rec, now_ts):
+                        throttled_count += 1
+
+                    try:
+                        await self._reconcile_routing(cpa, cred, rec, st.policy, now_ts, st)
+                    except Exception as exc:
+                        errors.append(f"quota patch {name}: {exc}")
+
+                st.last_quota_sync_at = now_iso
+                st.last_error = "; ".join(errors) if errors else None
+                await self.store.save_protection_state(st)
+                return {
+                    "probed": len(results),
+                    "counts": counts,
+                    "throttled_count": throttled_count,
+                    "snapshot": self.get_snapshot(state=st),
+                }
+            finally:
+                self._quota_running = False
+
+    # ---- 529 Overload Scanner ----
+
+    async def scan_529_once(self) -> dict[str, Any]:
+        if self._lock_529.locked():
+            return self.get_snapshot()
+
+        async with self._lock_529:
+            st = self.store.get_protection_state()
+            pol = st.policy
+            cpa = self._cpa_client_provider()
+            now_ts = self._now()
+            cutoff_24h = now_ts - RETENTION_SECONDS
+            window_cutoff = now_ts - float(pol.overload_529.window_minutes) * 60.0
+            errors: list[str] = []
+
+            try:
+                creds = await cpa.list_codex_credentials(include_proxy_url=False)
+            except Exception as exc:
+                st.last_error = str(exc)
+                st.last_529_poll_at = utc_now_iso()
+                await self.store.save_protection_state(st)
+                return self.get_snapshot(state=st)
+
+            for rec in st.accounts.values():
+                rec.hit_timestamps = [ts for ts in rec.hit_timestamps if ts >= cutoff_24h]
+
+            # 1. Scan CPA logs
+            try:
+                logs_res = await cpa.fetch_observability_logs(after=st.last_log_timestamp, limit=500)
+            except Exception as exc:
+                logs_res = {"disabled": False, "lines": [], "latest_timestamp": st.last_log_timestamp, "error": str(exc)}
+            if logs_res.get("disabled"):
+                st.logs_disabled = True
+            elif not logs_res.get("error"):
+                st.logs_disabled = False
+                latest_ts = logs_res.get("latest_timestamp")
+                if isinstance(latest_ts, int):
+                    st.last_log_timestamp = latest_ts
+                for raw_line in logs_res.get("lines") or []:
+                    line = str(raw_line or "").strip()
+                    if not line or not self._remember_line(line):
+                        continue
+                    if not is_529_capacity_text(line):
+                        continue
+                    matched = match_credential_in_line(line, creds)
+                    if not matched:
+                        continue
+                    rec = self._ensure_record(st, matched)
+                    if self._record_529_hit(
+                        rec,
+                        now_ts=now_ts,
+                        dedup_seconds=pol.overload_529.dedup_seconds,
+                        source="log",
+                        excerpt=line,
+                    ):
+                        self._append_event(
+                            st,
+                            ProtectionEvent(
+                                cpa_name=matched,
+                                category="overload_529",
+                                kind="hit_529",
+                                message=f"检测到 529 过载日志：{line[:120]}",
+                            ),
+                        )
+            else:
+                errors.append(str(logs_res["error"]))
+
+            # 2. Credential status fallback
+            for cred in creds:
+                cpa_name = str(cred.get("name") or "")
+                if not cpa_name:
+                    continue
+                err_text = _extract_cred_error_text(cred)
+                rec = self._ensure_record(st, cpa_name)
+                if not err_text or not is_529_capacity_text(err_text):
+                    if rec.last_seen_cred_error_sig is not None:
+                        rec.last_seen_cred_error_sig = None
+                    continue
+                sig = f"{err_text}|{cred.get('updated_at') or ''}"
+                if sig == rec.last_seen_cred_error_sig:
+                    continue
+                rec.last_seen_cred_error_sig = sig
+                if self._record_529_hit(
+                    rec,
+                    now_ts=now_ts,
+                    dedup_seconds=pol.overload_529.dedup_seconds,
+                    source="credential_status",
+                    excerpt=err_text,
+                ):
+                    self._append_event(
+                        st,
+                        ProtectionEvent(
+                            cpa_name=cpa_name,
+                            category="overload_529",
+                            kind="hit_529",
+                            message=f"凭证状态捕获 529：{err_text[:120]}",
+                        ),
+                    )
+
+            # 3. Trigger cooldown on repeated 529 hits & reconcile via single arbiter
+            cd_threshold = pol.overload_529.cooldown_on_hits if pol.cooldown.enabled else 0
+            for cred in creds:
+                cpa_name = str(cred.get("name") or "")
+                if not cpa_name:
+                    continue
+                rec = self._ensure_record(st, cpa_name)
+                window_hits = sum(1 for ts in rec.hit_timestamps if ts >= window_cutoff)
+                if (
+                    cd_threshold > 0
+                    and window_hits >= cd_threshold
+                    and not is_account_in_cooldown(rec, now_ts)
+                    and cpa_name not in set(pol.routing.locked_accounts)
+                ):
+                    rec.cooldown_started_at = datetime.fromtimestamp(now_ts, tz=timezone.utc).isoformat()
+                    rec.cooldown_until = datetime.fromtimestamp(
+                        now_ts + float(pol.cooldown.hours) * 3600.0,
+                        tz=timezone.utc,
+                    ).isoformat()
+                    rec.cooldown_reason = f"529 窗口命中 {window_hits} 次"
+                    self._append_event(
+                        st,
+                        ProtectionEvent(
+                            cpa_name=cpa_name,
+                            category="cooldown",
+                            kind="entered",
+                            message=f"窗口内 529={window_hits} 次 ≥ {cd_threshold} → 进入 {pol.cooldown.hours}h 静置隔离",
+                        ),
+                    )
+                try:
+                    await self._reconcile_routing(cpa, cred, rec, pol, now_ts, st)
+                except Exception as exc:
+                    errors.append(f"patch {cpa_name}: {exc}")
+
+            st.last_529_poll_at = utc_now_iso()
+            st.last_error = "; ".join(errors) if errors else None
+            await self.store.save_protection_state(st)
+            return self.get_snapshot(state=st)
+
+    async def reset_529(self, *, cpa_name: str | None = None) -> dict[str, Any]:
+        async with self._lock_529:
+            st = self.store.get_protection_state()
+            pol = st.policy
+            cpa = self._cpa_client_provider()
+            now_ts = self._now()
+            creds = await cpa.list_codex_credentials(include_proxy_url=False)
+            targets = [c for c in creds if not cpa_name or c.get("name") == cpa_name]
+
+            for cred in targets:
+                name = str(cred.get("name") or "")
+                if not name:
+                    continue
+                rec = self._ensure_record(st, name)
+                rec.hit_timestamps = []
+                rec.last_seen_cred_error_sig = None
+                self._append_event(
+                    st,
+                    ProtectionEvent(
+                        cpa_name=name,
+                        category="overload_529",
+                        kind="reset",
+                        message="已重置 529 计数",
+                    ),
+                )
+                try:
+                    await self._reconcile_routing(cpa, cred, rec, pol, now_ts, st)
+                except Exception as exc:
+                    st.last_error = f"reset patch {name}: {exc}"
+
+            await self.store.save_protection_state(st)
+            return self.get_snapshot(state=st)
+
+    # ---- Deep Health Inspection (Audio Probe + Built-in Candy 1+2 + Alerts) ----
+
+    def trigger_health_inspection(self, *, cpa_names: list[str] | None = None, mode: str = "full") -> bool:
+        if self._health_running or self._lock_health.locked():
+            return False
+
+        async def _runner() -> None:
+            try:
+                await self.run_health_inspection(cpa_names=cpa_names, mode=mode)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                pass
+
+        self._manual_health_task = asyncio.create_task(_runner(), name="protection-health-manual")
+        return True
+
+    async def test_notification(self, title: str, message: str) -> dict[str, Any]:
+        st = self.store.get_protection_state()
+        cfg: NotificationConfig = st.policy.notifications
+        if not is_notification_configured(cfg):
+            return {"ok": False, "sent": [], "errors": ["未配置 ntfy_topic 或 bark_url"]}
+        res = await send_notifications(cfg, title, message, transport=self._notify_transport)
+        self._append_event(
+            st,
+            ProtectionEvent(
+                category="notify" if res["ok"] else "error",
+                kind="test_notification",
+                message=f"测试通知: sent={res['sent']} errors={res['errors']}",
+            ),
+        )
+        await self.store.save_protection_state(st)
+        return res
+
+    async def run_health_inspection(
+        self,
+        *,
+        cpa_names: list[str] | None = None,
+        mode: str = "full",
+    ) -> dict[str, Any]:
+        if self._lock_health.locked():
+            return self.get_snapshot()
+
+        async with self._lock_health:
+            self._health_running = True
+            self._current_phase = "loading_credentials"
+            self._progress = {
+                "total": 0,
+                "done": 0,
+                "phase_label": "读取 CPA 凭据",
+                "current_account": "",
+                "started_at": utc_now_iso(),
+                "finished_at": None,
+                "live_logs": [],
+            }
+            self._push_log(f"开始深度健康巡检（模式: {mode}）")
+            st = self.store.get_protection_state()
+            pol = st.policy
+            hp = pol.health_probe
+            cpa = self._cpa_client_provider()
+            errors: list[str] = []
+            degraded_notes: list[str] = []
+            recovered_notes: list[str] = []
+            target_set = set(cpa_names) if cpa_names else None
+
+            try:
+                creds = await cpa.list_codex_credentials(include_proxy_url=True)
+            except Exception as exc:
+                st.last_error = str(exc)
+                st.last_health_run_at = utc_now_iso()
+                self._append_event(st, ProtectionEvent(category="error", kind="health_error", message=f"读取 CPA 凭据失败: {exc}"))
+                await self.store.save_protection_state(st)
+                self._health_running = False
+                self._current_phase = None
+                return self.get_snapshot(state=st)
+
+            try:
+                now_ts = self._now()
+                scoped: list[dict[str, Any]] = []
+                skipped_free = 0
+                skipped_cooldown = 0
+                skipped_quota = 0
+
+                for c in creds:
+                    name = str(c.get("name") or "")
+                    email = c.get("email")
+                    if not name:
+                        continue
+                    if target_set is not None and name not in target_set:
+                        continue
+                    if target_set is None:
+                        if hp.include_patterns and not _matches_patterns(name, email, hp.include_patterns):
+                            continue
+                        if _matches_patterns(name, email, hp.exclude_patterns):
+                            continue
+                    if c.get("disabled") or c.get("unavailable"):
+                        continue
+                    if hp.skip_free and _is_free_plan(c.get("plan_type")):
+                        self._ensure_record(st, name).health_verdict = "free_skipped"
+                        skipped_free += 1
+                        continue
+                    existing = st.accounts.get(name)
+                    if target_set is None and pol.cooldown.skip_probes_in_cooldown and is_account_in_cooldown(existing, now_ts):
+                        skipped_cooldown += 1
+                        self._push_log(f"[静置保护] {name} 冷却中，跳过探针唤醒")
+                        continue
+                    if target_set is None and is_account_quota_throttled(existing, now_ts):
+                        skipped_quota += 1
+                        self._push_log(f"[额度休眠] {name} 软刹车中，跳过探针")
+                        continue
+                    scoped.append(c)
+
+                do_audio = mode in ("full", "audio_only") and hp.enable_audio_probe
+                do_candy = mode in ("full", "candy_only") and hp.enable_candy_eval
+                audio_results: dict[str, str] = {}
+                candy_decisions: dict[str, str] = {}
+                total_steps = len(scoped) * ((1 if do_audio else 0) + (1 if do_candy else 0))
+                self._progress["total"] = total_steps
+                self._progress["done"] = 0
+                self._push_log(
+                    f"目标账号 {len(scoped)} 个（跳过 Free {skipped_free} / 静置 {skipped_cooldown} / 额度休眠 {skipped_quota}）"
+                )
+
+                # Phase 1: Audio probe
+                if do_audio and scoped:
+                    self._current_phase = "audio_probe"
+                    self._progress["phase_label"] = "音频探针检测中"
+                    sem = asyncio.Semaphore(max(1, hp.audio_probe_concurrency))
+
+                    async def _probe_audio(cred_obj: dict[str, Any]) -> tuple[str, dict[str, Any]]:
+                        n_s = str(cred_obj["name"])
+                        async with sem:
+                            self._progress["current_account"] = n_s
+                            res = await probe_credential_audio(cpa, cred_obj, model=hp.model, probe_url=hp.audio_probe_url)
+                            self._progress["done"] = int(self._progress["done"]) + 1
+                            st_lbl = {"ok": "通过", "unavailable": "拒收无音频", "error": "异常"}.get(res.get("status", ""), res.get("status", ""))
+                            self._push_log(f"[音频] {n_s} → {st_lbl}（{res.get('message', '')}）")
+                            return n_s, res
+
+                    a_pairs = await asyncio.gather(*(_probe_audio(c) for c in scoped))
+                    now_iso = utc_now_iso()
+                    for name, res in a_pairs:
+                        rec = self._ensure_record(st, name)
+                        rec.audio_status = res["status"]
+                        rec.audio_http_status = res.get("http_status")
+                        rec.audio_message = str(res.get("message") or "")[:240]
+                        rec.audio_checked_at = now_iso
+                        audio_results[name] = res["status"]
+                        if res["status"] == "unavailable":
+                            self._append_event(
+                                st,
+                                ProtectionEvent(
+                                    cpa_name=name,
+                                    category="health",
+                                    kind="audio_unavailable",
+                                    message=f"音频探针拒收 ({hp.model}): {rec.audio_message}",
+                                ),
+                            )
+                        elif res["status"] == "ok":
+                            self._append_event(
+                                st,
+                                ProtectionEvent(
+                                    cpa_name=name,
+                                    category="health",
+                                    kind="audio_ok",
+                                    message=f"音频探针通过 ({hp.model})",
+                                ),
+                            )
+
+                # Phase 2: Built-in candy 1+2 eval
+                if do_candy and scoped:
+                    self._current_phase = "candy_eval"
+                    self._progress["phase_label"] = "糖果首测 (1x)"
+                    try:
+                        sem_c = asyncio.Semaphore(max(1, hp.audio_probe_concurrency))
+
+                        async def _run_candy(cred_obj: dict[str, Any], runs: int, *, count_step: bool = False, tag: str = "糖果") -> tuple[str, list[bool] | None]:
+                            n_s = str(cred_obj["name"])
+                            async with sem_c:
+                                self._progress["current_account"] = n_s
+                                recs = await self._native_eval.run_candy_sync(
+                                    cpa, cred_obj, model=hp.model.strip(), effort=hp.effort.strip(), runs=runs
+                                )
+                                if count_step:
+                                    self._progress["done"] = int(self._progress["done"]) + 1
+                                if len(recs) == runs and all(r.get("status") in ("correct", "wrong") for r in recs):
+                                    ans_list = [r["status"] == "correct" for r in recs]
+                                    self._push_log(f"[{tag}] {n_s} → {'/'.join('对' if x else '错' for x in ans_list)}")
+                                    return n_s, ans_list
+                                self._push_log(f"[{tag}] {n_s} → 无有效结论")
+                                return n_s, None
+
+                        first_map = dict(await asyncio.gather(*(_run_candy(c, 1, count_step=True, tag="糖果首测") for c in scoped)))
+                        groups: dict[int, list[dict[str, Any]]] = {pol.routing.degraded_priority: [], pol.routing.normal_priority: []}
+                        now_iso = utc_now_iso()
+                        for c in scoped:
+                            name = str(c["name"])
+                            ans = first_map.get(name)
+                            rec = self._ensure_record(st, name)
+                            rec.candy_checked_at = now_iso
+                            if ans is None:
+                                rec.candy_status = "inconclusive"
+                                rec.candy_message = "首测无有效结论"
+                                candy_decisions[name] = "inconclusive"
+                                continue
+                            cur_prio = c.get("priority") if c.get("priority") is not None else 0
+                            if cur_prio == pol.routing.degraded_priority and ans[0]:
+                                groups[pol.routing.normal_priority].append(c)
+                            elif cur_prio == pol.routing.normal_priority and not ans[0]:
+                                groups[pol.routing.degraded_priority].append(c)
+                            else:
+                                rec.candy_status = "pass" if ans[0] else "degraded"
+                                rec.candy_message = "首测答对" if ans[0] else "首测答错"
+                                candy_decisions[name] = rec.candy_status
+
+                        for target_prio in (pol.routing.degraded_priority, pol.routing.normal_priority):
+                            grp = groups[target_prio]
+                            if not grp:
+                                continue
+                            want_ok = target_prio == pol.routing.normal_priority
+                            if want_ok and hp.candy_recovery_delay_sec > 0:
+                                self._current_phase = "candy_recovery_wait"
+                                self._progress["phase_label"] = f"恢复复测等待 ({hp.candy_recovery_delay_sec}s)"
+                                await self._sleep(float(hp.candy_recovery_delay_sec))
+                            self._current_phase = "candy_retest"
+                            self._progress["phase_label"] = "糖果复测 (2x)"
+                            rep_map = dict(await asyncio.gather(*(_run_candy(c, 2, tag="糖果复测") for c in grp)))
+                            now_iso = utc_now_iso()
+                            for c in grp:
+                                name = str(c["name"])
+                                ans = rep_map.get(name)
+                                rec = self._ensure_record(st, name)
+                                rec.candy_checked_at = now_iso
+                                if ans is None:
+                                    rec.candy_status = "inconclusive"
+                                    rec.candy_message = "复测无有效结论"
+                                    candy_decisions[name] = "inconclusive"
+                                elif ans == [want_ok, want_ok]:
+                                    rec.candy_status = "pass" if want_ok else "degraded"
+                                    rec.candy_message = "三次均答对" if want_ok else "三次均答错"
+                                    candy_decisions[name] = rec.candy_status
+                                    self._append_event(
+                                        st,
+                                        ProtectionEvent(
+                                            cpa_name=name,
+                                            category="health",
+                                            kind="candy_pass" if want_ok else "candy_degraded",
+                                            message=f"糖果 1+2 判定：{rec.candy_message}",
+                                        ),
+                                    )
+                                else:
+                                    rec.candy_status = "inconclusive"
+                                    rec.candy_message = "三次答题结果不一致"
+                                    candy_decisions[name] = "inconclusive"
+                    except Exception as exc:
+                        errors.append(f"candy: {exc}")
+
+                # Phase 3: Update verdict, cooldown, and reconcile via single arbiter
+                self._current_phase = "reconciling_routing"
+                self._progress["phase_label"] = "执行统一仲裁与路由同步"
+                self._progress["current_account"] = ""
+                reconcile_now = self._now()
+
+                for cred in scoped:
+                    name = str(cred["name"])
+                    rec = self._ensure_record(st, name)
+                    a_stat = audio_results.get(name)
+                    c_stat = candy_decisions.get(name)
+                    reason_text: str | None = None
+
+                    if a_stat == "unavailable" or c_stat == "degraded":
+                        rec.health_verdict = "degraded"
+                        rs: list[str] = []
+                        if a_stat == "unavailable":
+                            rs.append("音频拒收")
+                        if c_stat == "degraded":
+                            rs.append("糖果三次答错")
+                        reason_text = " + ".join(rs) or "健康巡检异常"
+                        if pol.cooldown.enabled and not is_account_in_cooldown(rec, reconcile_now):
+                            rec.cooldown_started_at = datetime.fromtimestamp(reconcile_now, tz=timezone.utc).isoformat()
+                            rec.cooldown_until = datetime.fromtimestamp(
+                                reconcile_now + float(pol.cooldown.hours) * 3600.0, tz=timezone.utc
+                            ).isoformat()
+                            rec.cooldown_reason = reason_text
+                            self._append_event(
+                                st,
+                                ProtectionEvent(
+                                    cpa_name=name,
+                                    category="cooldown",
+                                    kind="entered",
+                                    message=f"进入 {pol.cooldown.hours}h 静置隔离（{reason_text}）",
+                                ),
+                            )
+                    else:
+                        positive_a = a_stat == "ok"
+                        positive_c = c_stat == "pass"
+                        if (positive_a or positive_c) and a_stat in (None, "ok") and c_stat in (None, "pass"):
+                            rec.health_verdict = "healthy"
+                            rec.cooldown_started_at = None
+                            rec.cooldown_until = None
+                            rec.cooldown_reason = None
+                            rs = []
+                            if positive_a:
+                                rs.append("音频通过")
+                            if positive_c:
+                                rs.append("糖果通过")
+                            reason_text = " + ".join(rs)
+
+                    try:
+                        tr = await self._reconcile_routing(
+                            cpa, cred, rec, pol, reconcile_now, st, reason_override=reason_text
+                        )
+                        if tr:
+                            (degraded_notes if tr["is_degrade"] else recovered_notes).append(f"- {tr['line']}")
+                            self._push_log(f"[路由] {tr['line']}")
+                    except Exception as exc:
+                        errors.append(f"patch {name}: {exc}")
+
+                # Phase 4: Notifications
+                if is_notification_configured(pol.notifications):
+                    if degraded_notes:
+                        body = f"健康巡检 · {hp.model}\n\n" + "\n".join(degraded_notes)
+                        nres = await send_notifications(pol.notifications, "CPA 巡检：账号降智/音频异常", body, transport=self._notify_transport)
+                        if not nres["ok"] and nres["errors"]:
+                            errors.append("notify: " + "; ".join(nres["errors"]))
+                    if recovered_notes:
+                        body = f"健康巡检 · {hp.model}\n\n" + "\n".join(recovered_notes)
+                        nres = await send_notifications(pol.notifications, "CPA 巡检：账号恢复正常", body, transport=self._notify_transport)
+                        if not nres["ok"] and nres["errors"]:
+                            errors.append("notify: " + "; ".join(nres["errors"]))
+
+                st.last_health_run_at = utc_now_iso()
+                st.last_health_summary = (
+                    f"巡检 {len(scoped)} 号（跳过 Free {skipped_free} / 静置 {skipped_cooldown} / 额度休眠 {skipped_quota}），"
+                    f"降权 {len(degraded_notes)}，恢复 {len(recovered_notes)}"
+                )
+                st.last_error = "; ".join(errors) if errors else None
+                self._append_event(st, ProtectionEvent(category="health", kind="run", message=st.last_health_summary))
+                self._progress["phase_label"] = "已完成"
+                self._progress["current_account"] = ""
+                self._progress["finished_at"] = st.last_health_run_at
+                self._progress["done"] = self._progress["total"]
+                self._push_log(f"巡检完成：{st.last_health_summary}")
+                await self.store.save_protection_state(st)
+                return self.get_snapshot(state=st)
+            finally:
+                self._health_running = False
+                self._current_phase = None
