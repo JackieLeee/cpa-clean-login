@@ -592,3 +592,34 @@ def test_classify_auth_probe_and_proxy_history(tmp_store: StateStore) -> None:
         assert loaded.to_public().bound_history_count == 2
 
     asyncio.run(_run())
+
+
+@pytest.mark.asyncio
+async def test_priority_guard_does_not_clobber_health_degraded_accounts(tmp_store: StateStore) -> None:
+    from cpa_cockpit.models import AccountHealthRecord, PriorityGuardPolicyUpdate
+    from cpa_cockpit.priority_guard import PriorityGuardService
+
+    mock_cpa = MockHealthCPA()
+    # Both accounts currently demoted at P=0
+    mock_cpa.credentials[0]["priority"] = 0  # codex-audio-bad
+    mock_cpa.credentials[1]["priority"] = 0  # codex-recover
+
+    # Mark codex-audio-bad as degraded in Health Engine
+    hst = tmp_store.get_health_engine_state()
+    hst.policy.adjust_priority = True
+    hst.accounts["codex-audio-bad+1@icloud.com-plus.json"] = AccountHealthRecord(
+        cpa_name="codex-audio-bad+1@icloud.com-plus.json",
+        audio_status="unavailable",
+        health_verdict="degraded",
+    )
+    await tmp_store.save_health_engine_state(hst)
+
+    cpa_client = CPAClient("http://127.0.0.1:8317", "k", transport=mock_cpa.transport())
+    guard = PriorityGuardService(tmp_store, lambda: cpa_client)
+    await guard.update_policy(PriorityGuardPolicyUpdate(enabled=True))
+    await guard.poll_once(apply_changes=True)
+
+    # Health-degraded account MUST stay at P=0 despite 529=0!
+    assert mock_cpa.credentials[0]["priority"] == 0
+    # Healthy account with 529=0 recovers to P=100 normally!
+    assert mock_cpa.credentials[1]["priority"] == 100

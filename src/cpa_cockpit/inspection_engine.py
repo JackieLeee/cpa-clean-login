@@ -636,6 +636,9 @@ class HealthEngineService:
                 self._current_phase = "reconciling_routing"
                 self._progress["phase_label"] = "同步 CPA 路由优先级"
                 self._progress["current_account"] = ""
+                guard_state = self.store.get_priority_guard_state()
+                guard_now = self._now()
+                guard_cutoff = guard_now - (guard_state.policy.window_minutes * 60.0)
                 cred_by_name = {str(c.get("name")): c for c in scoped if c.get("name")}
                 for name, cred in cred_by_name.items():
                     rec = self._ensure_record(st, name)
@@ -680,6 +683,22 @@ class HealthEngineService:
 
                     cur_prio = cred.get("priority") if cred.get("priority") is not None else 0
                     cur_weight = cred.get("weight") if cred.get("weight") is not None else 1
+                    # Respect active 529-guard ceiling so health pass does not override 529 demotion
+                    if guard_state.policy.enabled and target_prio > cur_prio:
+                        g_acct = guard_state.accounts.get(name)
+                        if g_acct is not None and g_acct.hit_timestamps:
+                            w_hits = sum(1 for ts in g_acct.hit_timestamps if ts >= guard_cutoff)
+                            if w_hits > 0:
+                                from .priority_guard import resolve_tier
+
+                                g_tier = resolve_tier(w_hits, guard_state.policy.tiers)
+                                if g_tier.priority < target_prio:
+                                    self._push_log(
+                                        f"[路由] {name} 暂缓恢复至 P={target_prio}：529 窗口内仍有 {w_hits} 次命中（保持上限 P={g_tier.priority}）"
+                                    )
+                                    target_prio = g_tier.priority
+                                    if policy.sync_weight and guard_state.policy.sync_weight:
+                                        target_weight = min(target_weight, g_tier.weight) if target_weight is not None else g_tier.weight
                     need_prio = cur_prio != target_prio
                     need_weight = target_weight is not None and cur_weight != target_weight
                     if not (need_prio or need_weight):

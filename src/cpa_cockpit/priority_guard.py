@@ -325,6 +325,18 @@ class PriorityGuardService:
             if effective_apply:
                 window_cutoff = now - (state.policy.window_minutes * 60.0)
                 locked_set = set(state.policy.locked_accounts)
+                health_state = self.store.get_health_engine_state()
+                health_degraded_set = (
+                    {
+                        hname
+                        for hname, hrec in health_state.accounts.items()
+                        if hrec.health_verdict == "degraded"
+                        or hrec.audio_status == "unavailable"
+                        or hrec.candy_status == "degraded"
+                    }
+                    if health_state.policy.adjust_priority
+                    else set()
+                )
                 for cred in creds:
                     cpa_name = cred.get("name") or ""
                     if not cpa_name or cpa_name in locked_set:
@@ -338,6 +350,12 @@ class PriorityGuardService:
                     tier = resolve_tier(window_hits, state.policy.tiers)
                     cur_prio = cred.get("priority") if cred.get("priority") is not None else 0
                     cur_weight = cred.get("weight") if cred.get("weight") is not None else 1
+                    degraded = tier.priority < cur_prio or (
+                        tier.priority == cur_prio and state.policy.sync_weight and tier.weight < cur_weight
+                    )
+                    # Do NOT let 529 guard (529=0) clobber an account degraded by Health Engine
+                    if cpa_name in health_degraded_set and not degraded:
+                        continue
                     need_prio = cur_prio != tier.priority
                     need_weight = state.policy.sync_weight and cur_weight != tier.weight
                     if not (need_prio or need_weight):
