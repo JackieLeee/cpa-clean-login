@@ -402,10 +402,26 @@ function renderPriorityGuard() {
   }
 
   const lastPoll = g.last_poll_at ? new Date(g.last_poll_at).toLocaleTimeString() : '尚未巡检';
-  const errPart = g.last_error ? ` · 错误: ${g.last_error}` : '';
-  summary.textContent =
-    `窗口 ${p.window_minutes ?? 60} 分钟 · 间隔 ${p.poll_interval_sec ?? 15}s · ` +
-    `窗口内 529 共 ${g.total_hits_window ?? 0} 次（降权 ${g.degraded_accounts ?? 0} 个号） · 最近: ${lastPoll}${errPart}`;
+  const hits = g.total_hits_window ?? 0;
+  const degraded = g.degraded_accounts ?? 0;
+  const hitsCls = hits === 0 ? 'chip-ok' : hits < 3 ? 'chip-warn' : 'chip-danger';
+  const degradedCls = degraded === 0 ? 'chip-muted' : 'chip-danger';
+  const errChip = g.last_error
+    ? `<span class="deck-chip chip-danger" title="${escapeHtml(g.last_error)}">异常: ${escapeHtml(g.last_error)}</span>`
+    : '';
+  summary.innerHTML =
+    `<span class="deck-group" title="守护参数">` +
+      `<span class="deck-chip chip-info">窗口 ${escapeHtml(p.window_minutes ?? 60)}m</span>` +
+      `<span class="deck-chip chip-muted">间隔 ${escapeHtml(p.poll_interval_sec ?? 15)}s</span>` +
+    `</span>` +
+    `<span class="deck-group" title="窗口命中与降权">` +
+      `<span class="deck-chip ${hitsCls}">529: ${hits} 次</span>` +
+      `<span class="deck-chip ${degradedCls}">降权 ${degraded} 号</span>` +
+    `</span>` +
+    `<span class="deck-group" title="最近扫描">` +
+      `<span class="deck-chip chip-muted">最近 ${escapeHtml(lastPoll)}</span>` +
+      errChip +
+    `</span>`;
 
   logsHint.classList.toggle('hidden', !g.logs_disabled);
   updateAccountsHealthHint();
@@ -791,6 +807,43 @@ function scheduleHealthPolling() {
   }, 2500);
 }
 
+function formatCountdown(targetIso) {
+  if (!targetIso) return '';
+  const diffSec = Math.floor((new Date(targetIso).getTime() - Date.now()) / 1000);
+  if (Number.isNaN(diffSec)) return '';
+  if (diffSec <= 0) return '即将执行';
+  const h = Math.floor(diffSec / 3600);
+  const m = Math.floor((diffSec % 3600) / 60);
+  const s = diffSec % 60;
+  const pad = (n) => String(n).padStart(2, '0');
+  return h > 0 ? `${pad(h)}:${pad(m)}:${pad(s)}` : `${pad(m)}:${pad(s)}`;
+}
+
+function updateHealthCountdownChip() {
+  const el = $('healthCountdownChip');
+  const h = state.healthEngine;
+  if (!el || !h) return;
+  if (h.running || state.busy.runningHealth) {
+    el.textContent = '巡检执行中…';
+    el.className = 'deck-chip chip-info';
+    return;
+  }
+  if (!h.policy?.enabled || !h.next_run_at) {
+    el.textContent = '未开启定时';
+    el.className = 'deck-chip chip-muted';
+    return;
+  }
+  const cd = formatCountdown(h.next_run_at);
+  el.textContent = cd === '即将执行' ? '下次: 即将执行' : `下次: ${cd}`;
+  el.className = 'deck-chip chip-live';
+}
+
+let healthCountdownTimer = null;
+function ensureHealthCountdownTimer() {
+  if (healthCountdownTimer) return;
+  healthCountdownTimer = setInterval(updateHealthCountdownChip, 1000);
+}
+
 function renderHealthEngine() {
   const h = state.healthEngine;
   const toggle = $('healthEnabledToggle');
@@ -833,12 +886,45 @@ function renderHealthEngine() {
 
   const lastRun = h.last_run_at ? new Date(h.last_run_at).toLocaleTimeString() : '尚未巡检';
   const c = h.counts || {};
+  const healthyCnt = c.healthy ?? 0;
+  const degradedCnt = c.degraded ?? 0;
+  const audioBadCnt = c.audio_unavailable ?? 0;
   const notifLabel = h.notifications_configured ? '通知已配' : '未配通知';
-  const candyLabel = h.candy_plugin_available === false ? '糖果插件未装' : p.enable_candy_eval ? '糖果1+2' : '糖果关';
+  const notifCls = h.notifications_configured ? 'chip-ok' : 'chip-warn';
+  const candyLabel = p.enable_candy_eval ? '内置糖果 1+2' : '糖果关';
+  const candyCls = p.enable_candy_eval ? 'chip-purple' : 'chip-muted';
   const audioLabel = p.enable_audio_probe ? '音频探针' : '音频关';
-  const errNote = h.last_error ? ` · ${h.last_error}` : '';
-  summary.textContent =
-    `${p.model || 'gpt-6.3-astra'} · ${audioLabel} + ${candyLabel} · 健康 ${c.healthy ?? 0} / 异常 ${c.degraded ?? 0}（无音频 ${c.audio_unavailable ?? 0}） · ${notifLabel} · 最近: ${lastRun}${errNote}`;
+  const audioCls = p.enable_audio_probe ? 'chip-cyan' : 'chip-muted';
+  const nextInitial = isRunning
+    ? '巡检执行中…'
+    : p.enabled && h.next_run_at
+    ? (() => {
+        const cd = formatCountdown(h.next_run_at);
+        return cd === '即将执行' ? '下次: 即将执行' : `下次: ${cd}`;
+      })()
+    : '未开启定时';
+  const nextCls = isRunning ? 'chip-info' : p.enabled && h.next_run_at ? 'chip-live' : 'chip-muted';
+  const errChip = h.last_error
+    ? `<span class="deck-chip chip-danger" title="${escapeHtml(h.last_error)}">${escapeHtml(h.last_error)}</span>`
+    : '';
+  summary.innerHTML =
+    `<span class="deck-group" title="巡检策略">` +
+      `<span class="deck-chip chip-info">${escapeHtml(p.model || 'gpt-6.3-astra')}</span>` +
+      `<span class="deck-chip ${audioCls}">${audioLabel}</span>` +
+      `<span class="deck-chip ${candyCls}">${candyLabel}</span>` +
+    `</span>` +
+    `<span class="deck-group" title="最近结果">` +
+      `<span class="deck-chip ${healthyCnt > 0 ? 'chip-ok' : 'chip-muted'}">健康 ${healthyCnt}</span>` +
+      `<span class="deck-chip ${degradedCnt > 0 ? 'chip-danger' : 'chip-muted'}">异常 ${degradedCnt}</span>` +
+      `<span class="deck-chip ${audioBadCnt > 0 ? 'chip-warn' : 'chip-muted'}">无音频 ${audioBadCnt}</span>` +
+    `</span>` +
+    `<span class="deck-group" title="定时与告警">` +
+      `<span id="healthCountdownChip" class="deck-chip ${nextCls}">${escapeHtml(nextInitial)}</span>` +
+      `<span class="deck-chip chip-muted">最近 ${escapeHtml(lastRun)}</span>` +
+      `<span class="deck-chip ${notifCls}">${notifLabel}</span>` +
+      errChip +
+    `</span>`;
+  ensureHealthCountdownTimer();
   updateAccountsHealthHint();
 }
 
@@ -880,8 +966,11 @@ function renderAccounts() {
             </td>
           </tr>`;
       }
+      const isQuotaErr = String(a.cpa_status_message || '').trim().toLowerCase() === 'credential_quota';
       const cpaBadge = a.requires_sign_in
         ? '<span class="pill pill-danger">需续登</span>'
+        : isQuotaErr
+        ? '<span class="pill pill-warn" title="CPA 返回 credential_quota">额度耗尽</span>'
         : a.disabled
         ? '<span class="pill pill-muted">已禁用</span>'
         : a.missing_in_cpa

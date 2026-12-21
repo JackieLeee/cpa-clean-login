@@ -147,6 +147,21 @@ class HealthEngineService:
         raw["notifications"] = redact_notification_config(policy.notifications)
         return raw
 
+    def _compute_next_run_at(self, st: HealthEngineState) -> str | None:
+        if not st.policy.enabled:
+            return None
+        from datetime import datetime, timezone
+
+        interval_sec = max(60.0, float(st.policy.interval_minutes) * 60.0)
+        if st.last_run_at:
+            try:
+                last_dt = datetime.fromisoformat(st.last_run_at.replace("Z", "+00:00"))
+                target_ts = last_dt.astimezone(timezone.utc).timestamp() + interval_sec
+                return datetime.fromtimestamp(target_ts, tz=timezone.utc).isoformat()
+            except Exception:
+                pass
+        return datetime.fromtimestamp(self._now() + interval_sec, tz=timezone.utc).isoformat()
+
     def get_snapshot(self, *, state: HealthEngineState | None = None) -> dict[str, Any]:
         st = state or self.store.get_health_engine_state()
         healthy = sum(1 for a in st.accounts.values() if a.health_verdict == "healthy")
@@ -157,9 +172,10 @@ class HealthEngineService:
             "running": self._running,
             "current_phase": self._current_phase,
             "last_run_at": st.last_run_at,
+            "next_run_at": self._compute_next_run_at(st),
             "last_run_summary": st.last_run_summary,
             "last_error": st.last_error,
-            "candy_plugin_available": st.candy_plugin_available,
+            "candy_plugin_available": True,
             "notifications_configured": is_notification_configured(st.policy.notifications),
             "counts": {
                 "tracked": len(st.accounts),

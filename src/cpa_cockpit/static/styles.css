@@ -438,8 +438,50 @@ body.is-embedded .main-content { padding: 14px 16px 32px; }
   font-size: 12px;
   color: var(--muted);
   line-height: 1.45;
-  min-height: 18px;
+  min-height: 24px;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
 }
+.deck-group {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 6px;
+  border-radius: 8px;
+  background: var(--surface-2, rgba(148, 163, 184, 0.08));
+  border: 1px solid var(--border);
+}
+.deck-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 7px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1.35;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+  border: 1px solid transparent;
+}
+.deck-chip.chip-muted { color: var(--muted); background: rgba(148, 163, 184, 0.12); border-color: rgba(148, 163, 184, 0.18); }
+.deck-chip.chip-info { color: #38bdf8; background: rgba(56, 189, 248, 0.12); border-color: rgba(56, 189, 248, 0.25); }
+.deck-chip.chip-cyan { color: #22d3ee; background: rgba(34, 211, 238, 0.12); border-color: rgba(34, 211, 238, 0.25); }
+.deck-chip.chip-purple { color: #c084fc; background: rgba(192, 132, 252, 0.12); border-color: rgba(192, 132, 252, 0.25); }
+.deck-chip.chip-ok { color: #4ade80; background: rgba(34, 197, 94, 0.12); border-color: rgba(34, 197, 94, 0.25); }
+.deck-chip.chip-warn { color: #fbbf24; background: rgba(245, 158, 11, 0.12); border-color: rgba(245, 158, 11, 0.28); }
+.deck-chip.chip-danger { color: #f87171; background: rgba(239, 68, 68, 0.14); border-color: rgba(239, 68, 68, 0.30); }
+.deck-chip.chip-live { color: #34d399; background: rgba(16, 185, 129, 0.14); border-color: rgba(16, 185, 129, 0.32); font-weight: 600; }
+:root[data-theme="light"] .deck-chip.chip-info { color: #0284c7; }
+:root[data-theme="light"] .deck-chip.chip-cyan { color: #0891b2; }
+:root[data-theme="light"] .deck-chip.chip-purple { color: #9333ea; }
+:root[data-theme="light"] .deck-chip.chip-ok { color: #16a34a; }
+:root[data-theme="light"] .deck-chip.chip-warn { color: #d97706; }
+:root[data-theme="light"] .deck-chip.chip-danger { color: #dc2626; }
+:root[data-theme="light"] .deck-chip.chip-live { color: #059669; }
 .deck-actions {
   margin-top: auto;
   padding-top: 4px;

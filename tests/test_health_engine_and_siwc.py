@@ -554,3 +554,15 @@ def test_siwc_bind_isolated_flow_and_health_endpoints(
         assert clr.status_code == 200
         st3 = client.get("/api/eval/state", headers=_headers()).json()
         assert all(not a["candies"] and not a["pelicans"] for a in st3["accounts"])
+
+        # Scheduled health engine exposes next_run_at & built-in candy availability
+        he_off = client.get("/api/health-engine", headers=_headers()).json()
+        assert he_off["next_run_at"] is None
+        assert he_off["candy_plugin_available"] is True
+        he_on = client.put(
+            "/api/health-engine/policy",
+            headers=_headers(),
+            json={"enabled": True, "interval_minutes": 180},
+        )
+        assert he_on.status_code == 200
+        assert he_on.json()["next_run_at"] is not None
