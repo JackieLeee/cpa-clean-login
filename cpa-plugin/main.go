@@ -62,7 +62,7 @@ const (
 	pluginRepo                  = "https://github.com/JackieLeee/cpa-clean-login"
 	pluginLogo                  = "https://raw.githubusercontent.com/JackieLeee/cpa-clean-login/main/src/cpa_clean_login/static/favicon.svg"
 	managementStatusPath        = "/plugins/cpa-clean-login/status"
-	resourceRootPath            = "/"
+	resourceUIPath              = "/v0/resource/plugins/cpa-clean-login/ui"
 )
 
 var currentConfig atomic.Value
@@ -222,13 +222,15 @@ func handleMethod(method string, request []byte) ([]byte, error) {
 				Description: "Checks reachability of the external cpa-clean-login sidecar.",
 			}},
 			Resources: []managementResource{{
-				Path:        resourceRootPath,
+				Path:        resourceUIPath,
 				Menu:        cfg.MenuTitle,
 				Description: "Camoucat 指纹隔离登录、Clash 代理池、SIWC 绑定与健康巡检控制台。",
 			}},
 		})
 	case "management.handle":
 		return okEnvelope(handleManagement(request))
+	case "plugin.quiesce":
+		return okEnvelope(map[string]any{})
 	default:
 		return errorEnvelope("unknown_method", "unknown method: "+method), nil
 	}

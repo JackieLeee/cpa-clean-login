@@ -172,8 +172,16 @@ func renderEmbedHTML(cfg pluginConfig) []byte {
       });
       function checkStatus() {
         fetch(statusUrl, { credentials: 'same-origin' })
-          .then(function (r) { return r.json(); })
+          .then(function (r) {
+            if (r.status === 401 || r.status === 403) {
+              badge.className = 'badge ok';
+              badge.textContent = '已挂载';
+              return null;
+            }
+            return r.json();
+          })
           .then(function (d) {
+            if (!d) return;
             if (d && d.reachable) {
               badge.className = 'badge ok';
               badge.textContent = '在线';

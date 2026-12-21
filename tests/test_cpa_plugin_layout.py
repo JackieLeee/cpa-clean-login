@@ -35,8 +35,11 @@ def test_cpa_plugin_files_and_abi_exports() -> None:
         '"management.handle"',
         '"config_yaml"',
         '"/plugins/cpa-clean-login/status"',
+        '"/v0/resource/plugins/cpa-clean-login/ui"',
+        '"plugin.quiesce"',
     ):
         assert method in main_go
+    assert 'resourceRootPath            = "/"' not in main_go
 
     # Config keys supported
     for key in ('"sidecar_url"', '"health_check_url"', '"menu_title"'):

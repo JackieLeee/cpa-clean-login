@@ -48,7 +48,7 @@ systemctl --user restart cliproxyapi.service
 
 ## 接口说明
 
-- 菜单资源：`GET /v0/resource/plugins/cpa-clean-login/`（返回内嵌 `iframe` 页面）
+- 菜单资源：`GET /v0/resource/plugins/cpa-clean-login/ui`（返回内嵌 `iframe` 页面）
 - 在线状态探针：`GET /v8/management/plugins/cpa-clean-login/status`（由 CPA 探测 `health_check_url/api/auth/status`）
 
 > 若 CPAMP 通过 HTTPS 访问而 `sidecar_url` 为 HTTP，浏览器可能拦截混合内容 iframe；此时点击工具栏右上角「新窗口打开」或为 `login.lan` 配置 HTTPS 即可。
