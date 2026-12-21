@@ -85,10 +85,7 @@ async def probe_credential_audio(
                 "content": [
                     {
                         "type": "input_audio",
-                        "input_audio": {
-                            "data": wav_b64,
-                            "format": "wav",
-                        },
+                        "audio_url": f"data:audio/wav;base64,{wav_b64}",
                     },
                     {"type": "input_text", "text": "ok"},
                 ],

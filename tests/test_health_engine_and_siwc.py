@@ -123,6 +123,10 @@ class MockHealthCPA:
                 idx = body.get("auth_index")
                 req_data = body.get("data") or ""
                 if '"input_audio"' in req_data:
+                    parsed_audio = json.loads(req_data)
+                    first_part = parsed_audio["input"][0]["content"][0]
+                    assert first_part["type"] == "input_audio"
+                    assert first_part["audio_url"].startswith("data:audio/wav;base64,")
                     if idx == "idx-bad":
                         return httpx.Response(
                             200,
