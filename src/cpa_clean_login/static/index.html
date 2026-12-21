@@ -74,11 +74,26 @@
         <div id="cpaAlertBanner" class="alert alert-warn hidden"></div>
 
         <div class="stats-grid stats-grid-5" id="accountStats">
-          <div class="stat-card"><span class="stat-label">CPA Codex 账号</span><strong id="statTotal">0</strong></div>
-          <div class="stat-card"><span class="stat-label">已指纹隔离</span><strong id="statIsolated">0</strong></div>
-          <div class="stat-card"><span class="stat-label">代理漂移告警</span><strong id="statDrift">0</strong></div>
-          <div class="stat-card"><span class="stat-label">待重新登录</span><strong id="statRelogin">0</strong></div>
-          <div class="stat-card"><span class="stat-label">指纹异常/不符</span><strong id="statFpWarn">0</strong></div>
+          <button type="button" class="health-kpi stat-kpi-info" data-akpi="all">
+            <span class="kpi-dot dot-info"></span>
+            <div><span class="stat-label">CPA Codex 账号</span><strong id="statTotal">0</strong></div>
+          </button>
+          <button type="button" class="health-kpi stat-kpi-ok" data-akpi="all">
+            <span class="kpi-dot dot-ok"></span>
+            <div><span class="stat-label">已指纹隔离</span><strong id="statIsolated">0</strong></div>
+          </button>
+          <button type="button" class="health-kpi stat-kpi-warn" data-akpi="drift" id="statCardDrift">
+            <span class="kpi-dot dot-warn"></span>
+            <div><span class="stat-label">代理漂移告警</span><strong id="statDrift">0</strong></div>
+          </button>
+          <button type="button" class="health-kpi stat-kpi-danger" data-akpi="relogin" id="statCardRelogin">
+            <span class="kpi-dot dot-danger"></span>
+            <div><span class="stat-label">待重新登录</span><strong id="statRelogin">0</strong></div>
+          </button>
+          <button type="button" class="health-kpi stat-kpi-purple" data-akpi="fp_warn" id="statCardFpWarn">
+            <span class="kpi-dot dot-purple"></span>
+            <div><span class="stat-label">指纹异常/不符</span><strong id="statFpWarn">0</strong></div>
+          </button>
         </div>
 
         <div class="compact-status-strip" id="accountsHealthHintBar">

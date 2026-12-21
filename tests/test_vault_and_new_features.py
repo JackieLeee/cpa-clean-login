@@ -122,6 +122,18 @@ def test_abnormal_accounts_sorted_right_below_pending_vault(
     )
     fake_cpa.credentials.append(
         {
+            "name": "codex-unavail@example.com.json",
+            "provider": "codex",
+            "auth_index": "idx-unavail",
+            "email": "unavail@example.com",
+            "status": "active",
+            "unavailable": True,
+            "priority": 0,
+            "weight": 1,
+        }
+    )
+    fake_cpa.credentials.append(
+        {
             "name": "codex-disabled@example.com.json",
             "provider": "codex",
             "auth_index": "idx-disabled",
@@ -150,6 +162,7 @@ def test_abnormal_accounts_sorted_right_below_pending_vault(
         assert emails == [
             "pending@icloud.com",
             "relogin@example.com",
+            "unavail@example.com",
             "existing@example.com",
             "disabled@example.com",
         ]

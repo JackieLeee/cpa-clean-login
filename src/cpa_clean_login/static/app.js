@@ -235,9 +235,10 @@ function isAbnormalAccount(a) {
 
 function accountSortTier(a) {
   if (a.vault_only) return 0;
-  if (isAbnormalAccount(a)) return 1;
-  if (a.disabled) return 3;
-  return 2;
+  if (a.requires_sign_in) return 1;
+  if (isAbnormalAccount(a)) return 2;
+  if (a.disabled) return 4;
+  return 3;
 }
 
 function getFilteredSortedAccounts() {
@@ -289,11 +290,16 @@ async function loadAccounts() {
   const uncheckedCount = state.accounts.filter((a) => accountMatchesFilter(a, 'unchecked')).length;
   const missingCount = stats.missing_in_cpa ?? state.accounts.filter((a) => a.missing_in_cpa).length;
 
+  const driftCnt = stats.drift ?? state.accounts.filter((a) => a.proxy_drift).length;
+  const reloginCnt = stats.requires_sign_in ?? state.accounts.filter((a) => a.requires_sign_in).length;
   $('statTotal').textContent = stats.total ?? 0;
   $('statIsolated').textContent = stats.isolated ?? 0;
-  $('statDrift').textContent = stats.drift ?? 0;
-  $('statRelogin').textContent = stats.requires_sign_in ?? 0;
+  $('statDrift').textContent = driftCnt;
+  $('statRelogin').textContent = reloginCnt;
   if ($('statFpWarn')) $('statFpWarn').textContent = fpWarnCount;
+  $('statCardDrift')?.classList.toggle('stat-kpi-warn-active', driftCnt > 0);
+  $('statCardRelogin')?.classList.toggle('stat-kpi-alert', reloginCnt > 0);
+  $('statCardFpWarn')?.classList.toggle('stat-kpi-purple-active', fpWarnCount > 0);
 
   const setCount = (id, val) => { const el = $(id); if (el) el.textContent = val; };
   setCount('fcAll', state.accounts.length);
@@ -3379,6 +3385,16 @@ function bindEvents() {
   $('accountSortSelect')?.addEventListener('change', (e) => {
     state.accountSort = e.target.value || 'default';
     renderAccounts();
+  });
+  $('accountStats')?.querySelectorAll('.health-kpi[data-akpi]').forEach((card) => {
+    card.addEventListener('click', () => {
+      const f = card.dataset.akpi || 'all';
+      state.accountFilter = f;
+      $('accountFilterPills')?.querySelectorAll('.filter-pill').forEach((b) => {
+        b.classList.toggle('active', b.dataset.filter === f);
+      });
+      renderAccounts();
+    });
   });
 
   // Proxies toolbar filters, search, sort & KPI shortcuts

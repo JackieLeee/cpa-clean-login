@@ -553,12 +553,13 @@ class SessionManager:
         def _account_sort_tier(row: dict[str, Any]) -> int:
             if row.get("vault_only"):
                 return 0
+            if row.get("requires_sign_in"):
+                return 1
             cpa_st = str(row.get("cpa_status") or "").strip().lower()
             id_info = row.get("identity") or {}
             chk = row.get("last_identity_check") or {}
-            is_abnormal = bool(
-                row.get("requires_sign_in")
-                or row.get("unavailable")
+            is_other_abnormal = bool(
+                row.get("unavailable")
                 or row.get("missing_in_cpa")
                 or row.get("proxy_drift")
                 or row.get("audio_status") == "unavailable"
@@ -569,11 +570,11 @@ class SessionManager:
                 or chk.get("status") in ("fail", "error")
                 or (cpa_st and cpa_st not in ("active", "disabled", "pending_login"))
             )
-            if is_abnormal:
-                return 1
+            if is_other_abnormal:
+                return 2
             if row.get("disabled"):
-                return 3
-            return 2
+                return 4
+            return 3
 
         all_rows = sorted(pending_vault_rows + merged, key=_account_sort_tier)
 

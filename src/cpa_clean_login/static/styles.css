@@ -379,9 +379,35 @@ body.is-embedded .main-content { padding: 14px 16px 32px; }
 .health-kpi strong { font-size: 22px; font-weight: 700; font-variant-numeric: tabular-nums; line-height: 1.2; }
 .kpi-dot { width: 10px; height: 10px; border-radius: 50%; flex-shrink: 0; }
 .dot-ok { background: var(--success); box-shadow: 0 0 0 4px rgba(34, 197, 94, 0.16); }
-.dot-danger { background: var(--danger); box-shadow: 0 0 0 4px rgba(239, 68, 68, 0.16); }
+.dot-danger { background: var(--danger); box-shadow: 0 0 0 4px rgba(239, 68, 68, 0.18); }
 .dot-warn { background: var(--warn); box-shadow: 0 0 0 4px rgba(245, 158, 11, 0.16); }
+.dot-info { background: var(--accent); box-shadow: 0 0 0 4px rgba(56, 189, 248, 0.16); }
+.dot-purple { background: #a78bfa; box-shadow: 0 0 0 4px rgba(167, 139, 250, 0.16); }
 .dot-muted { background: var(--muted); box-shadow: 0 0 0 4px rgba(148, 163, 184, 0.15); }
+
+.stat-kpi-info strong { color: var(--accent); }
+.stat-kpi-ok strong { color: var(--success); }
+.stat-kpi-warn strong { color: var(--warn); }
+.stat-kpi-danger strong { color: var(--danger); }
+.stat-kpi-purple strong { color: #a78bfa; }
+
+.stat-kpi-info { border-color: rgba(56, 189, 248, 0.25); background: linear-gradient(135deg, rgba(56, 189, 248, 0.06), var(--surface) 65%); }
+.stat-kpi-ok { border-color: rgba(34, 197, 94, 0.25); background: linear-gradient(135deg, rgba(34, 197, 94, 0.06), var(--surface) 65%); }
+.stat-kpi-warn { border-color: rgba(245, 158, 11, 0.25); background: linear-gradient(135deg, rgba(245, 158, 11, 0.06), var(--surface) 65%); }
+.stat-kpi-danger { border-color: rgba(239, 68, 68, 0.28); background: linear-gradient(135deg, rgba(239, 68, 68, 0.07), var(--surface) 65%); }
+.stat-kpi-purple { border-color: rgba(167, 139, 250, 0.26); background: linear-gradient(135deg, rgba(167, 139, 250, 0.06), var(--surface) 65%); }
+.stat-kpi-alert {
+  border-color: rgba(239, 68, 68, 0.55) !important;
+  background: linear-gradient(135deg, rgba(239, 68, 68, 0.14), var(--surface) 70%) !important;
+}
+.stat-kpi-warn-active {
+  border-color: rgba(245, 158, 11, 0.5) !important;
+  background: linear-gradient(135deg, rgba(245, 158, 11, 0.13), var(--surface) 70%) !important;
+}
+.stat-kpi-purple-active {
+  border-color: rgba(167, 139, 250, 0.5) !important;
+  background: linear-gradient(135deg, rgba(167, 139, 250, 0.13), var(--surface) 70%) !important;
+}
 
 .control-deck {
   display: grid;
