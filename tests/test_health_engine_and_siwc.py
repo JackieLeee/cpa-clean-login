@@ -623,3 +623,29 @@ async def test_priority_guard_does_not_clobber_health_degraded_accounts(tmp_stor
     assert mock_cpa.credentials[0]["priority"] == 0
     # Healthy account with 529=0 recovers to P=100 normally!
     assert mock_cpa.credentials[1]["priority"] == 100
+
+
+def test_siwc_fields_and_auto_siwc_setting(tmp_store: StateStore) -> None:
+    from cpa_cockpit.config import merge_settings_update, to_public_settings
+    from cpa_cockpit.cpa_client import _normalize_credential_item
+    from cpa_cockpit.models import SettingsUpdateRequest
+
+    item = _normalize_credential_item(
+        {
+            "name": "codex-s@icloud.com.json",
+            "provider": "codex",
+            "siwc_bind_supported": True,
+            "siwc_bound": False,
+            "siwc_status": "off",
+            "use_siwc": False,
+        }
+    )
+    assert item["siwc_bind_supported"] is True
+    assert item["siwc_bound"] is False
+    assert item["siwc_status"] == "off"
+    assert item["use_siwc"] is False
+
+    cfg = tmp_store.get_config()
+    assert to_public_settings(cfg).auto_siwc_on_new is False
+    updated = merge_settings_update(cfg, SettingsUpdateRequest(auto_siwc_on_new=True))
+    assert to_public_settings(updated).auto_siwc_on_new is True

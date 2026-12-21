@@ -158,6 +158,10 @@ def _normalize_credential_item(item: dict[str, Any]) -> dict[str, Any]:
         "updated_at": item.get("updated_at") or item.get("modtime"),
         "access_token_expires_at": item.get("access_token_expires_at"),
         "next_refresh_after": item.get("next_refresh_after"),
+        "siwc_bind_supported": item.get("siwc_bind_supported") if isinstance(item.get("siwc_bind_supported"), bool) else None,
+        "siwc_bound": item.get("siwc_bound") if isinstance(item.get("siwc_bound"), bool) else None,
+        "siwc_status": item.get("siwc_status"),
+        "use_siwc": item.get("use_siwc") if isinstance(item.get("use_siwc"), bool) else None,
     }
 
 

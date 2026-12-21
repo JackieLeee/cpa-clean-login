@@ -1154,6 +1154,11 @@ function renderAccounts() {
       const displayName = a.email || a.cpa_name;
       const wsPill = a.cpa_websockets === true ? '<span class="pill pill-ok pill-xs" title="CPA 已开启 websockets: true">WS</span>' : '';
       const vaultPill = a.has_vault ? '<span class="pill pill-info pill-xs" title="凭据库已保存账号密码/2FA">凭据</span>' : '';
+      const siwcPill = a.siwc_bound === true
+        ? `<span class="pill pill-ok pill-xs" title="SIWC 已绑定（${escapeHtml(a.siwc_status || 'bound')}${a.use_siwc ? ' · 已启用' : ''}）">SIWC</span>`
+        : a.siwc_bind_supported === true
+        ? '<span class="pill pill-muted pill-xs" title="SIWC 未绑定（可从 ··· 或详情抽屉发起绑定）">SIWC:未绑</span>'
+        : '';
       const subText = `${a.cpa_name}${a.plan_type ? ` · ${a.plan_type}` : ''}`;
 
       const abnormalCls = isAbnormalAccount(a) ? ' class="acct-abnormal-row"' : '';
@@ -1162,7 +1167,7 @@ function renderAccounts() {
           <td>
             <div class="cell-main">
               <span class="cell-email" data-act="drawer" data-name="${escapeHtml(a.cpa_name)}" title="点击查看详情：${escapeHtml(displayName)}">${escapeHtml(displayName)}</span>
-              ${wsPill}${vaultPill}
+              ${wsPill}${vaultPill}${siwcPill}
             </div>
             <div class="cell-sub" title="${escapeHtml(subText)}">${escapeHtml(subText)}</div>
           </td>
@@ -3583,11 +3588,25 @@ function startSessionPolling() {
       state.activeSession = res.session;
       renderWorkspace();
       if (prevStatus !== res.session.status && res.session.status === 'done') {
-        showToast(`登录完成！已归档账号 ${res.session.result_cpa_name || ''}`);
+        const doneSess = res.session;
+        showToast(`登录完成！已归档账号 ${doneSess.result_cpa_name || ''}`);
         await Promise.all([loadAccounts(), loadProxies()]);
         clearInterval(state.pollTimer);
-        if (res.session.auto_check_job_id) {
-          watchAutoIdentityCheck(res.session);
+        if (doneSess.auto_check_job_id) {
+          watchAutoIdentityCheck(doneSess);
+        }
+        if (
+          doneSess.mode === 'new' &&
+          doneSess.result_cpa_name &&
+          doneSess.proxy_id &&
+          state.settings?.auto_siwc_on_new
+        ) {
+          showToast(`新号 ${doneSess.result_cpa_name} 已归档，正在自动拉起 SIWC 绑定…`);
+          await startLoginFlow({
+            mode: 'siwc_bind',
+            cpa_name: doneSess.result_cpa_name,
+            proxy_id: doneSess.proxy_id,
+          });
         }
       } else if (['error', 'cancelled'].includes(res.session.status)) {
         clearInterval(state.pollTimer);
@@ -3649,6 +3668,7 @@ async function loadHealthAndSettings() {
   $('cfgIdentityUrl').value = settings.identity_check_url || '';
   if ($('cfgAutoIdentityCheck')) $('cfgAutoIdentityCheck').checked = settings.auto_identity_check_on_new !== false;
   if ($('cfgEnableWsOnNew')) $('cfgEnableWsOnNew').checked = settings.enable_websockets_on_new !== false;
+  if ($('cfgAutoSiwcOnNew')) $('cfgAutoSiwcOnNew').checked = Boolean(settings.auto_siwc_on_new);
   if ($('cfgAutoProbe')) $('cfgAutoProbe').checked = settings.auto_probe_on_add !== false;
   if ($('cfgPrewarmWorker')) $('cfgPrewarmWorker').checked = settings.prewarm_browser_worker !== false;
   if ($('cfgAutoPrune')) $('cfgAutoPrune').checked = Boolean(settings.auto_prune_missing_accounts);
@@ -4360,6 +4380,7 @@ function bindEvents() {
           identity_check_url: $('cfgIdentityUrl').value.trim(),
           auto_identity_check_on_new: $('cfgAutoIdentityCheck').checked,
           enable_websockets_on_new: $('cfgEnableWsOnNew').checked,
+          auto_siwc_on_new: $('cfgAutoSiwcOnNew').checked,
           auto_probe_on_add: $('cfgAutoProbe').checked,
           prewarm_browser_worker: $('cfgPrewarmWorker').checked,
           auto_prune_missing_accounts: $('cfgAutoPrune').checked,
