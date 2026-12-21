@@ -47,10 +47,11 @@ def test_cpa_plugin_files_and_abi_exports() -> None:
 
     # Embed HTML format verbs match arguments and point to status probe
     verbs = re.findall(r"(?<!%)%[sq]", ui_go)
-    assert len(verbs) == 11
+    assert len(verbs) == 13
     assert "/v8/management%s" in ui_go
     assert "<iframe" in ui_go
     assert "frameFallback" in ui_go
+    assert "frameLoading" in ui_go
 
     # Build script enforces cross-CPU baseline per official CLIProxyAPI docs
     assert "buildmode=c-shared" in build_sh

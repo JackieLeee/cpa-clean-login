@@ -89,6 +89,46 @@ async def test_list_codex_credentials_hydrates_proxy_url_and_filters_provider() 
 
 
 @pytest.mark.asyncio
+async def test_list_codex_credentials_infers_requires_sign_in_from_error_fields() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v8/management/credentials":
+            return httpx.Response(
+                200,
+                json={
+                    "files": [
+                        {
+                            "name": "a.json",
+                            "provider": "codex",
+                            "status": "active",
+                            "disabled": True,
+                            "status_message": "Your refresh token has been used (refresh_token_reused)",
+                        },
+                        {
+                            "name": "b.json",
+                            "provider": "codex",
+                            "status": "error",
+                            "last_error": {"code": "token_invalidated", "message": "Please sign in again"},
+                        },
+                        {
+                            "name": "c.json",
+                            "provider": "codex",
+                            "status": "active",
+                            "status_message": "Selected model is at capacity",
+                        },
+                    ]
+                },
+            )
+        return httpx.Response(404)
+
+    client = CPAClient("http://127.0.0.1:8317", "k", transport=httpx.MockTransport(handler))
+    creds = await client.list_codex_credentials(include_proxy_url=False)
+    by_name = {c["name"]: c for c in creds}
+    assert by_name["a.json"]["requires_sign_in"] is True
+    assert by_name["b.json"]["requires_sign_in"] is True
+    assert by_name["c.json"]["requires_sign_in"] is False
+
+
+@pytest.mark.asyncio
 async def test_callback_status_cancel_and_patch_proxy() -> None:
     calls: list[tuple[str, str, dict | None]] = []
 

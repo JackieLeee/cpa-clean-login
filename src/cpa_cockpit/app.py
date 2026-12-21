@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, WebSocket, WebSocketDisconnect
+from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
@@ -97,6 +98,19 @@ def create_app(
             await manager.shutdown()
 
     app = FastAPI(title="CPA Cockpit", version="0.1.0", lifespan=lifespan)
+    app.add_middleware(GZipMiddleware, minimum_size=512)
+
+    @app.middleware("http")
+    async def _static_cache_headers(request: Any, call_next: Any) -> Any:
+        response = await call_next(request)
+        if request.method in ("GET", "HEAD") and response.status_code in (200, 304):
+            path = request.url.path
+            if path.startswith("/vendor/novnc/") or path == "/favicon.svg":
+                response.headers.setdefault("Cache-Control", "public, max-age=86400")
+            elif path in ("/", "/app.js", "/styles.css"):
+                response.headers.setdefault("Cache-Control", "no-cache")
+        return response
+
     app.state.store = state_store
     app.state.manager = manager
 

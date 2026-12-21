@@ -49,6 +49,70 @@ def _parse_optional_int(val: Any) -> int | None:
     return None
 
 
+_SIGN_IN_STATUSES = {
+    "reauth",
+    "relogin",
+    "expired",
+    "unauthorized",
+    "invalid_grant",
+    "needs_auth",
+    "sign_in_required",
+    "requires_sign_in",
+}
+
+_SIGN_IN_KEYWORDS = (
+    "invalid_grant",
+    "refresh_token_expired",
+    "refresh_token_reused",
+    "refresh token has been used",
+    "refresh token was already used",
+    "token_invalidated",
+    "token_revoked",
+    "token revoked",
+    "token_expired",
+    "requires_sign_in",
+    "sign in again",
+    "re-authenticate",
+    "reauthenticate",
+    "authentication token has been invalidated",
+    "invalidated oauth",
+    "oauth token revoked",
+)
+
+
+def _flatten_error_text(value: Any) -> str:
+    if isinstance(value, str):
+        return value
+    if isinstance(value, dict):
+        parts = []
+        for k in ("message", "error", "code", "type", "status_message", "detail"):
+            v = value.get(k)
+            if v:
+                parts.append(_flatten_error_text(v))
+        return " ".join(parts)
+    if isinstance(value, list):
+        return " ".join(_flatten_error_text(v) for v in value)
+    return ""
+
+
+def _infer_requires_sign_in(item: dict[str, Any]) -> bool:
+    if bool(item.get("requires_sign_in", False)):
+        return True
+    status = str(item.get("status") or "").strip().lower()
+    if status in _SIGN_IN_STATUSES:
+        return True
+    blob = " ".join(
+        [
+            _flatten_error_text(item.get("status_message")),
+            _flatten_error_text(item.get("last_error")),
+            _flatten_error_text(item.get("error")),
+        ]
+    ).lower()
+    if any(kw in blob for kw in _SIGN_IN_KEYWORDS):
+        return True
+    return False
+
+
 def _normalize_credential_item(item: dict[str, Any]) -> dict[str, Any]:
     id_token = item.get("id_token") if isinstance(item.get("id_token"), dict) else {}
     name = str(item.get("name") or item.get("id") or "").strip()
@@ -89,7 +153,7 @@ def _normalize_credential_item(item: dict[str, Any]) -> dict[str, Any]:
         "status_message": item.get("status_message"),
         "last_error": item.get("last_error"),
         "model_states": model_states,
-        "requires_sign_in": bool(item.get("requires_sign_in", False)),
+        "requires_sign_in": _infer_requires_sign_in(item),
         "last_refresh": item.get("last_refresh"),
         "updated_at": item.get("updated_at") or item.get("modtime"),
         "access_token_expires_at": item.get("access_token_expires_at"),
@@ -174,7 +238,7 @@ class CPAClient:
             ]
 
             if include_proxy_url and codex_items:
-                sem = asyncio.Semaphore(8)
+                sem = asyncio.Semaphore(24)
 
                 async def hydrate(entry: dict[str, Any]) -> None:
                     if (

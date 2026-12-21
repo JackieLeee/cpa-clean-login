@@ -365,15 +365,25 @@ def test_novnc_static_assets_and_index_served(tmp_store: StateStore) -> None:
         assert fav_resp.status_code == 200
         assert "image/svg+xml" in fav_resp.headers.get("content-type", "")
         assert "<svg" in fav_resp.text
+        assert "max-age=86400" in fav_resp.headers.get("cache-control", "")
 
         rfb_resp = client.get("/vendor/novnc/core/rfb.js")
         assert rfb_resp.status_code == 200
         assert "RFB" in rfb_resp.text
+        assert "max-age=86400" in rfb_resp.headers.get("cache-control", "")
         inflate_resp = client.get("/vendor/novnc/vendor/pako/lib/zlib/inflate.js")
         assert inflate_resp.status_code == 200
 
+        # Regression: gzip compression and lazy-loaded noVNC
+        js_gz = client.get("/app.js", headers={"Accept-Encoding": "gzip"})
+        assert js_gz.status_code == 200
+        assert js_gz.headers.get("content-encoding") == "gzip"
+        assert "no-cache" in js_gz.headers.get("cache-control", "")
+
         # Regression: openBindOrLoginModal must read #loginProxySelect BEFORE calling closeModal()
-        app_js = client.get("/app.js").text
+        app_js = js_gz.text
+        assert "import RFB from" not in app_js
+        assert "import('./vendor/novnc/core/rfb.js')" in app_js
         start_idx = app_js.index("function openBindOrLoginModal")
         submit_idx = app_js.index("#startLoginForm", start_idx)
         read_idx = app_js.index("#loginProxySelect", submit_idx)

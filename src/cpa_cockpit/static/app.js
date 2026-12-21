@@ -1,4 +1,10 @@
-import RFB from './vendor/novnc/core/rfb.js';
+let rfbClassPromise = null;
+function loadRFB() {
+  if (!rfbClassPromise) {
+    rfbClassPromise = import('./vendor/novnc/core/rfb.js').then((mod) => mod.default);
+  }
+  return rfbClassPromise;
+}
 
 const TOKEN_STORAGE_KEY = 'cpa_cockpit_admin_token';
 const THEME_STORAGE_KEY = 'cpa_cockpit_theme';
@@ -2962,6 +2968,8 @@ function disconnectVnc() {
   state.connectedVncToken = null;
 }
 
+let vncConnectSeq = 0;
+
 function connectVnc(session) {
   if (!session || !session.vnc_ws_token) return;
   if (
@@ -2973,36 +2981,48 @@ function connectVnc(session) {
   }
   disconnectVnc();
 
+  const seq = ++vncConnectSeq;
   const viewport = $('vncViewport');
   const overlay = $('vncOverlay');
   viewport.innerHTML = '';
-  setOverlayLoading('正在连接 noVNC 浏览器画面…', 3);
+  setOverlayLoading('正在加载远程画面组件并连接 noVNC…', 3);
 
   const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
   const wsUrl = `${proto}//${location.host}/ws/vnc/${encodeURIComponent(session.session_id)}?token=${encodeURIComponent(session.vnc_ws_token)}`;
 
-  const rfb = new RFB(viewport, wsUrl, { wsProtocols: ['binary'] });
-  rfb.scaleViewport = state.zoomMode === 'fit';
-  rfb.resizeSession = false;
-  rfb.background = '#020617';
+  loadRFB()
+    .then((RFB) => {
+      if (seq !== vncConnectSeq || !state.activeSession || state.activeSession.session_id !== session.session_id) {
+        return;
+      }
+      setOverlayLoading('正在连接 noVNC 浏览器画面…', 3);
+      const rfb = new RFB(viewport, wsUrl, { wsProtocols: ['binary'] });
+      rfb.scaleViewport = state.zoomMode === 'fit';
+      rfb.resizeSession = false;
+      rfb.background = '#020617';
 
-  rfb.addEventListener('connect', () => {
-    overlay.classList.add('hidden');
-    applyVncZoom();
-  });
-  rfb.addEventListener('disconnect', (ev) => {
-    if (state.activeSession && ['awaiting_login', 'starting'].includes(state.activeSession.status)) {
-      setOverlayMessage(ev.detail?.clean ? 'noVNC 连接已断开，点击右上角「重连」恢复' : 'noVNC 连接中断，可点击「重连」恢复');
-    }
-    state.connectedSessionId = null;
-    state.connectedVncToken = null;
-    state.rfb = null;
-  });
+      rfb.addEventListener('connect', () => {
+        overlay.classList.add('hidden');
+        applyVncZoom();
+      });
+      rfb.addEventListener('disconnect', (ev) => {
+        if (state.activeSession && ['awaiting_login', 'starting'].includes(state.activeSession.status)) {
+          setOverlayMessage(ev.detail?.clean ? 'noVNC 连接已断开，点击右上角「重连」恢复' : 'noVNC 连接中断，可点击「重连」恢复');
+        }
+        state.connectedSessionId = null;
+        state.connectedVncToken = null;
+        state.rfb = null;
+      });
 
-  state.rfb = rfb;
-  state.connectedSessionId = session.session_id;
-  state.connectedVncToken = session.vnc_ws_token;
-  applyVncZoom();
+      state.rfb = rfb;
+      state.connectedSessionId = session.session_id;
+      state.connectedVncToken = session.vnc_ws_token;
+      applyVncZoom();
+    })
+    .catch((err) => {
+      if (seq !== vncConnectSeq) return;
+      setOverlayMessage(`加载 noVNC 组件失败：${err?.message || err}，请刷新页面重试`);
+    });
 }
 
 function isSessionInteractive(s) {
@@ -3332,9 +3352,14 @@ async function loadHealthAndSettings() {
 
 async function bootstrapApp() {
   showAppShell();
-  await Promise.all([loadProxies(), loadAccounts(), loadVaultList(), loadHealthAndSettings()]);
+  const [, , , , activeRes] = await Promise.all([
+    loadProxies(),
+    loadAccounts(),
+    loadVaultList(),
+    loadHealthAndSettings(),
+    api('/api/login/active'),
+  ]);
   loadCandyEval().catch(() => {});
-  const activeRes = await api('/api/login/active');
   if (activeRes.session) {
     state.activeSession = activeRes.session;
     renderWorkspace();

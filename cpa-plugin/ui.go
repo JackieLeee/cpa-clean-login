@@ -16,6 +16,8 @@ func renderEmbedHTML(cfg pluginConfig) []byte {
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>%s</title>
+  <link rel="dns-prefetch" href="%s">
+  <link rel="preconnect" href="%s" crossorigin>
   <style>
     :root {
       color-scheme: dark light;
@@ -142,12 +144,37 @@ func renderEmbedHTML(cfg pluginConfig) []byte {
       align-items: center;
       justify-content: center;
       padding: 24px;
-      background: var(--bg);
+      background: rgba(11, 17, 32, 0.88);
+      backdrop-filter: blur(4px);
       color: var(--text);
     }
     .frame-fallback.show { display: flex; }
+    .frame-loading {
+      position: absolute;
+      inset: 0;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      gap: 12px;
+      background: var(--bg);
+      color: var(--muted);
+      font-size: 13px;
+      pointer-events: none;
+      transition: opacity .2s ease;
+    }
+    .frame-loading.hidden { opacity: 0; display: none; }
+    .spinner {
+      width: 28px;
+      height: 28px;
+      border-radius: 50%%;
+      border: 2.5px solid var(--border);
+      border-top-color: var(--accent);
+      animation: spin .8s linear infinite;
+    }
+    @keyframes spin { to { transform: rotate(360deg); } }
     .fallback-card {
-      max-width: 460px;
+      max-width: 440px;
       width: 100%%;
       background: var(--bar);
       border: 1px solid var(--border);
@@ -155,8 +182,9 @@ func renderEmbedHTML(cfg pluginConfig) []byte {
       padding: 20px;
       text-align: center;
     }
-    .fallback-card h3 { margin: 0 0 8px; font-size: 16px; }
-    .fallback-card p { margin: 0 0 14px; font-size: 13px; color: var(--muted); line-height: 1.5; }
+    .fallback-card h3 { margin: 0 0 8px; font-size: 15px; }
+    .fallback-card p { margin: 0 0 14px; font-size: 13px; color: var(--muted); line-height: 1.55; }
+    .fallback-actions { display: flex; gap: 8px; justify-content: center; flex-wrap: wrap; }
     .notice {
       display: none;
       padding: 8px 14px;
@@ -186,11 +214,18 @@ func renderEmbedHTML(cfg pluginConfig) []byte {
     </div>
     <div class="frame-wrap">
       <iframe id="sidecarFrame" class="frame" src="%s" referrerpolicy="no-referrer" allow="clipboard-read; clipboard-write; fullscreen"></iframe>
+      <div id="frameLoading" class="frame-loading">
+        <div class="spinner"></div>
+        <span>正在加载 CPA Cockpit 控制台…</span>
+      </div>
       <div id="frameFallback" class="frame-fallback">
         <div class="fallback-card">
-          <h3>无法在 CPAMP 内嵌打开控制台</h3>
-          <p>浏览器或 CPAMP 沙箱策略限制了内嵌加载 <code>%s</code>（或该地址暂时不可达）。请点击下方按钮在新窗口中直接打开，或检查 Caddy / 网络配置。</p>
-          <a class="btn btn-primary" href="%s" target="_blank" rel="noopener noreferrer">在新窗口打开 %s</a>
+          <h3 id="fallbackTitle">加载时间比预期长</h3>
+          <p id="fallbackDesc">控制台 <code>%s</code> 仍在连接或渲染中。你可以继续等待，或直接在新窗口中打开。</p>
+          <div class="fallback-actions">
+            <button id="continueWaitBtn" class="btn" type="button">继续等待</button>
+            <a class="btn btn-primary" href="%s" target="_blank" rel="noopener noreferrer">在新窗口打开 %s</a>
+          </div>
         </div>
       </div>
     </div>
@@ -200,21 +235,44 @@ func renderEmbedHTML(cfg pluginConfig) []byte {
       var sidecarUrl = %q;
       var statusUrl = '/v8/management%s';
       var frame = document.getElementById('sidecarFrame');
+      var loading = document.getElementById('frameLoading');
       var fallback = document.getElementById('frameFallback');
+      var fallbackTitle = document.getElementById('fallbackTitle');
+      var fallbackDesc = document.getElementById('fallbackDesc');
       var badge = document.getElementById('statusBadge');
       var notice = document.getElementById('mixedNotice');
       var loaded = false;
-      var loadTimer = setTimeout(function () {
-        if (!loaded) fallback.classList.add('show');
-      }, 5000);
+      function escapeCode(s) {
+        return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+      }
+      function scheduleSlowHint() {
+        clearTimeout(loadTimer);
+        loadTimer = setTimeout(function () {
+          if (!loaded) {
+            loading.classList.add('hidden');
+            fallbackTitle.textContent = '加载时间比预期长';
+            fallbackDesc.innerHTML = '控制台 <code>' + escapeCode(sidecarUrl) + '</code> 仍在连接或渲染中。你可以继续等待，或直接在新窗口中打开。';
+            fallback.classList.add('show');
+          }
+        }, 10000);
+      }
+      var loadTimer;
+      scheduleSlowHint();
       frame.addEventListener('load', function () {
         loaded = true;
         clearTimeout(loadTimer);
+        loading.classList.add('hidden');
         fallback.classList.remove('show');
       });
       frame.addEventListener('error', function () {
         clearTimeout(loadTimer);
+        loading.classList.add('hidden');
+        fallbackTitle.textContent = '内嵌页面加载异常';
+        fallbackDesc.innerHTML = '未能内嵌加载 <code>' + escapeCode(sidecarUrl) + '</code>，请检查网络或点击下方在新窗口打开。';
         fallback.classList.add('show');
+      });
+      document.getElementById('continueWaitBtn').addEventListener('click', function () {
+        fallback.classList.remove('show');
       });
       if (location.protocol === 'https:' && sidecarUrl.indexOf('http://') === 0) {
         notice.classList.add('show');
@@ -222,10 +280,8 @@ func renderEmbedHTML(cfg pluginConfig) []byte {
       document.getElementById('reloadBtn').addEventListener('click', function () {
         loaded = false;
         fallback.classList.remove('show');
-        clearTimeout(loadTimer);
-        loadTimer = setTimeout(function () {
-          if (!loaded) fallback.classList.add('show');
-        }, 5000);
+        loading.classList.remove('hidden');
+        scheduleSlowHint();
         frame.src = sidecarUrl;
         checkStatus();
       });
@@ -259,7 +315,7 @@ func renderEmbedHTML(cfg pluginConfig) []byte {
     })();
   </script>
 </body>
-</html>`, title, title, targetURL, targetURL, targetURL, targetURL, targetURL, targetURL, targetURL, cfg.SidecarURL, statusPath)
+</html>`, title, targetURL, targetURL, title, targetURL, targetURL, targetURL, targetURL, targetURL, targetURL, targetURL, cfg.SidecarURL, statusPath)
 
 	return []byte(page)
 }
