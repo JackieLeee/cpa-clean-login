@@ -72,27 +72,29 @@
 
         <div id="cpaAlertBanner" class="alert alert-warn hidden"></div>
 
-        <div class="stats-grid" id="accountStats">
+        <div class="stats-grid stats-grid-5" id="accountStats">
           <div class="stat-card"><span class="stat-label">CPA Codex 账号</span><strong id="statTotal">0</strong></div>
           <div class="stat-card"><span class="stat-label">已指纹隔离</span><strong id="statIsolated">0</strong></div>
           <div class="stat-card"><span class="stat-label">代理漂移告警</span><strong id="statDrift">0</strong></div>
           <div class="stat-card"><span class="stat-label">待重新登录</span><strong id="statRelogin">0</strong></div>
+          <div class="stat-card"><span class="stat-label">指纹异常/不符</span><strong id="statFpWarn">0</strong></div>
         </div>
 
         <div id="priorityGuardBar" class="guard-bar">
           <div class="guard-head">
             <div class="guard-info">
-              <label class="switch-inline">
-                <input id="guardEnabledToggle" type="checkbox">
-                <strong>529 智能降权守护</strong>
+              <label class="toggle-wrap" for="guardEnabledToggle">
+                <input id="guardEnabledToggle" type="checkbox" class="toggle-input">
+                <span class="toggle-track"><span class="toggle-thumb"></span></span>
+                <strong class="guard-title">529 智能降权守护</strong>
               </label>
-              <span id="guardStatusBadge" class="pill pill-muted">未开启</span>
-              <span id="guardSummaryText" class="muted" style="font-size:12px;">按滑动窗口内 529/过载次数自动阶梯调低 CPA priority/weight，无新 529 后自动恢复。</span>
+              <span id="guardStatusBadge" class="pill pill-muted">已暂停</span>
+              <span id="guardSummaryText" class="muted guard-summary">按滑动窗口内 529/过载次数自动阶梯调权并清粘性，无新 529 后自动恢复。</span>
             </div>
-            <div class="btn-row">
+            <div class="btn-row" style="flex-shrink:0;">
               <button id="guardPollBtn" class="btn btn-secondary btn-sm btn-inline" type="button">立即巡检</button>
               <button id="guardConfigBtn" class="btn btn-secondary btn-sm" type="button">策略与记录</button>
-              <button id="guardResetAllBtn" class="btn btn-ghost btn-sm" type="button">全部重置优先级</button>
+              <button id="guardResetAllBtn" class="btn btn-ghost btn-sm" type="button">重置优先级</button>
             </div>
           </div>
           <div id="guardLogsDisabledHint" class="alert alert-warn hidden" style="margin:10px 0 0;padding:8px 12px;font-size:12px;">
@@ -100,16 +102,38 @@
           </div>
         </div>
 
-        <div class="table-wrap">
-          <table>
+        <div class="accounts-toolbar">
+          <div class="filter-pills" id="accountFilterPills">
+            <button type="button" class="filter-pill active" data-filter="all">全部 <span id="fcAll">0</span></button>
+            <button type="button" class="filter-pill" data-filter="relogin">需续登 <span id="fcRelogin">0</span></button>
+            <button type="button" class="filter-pill" data-filter="degraded">529/降权 <span id="fcDegraded">0</span></button>
+            <button type="button" class="filter-pill" data-filter="drift">代理漂移 <span id="fcDrift">0</span></button>
+            <button type="button" class="filter-pill" data-filter="fp_warn">指纹异常 <span id="fcFpWarn">0</span></button>
+            <button type="button" class="filter-pill" data-filter="unchecked">未自检 <span id="fcUnchecked">0</span></button>
+            <button type="button" class="filter-pill" data-filter="missing">已移除 <span id="fcMissing">0</span></button>
+          </div>
+          <div class="toolbar-right">
+            <input id="accountSearchInput" type="search" class="search-input" placeholder="搜索邮箱 / 文件名 / 代理标签…">
+            <select id="accountSortSelect" class="sort-select" title="排序方式">
+              <option value="default">默认顺序</option>
+              <option value="hits_desc">529 次数 ↓</option>
+              <option value="prio_asc">Priority ↑</option>
+              <option value="prio_desc">Priority ↓</option>
+              <option value="email_asc">邮箱 A-Z</option>
+            </select>
+          </div>
+        </div>
+
+        <div class="table-wrap accounts-table-wrap">
+          <table class="accounts-table">
             <thead>
               <tr>
                 <th>账号 / CPA 凭据</th>
-                <th>CPA 状态</th>
-                <th>绑定 Clash 出口</th>
-                <th>优先级 / 529</th>
-                <th>指纹 &amp; 自检</th>
-                <th>操作</th>
+                <th style="width:92px;">状态</th>
+                <th style="width:200px;">绑定出口</th>
+                <th style="width:155px;">调度 / 529</th>
+                <th style="width:150px;">指纹</th>
+                <th style="width:176px;text-align:right;">操作</th>
               </tr>
             </thead>
             <tbody id="accountsTbody"></tbody>
@@ -381,6 +405,32 @@
         </form>
       </section>
     </main>
+  </div>
+
+  <!-- Account Row Action Menu (Floating) -->
+  <div id="rowActionMenu" class="action-menu hidden" role="menu"></div>
+
+  <!-- Slide-over Account Detail Drawer -->
+  <div id="accountDrawerBackdrop" class="drawer-backdrop hidden">
+    <aside id="accountDrawer" class="drawer-panel" role="dialog" aria-modal="true">
+      <div class="drawer-header">
+        <div class="drawer-title-wrap">
+          <div class="drawer-title-row">
+            <h3 id="drawerTitle">账号详情</h3>
+            <span id="drawerStatusBadge" class="pill pill-muted">active</span>
+          </div>
+          <div id="drawerSub" class="muted drawer-sub"></div>
+        </div>
+        <button id="drawerCloseBtn" class="btn btn-ghost btn-sm" type="button">✕</button>
+      </div>
+      <div class="drawer-tabs" id="drawerTabs">
+        <button type="button" class="drawer-tab active" data-dtab="overview">概览与调度</button>
+        <button type="button" class="drawer-tab" data-dtab="vault">账号凭据</button>
+        <button type="button" class="drawer-tab" data-dtab="fingerprint">指纹与 SIWC</button>
+        <button type="button" class="drawer-tab" data-dtab="events">事件记录</button>
+      </div>
+      <div id="drawerBody" class="drawer-body"></div>
+    </aside>
   </div>
 
   <!-- Generic Modal -->

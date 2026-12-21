@@ -39,6 +39,8 @@ class FakeCPAServer:
         self._oauth_seq: int = 0
         self.log_lines: list[str] = []
         self.logs_disabled: bool = False
+        self.cleared_affinity: list[tuple[str, str]] = []
+        self.siwc_queries: list[tuple[str, str]] = []
 
     def transport(self) -> httpx.MockTransport:
         def handler(request: httpx.Request) -> httpx.Response:
@@ -114,6 +116,16 @@ class FakeCPAServer:
                 st = request.url.params.get("state", "")
                 self.oauth_sessions.pop(st, None)
                 return httpx.Response(200, json={"cancelled": True})
+            if path == "/v8/management/routing/session-affinity" and request.method == "DELETE":
+                raw_q = request.url.query.decode("utf-8") if isinstance(request.url.query, bytes) else str(request.url.query)
+                name = request.url.params.get("name", "")
+                self.cleared_affinity.append((name, raw_q))
+                return httpx.Response(200, json={"removed": 2})
+            if path == "/v8/management/credentials/siwc/status" and request.method == "GET":
+                raw_q = request.url.query.decode("utf-8") if isinstance(request.url.query, bytes) else str(request.url.query)
+                name = request.url.params.get("name", "")
+                self.siwc_queries.append((name, raw_q))
+                return httpx.Response(200, json={"name": name, "status": "off"})
             return httpx.Response(404)
 
         return httpx.MockTransport(handler)
@@ -341,6 +353,11 @@ def test_novnc_static_assets_and_index_served(tmp_store: StateStore) -> None:
         assert 'id="scoreBatchBtn"' in idx_resp.text
         assert 'id="pruneMissingBtn"' in idx_resp.text
         assert 'id="wsVaultSelect"' in idx_resp.text
+        assert 'id="accountDrawer"' in idx_resp.text
+        assert 'id="accountFilterPills"' in idx_resp.text
+        assert 'id="accountSearchInput"' in idx_resp.text
+        assert 'id="rowActionMenu"' in idx_resp.text
+        assert 'id="statFpWarn"' in idx_resp.text
         assert "macOS（推荐）" in idx_resp.text
         assert client.head("/").status_code == 200
 

@@ -369,6 +369,34 @@ class CPAClient:
                 "error": None,
             }
 
+    async def clear_session_affinity(self, name: str) -> dict[str, Any]:
+        """Clear sticky session-affinity bindings for a credential (URL-encodes `+` safely)."""
+        clean_name = (name or "").strip()
+        if not clean_name:
+            raise CPAClientError("Credential name is required")
+        async with self._client() as client:
+            resp = await client.delete(
+                "/v8/management/routing/session-affinity",
+                params={"name": clean_name},
+            )
+            if resp.status_code >= 400:
+                raise CPAClientError(_extract_error_message(resp), status_code=resp.status_code)
+            return resp.json() if resp.content else {"removed": 0}
+
+    async def get_siwc_status(self, name: str) -> dict[str, Any]:
+        """Read SIWC partition status for a Codex credential (URL-encodes `+` safely)."""
+        clean_name = (name or "").strip()
+        if not clean_name:
+            raise CPAClientError("Credential name is required")
+        async with self._client() as client:
+            resp = await client.get(
+                "/v8/management/credentials/siwc/status",
+                params={"name": clean_name},
+            )
+            if resp.status_code >= 400:
+                raise CPAClientError(_extract_error_message(resp), status_code=resp.status_code)
+            return resp.json() if resp.content else {"status": "unknown"}
+
 
 def diff_new_credential(
     before: list[dict[str, Any]],

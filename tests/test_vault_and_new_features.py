@@ -112,6 +112,88 @@ def test_vault_endpoints_and_permissions(tmp_store: StateStore) -> None:
         assert client.get("/api/vault", headers=_headers()).json()["entries"] == []
 
 
+def test_vault_patch_preserves_clears_and_upserts(tmp_store: StateStore) -> None:
+    app = create_app(store=tmp_store)
+    with TestClient(app) as client:
+        # 1. PATCH on absent email creates entry
+        email = "bob+tag@icloud.com"
+        created = client.patch(
+            f"/api/vault/{email}",
+            headers=_headers(),
+            json={
+                "password": "initial-pass",
+                "totp_secret": "JBSWY3DPEHPK3PXP",
+                "email_code_url": "https://mail.example.com/bob",
+                "note": "first note",
+            },
+        )
+        assert created.status_code == 200
+        entry = created.json()["entry"]
+        assert entry["password"] == "initial-pass"
+        assert entry["totp_secret"] == "JBSWY3DPEHPK3PXP"
+        assert entry["email_code_url"] == "https://mail.example.com/bob"
+        assert entry["note"] == "first note"
+
+        # 2. PATCH with blank/omitted secrets preserves existing password & 2FA
+        updated = client.patch(
+            f"/api/vault/{email}",
+            headers=_headers(),
+            json={
+                "password": "",
+                "totp_secret": None,
+                "email_code_url": "https://mail.example.com/bob-v2",
+                "note": "updated note",
+            },
+        )
+        assert updated.status_code == 200
+        entry2 = updated.json()["entry"]
+        assert entry2["password"] == "initial-pass"
+        assert entry2["totp_secret"] == "JBSWY3DPEHPK3PXP"
+        assert entry2["email_code_url"] == "https://mail.example.com/bob-v2"
+        assert entry2["note"] == "updated note"
+
+        # 3. Explicit clear_* flags wipe targeted fields only
+        cleared = client.patch(
+            f"/api/vault/{email}",
+            headers=_headers(),
+            json={"clear_password": True, "clear_totp": True, "clear_email_code_url": True},
+        )
+        assert cleared.status_code == 200
+        entry3 = cleared.json()["entry"]
+        assert entry3["password"] == ""
+        assert entry3["totp_secret"] == ""
+        assert entry3["email_code_url"] == ""
+        assert entry3["note"] == "updated note"
+
+
+def test_clear_affinity_and_siwc_status_endpoints_encode_plus(
+    tmp_store: StateStore,
+    identity_generator: Any,
+) -> None:
+    fake_cpa = FakeCPAServer()
+    manager = SessionManager(
+        tmp_store,
+        cpa_client_factory=lambda base_url, key: CPAClient(base_url, key, transport=fake_cpa.transport()),
+        identity_generator=identity_generator,
+        auto_probe_enabled=False,
+    )
+    app = create_app(store=tmp_store, session_manager=manager)
+    plus_name = "codex-000f8eec-13upland.torch+46pivw@icloud.com-plus.json"
+
+    with TestClient(app) as client:
+        ca = client.post(f"/api/accounts/{plus_name}/clear-affinity", headers=_headers())
+        assert ca.status_code == 200
+        assert ca.json()["removed"] == 2
+        assert fake_cpa.cleared_affinity[-1][0] == plus_name
+        assert "%2B" in fake_cpa.cleared_affinity[-1][1]
+
+        siwc = client.get(f"/api/accounts/{plus_name}/siwc-status", headers=_headers())
+        assert siwc.status_code == 200
+        assert siwc.json()["status"] == "off"
+        assert fake_cpa.siwc_queries[-1][0] == plus_name
+        assert "%2B" in fake_cpa.siwc_queries[-1][1]
+
+
 @pytest.mark.asyncio
 async def test_proxy_import_overwrite_labels(tmp_store: StateStore) -> None:
     r1 = await import_port_range(

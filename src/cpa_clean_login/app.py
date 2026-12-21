@@ -43,6 +43,7 @@ from .models import (
     TotpRequest,
     VaultImportRequest,
     VaultParseRequest,
+    VaultPatchRequest,
     VaultUpsertRequest,
 )
 from .proxies import (
@@ -322,6 +323,14 @@ def create_app(
     async def api_set_account_routing(cpa_name: str, body: AccountRoutingUpdateRequest) -> dict[str, Any]:
         return await manager.priority_guard.set_account_routing(cpa_name, body)
 
+    @app.post("/api/accounts/{cpa_name}/clear-affinity", dependencies=[Depends(require_admin)])
+    async def api_clear_account_affinity(cpa_name: str) -> dict[str, Any]:
+        return await manager.get_cpa_client().clear_session_affinity(cpa_name)
+
+    @app.get("/api/accounts/{cpa_name}/siwc-status", dependencies=[Depends(require_admin)])
+    async def api_account_siwc_status(cpa_name: str) -> dict[str, Any]:
+        return await manager.get_cpa_client().get_siwc_status(cpa_name)
+
     # ---- Priority Guard (529 Auto-Tuner) ----
 
     @app.get("/api/priority-guard", dependencies=[Depends(require_admin)])
@@ -459,6 +468,47 @@ def create_app(
         )
         saved = await state_store.upsert_vault_entries([entry])
         return {"entry": saved[0].model_dump(mode="json")}
+
+    @app.patch("/api/vault/{email}", dependencies=[Depends(require_admin)])
+    async def api_patch_vault_entry(email: str, body: VaultPatchRequest) -> dict[str, Any]:
+        target_email = (email or "").strip()
+        existing = state_store.get_vault_entry(target_email)
+        cur_pass = existing.password if existing else ""
+        cur_totp = existing.totp_secret if existing else ""
+        cur_url = existing.email_code_url if existing else ""
+        cur_note = existing.note if existing else ""
+
+        if body.clear_password:
+            new_pass = ""
+        elif body.password is not None and body.password != "":
+            new_pass = body.password
+        else:
+            new_pass = cur_pass
+
+        if body.clear_totp:
+            new_totp = ""
+        elif body.totp_secret is not None and body.totp_secret.strip() != "":
+            new_totp = body.totp_secret.strip()
+        else:
+            new_totp = cur_totp
+
+        if body.clear_email_code_url:
+            new_url = ""
+        elif body.email_code_url is not None:
+            new_url = body.email_code_url.strip()
+        else:
+            new_url = cur_url
+
+        new_note = body.note.strip() if body.note is not None else cur_note
+        entry = SavedAccountCredential(
+            email=existing.email if existing else target_email,
+            password=new_pass,
+            totp_secret=new_totp,
+            email_code_url=new_url,
+            note=new_note,
+        )
+        saved = await state_store.upsert_vault_entries([entry])
+        return {"entry": saved[0].model_dump(mode="json"), "summary": summarize_vault_entry(saved[0])}
 
     @app.delete("/api/vault/{email}", dependencies=[Depends(require_admin)])
     async def api_delete_vault_entry(email: str) -> dict[str, Any]:

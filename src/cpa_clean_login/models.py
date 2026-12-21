@@ -453,6 +453,7 @@ class PriorityGuardPolicy(BaseModel):
     window_minutes: int = Field(default=60, ge=5, le=1440)
     dedup_seconds: int = Field(default=10, ge=1, le=300)
     sync_weight: bool = True
+    clear_affinity_on_degrade: bool = True
     tiers: list[PriorityTier] = Field(default_factory=default_priority_tiers)
     locked_accounts: list[str] = Field(default_factory=list)
 
@@ -490,6 +491,7 @@ class PriorityGuardPolicyUpdate(BaseModel):
     window_minutes: int | None = Field(default=None, ge=5, le=1440)
     dedup_seconds: int | None = Field(default=None, ge=1, le=300)
     sync_weight: bool | None = None
+    clear_affinity_on_degrade: bool | None = None
     tiers: list[PriorityTier] | None = None
     locked_accounts: list[str] | None = None
 
@@ -571,6 +573,18 @@ class VaultUpsertRequest(BaseModel):
     totp_secret: str = ""
     email_code_url: str = ""
     note: str = ""
+
+
+class VaultPatchRequest(BaseModel):
+    """Partial update for a saved credential (omitted/blank secret fields keep existing values)."""
+
+    password: str | None = None
+    totp_secret: str | None = None
+    email_code_url: str | None = None
+    note: str | None = None
+    clear_password: bool = False
+    clear_totp: bool = False
+    clear_email_code_url: bool = False
 
 
 class EmailCodeFetchRequest(BaseModel):

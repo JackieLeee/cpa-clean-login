@@ -55,6 +55,7 @@ class MockGuardCPA:
         self.logs_disabled = False
         self.log_entries: list[tuple[int, str]] = []
         self.patch_calls: list[dict[str, Any]] = []
+        self.cleared_affinity: list[tuple[str, str]] = []
 
     def transport(self) -> httpx.MockTransport:
         def handler(request: httpx.Request) -> httpx.Response:
@@ -87,6 +88,10 @@ class MockGuardCPA:
                     200,
                     json={"lines": lines, "latest-timestamp": latest, "line-count": len(lines)},
                 )
+            if path == "/v8/management/routing/session-affinity" and request.method == "DELETE":
+                raw_q = request.url.query.decode("utf-8") if isinstance(request.url.query, bytes) else str(request.url.query)
+                self.cleared_affinity.append((request.url.params.get("name", ""), raw_q))
+                return httpx.Response(200, json={"removed": 3})
             return httpx.Response(404)
 
         return httpx.MockTransport(handler)
@@ -268,3 +273,64 @@ async def test_guard_credential_status_fallback_when_logs_disabled(tmp_store: St
     snap = await guard.poll_once()
     assert snap["accounts"]["codex-alpha@example.com-plus.json"]["hits_window"] == 2
     assert snap["accounts"]["codex-alpha@example.com-plus.json"]["cpa_priority"] == 50
+
+
+@pytest.mark.asyncio
+async def test_guard_clears_affinity_on_degrade_and_encodes_plus(tmp_store: StateStore) -> None:
+    clock = MockClock(1_700_000_000.0)
+    mock_cpa = MockGuardCPA()
+    plus_name = "codex-000f8eec-13upland.torch+46pivw@icloud.com-plus.json"
+    mock_cpa.credentials.append(
+        {
+            "name": plus_name,
+            "provider": "codex",
+            "auth_index": "auth-plus-333",
+            "email": "13upland.torch+46pivw@icloud.com",
+            "status": "active",
+            "status_message": "",
+            "priority": 100,
+            "weight": 10,
+            "proxy_url": "http://127.0.0.1:10003",
+        }
+    )
+    guard = PriorityGuardService(
+        tmp_store,
+        lambda: CPAClient("http://cpa.test", "k", transport=mock_cpa.transport()),
+        now_fn=clock,
+    )
+    await guard.update_policy(
+        PriorityGuardPolicyUpdate(enabled=True, clear_affinity_on_degrade=True, dedup_seconds=5)
+    )
+    mock_cpa.log_entries.append((int(clock.now), f"[WARN] auth={plus_name} status=529 overloaded"))
+    snap = await guard.poll_once()
+    assert snap["accounts"][plus_name]["cpa_priority"] == 80
+    assert len(mock_cpa.cleared_affinity) == 1
+    decoded_name, raw_query = mock_cpa.cleared_affinity[0]
+    assert decoded_name == plus_name
+    assert "%2B" in raw_query
+    assert any("已清粘性 3 条" in ev["message"] for ev in snap["recent_events"])
+
+    # When clear_affinity_on_degrade=False, degrading does NOT call clear_session_affinity
+    mock_cpa.cleared_affinity.clear()
+    await guard.update_policy(PriorityGuardPolicyUpdate(clear_affinity_on_degrade=False))
+    clock.now += 15.0
+    mock_cpa.log_entries.append((int(clock.now), f"[WARN] auth={plus_name} model_is_at_capacity"))
+    snap2 = await guard.poll_once()
+    assert snap2["accounts"][plus_name]["cpa_priority"] == 50
+    assert mock_cpa.cleared_affinity == []
+
+
+def test_check_os_renderer_mismatch() -> None:
+    from cpa_clean_login.identity import check_os_renderer_mismatch, summarize_identity
+
+    assert check_os_renderer_mismatch("macos", "ANGLE (NVIDIA, NVIDIA GeForce GTX 1050 Direct3D11 vs_5_0)") is True
+    assert check_os_renderer_mismatch("macos", "ANGLE (Apple, ANGLE Metal Renderer: Apple M4 Max)") is False
+    assert check_os_renderer_mismatch("windows", "ANGLE (Apple, ANGLE Metal Renderer: Apple M1 Pro)") is True
+    assert check_os_renderer_mismatch("windows", "ANGLE (NVIDIA, NVIDIA GeForce RTX 3060 Direct3D11)") is False
+    assert check_os_renderer_mismatch("macos", "") is False
+
+    summary = summarize_identity(
+        {"os": "macos", "fingerprint": {"gpu": {"renderer": "NVIDIA GeForce GTX 1050 Direct3D11"}}}
+    )
+    assert summary is not None
+    assert summary["os_renderer_mismatch"] is True

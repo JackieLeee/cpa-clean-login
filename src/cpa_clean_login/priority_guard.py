@@ -358,6 +358,13 @@ class PriorityGuardService:
                         degraded = tier.priority < cur_prio or (
                             tier.priority == cur_prio and state.policy.sync_weight and tier.weight < cur_weight
                         )
+                        affinity_note = ""
+                        if degraded and state.policy.clear_affinity_on_degrade:
+                            try:
+                                aff = await cpa.clear_session_affinity(cpa_name)
+                                affinity_note = f", 已清粘性 {aff.get('removed', 0)} 条"
+                            except Exception as aff_exc:
+                                affinity_note = f", 清粘性失败({aff_exc})"
                         kind = "adjusted" if degraded else "recovered"
                         action_label = "降权" if degraded else "恢复优先级"
                         w_msg = f", W={tier.weight}" if state.policy.sync_weight else ""
@@ -366,7 +373,7 @@ class PriorityGuardService:
                             PriorityGuardEvent(
                                 cpa_name=cpa_name,
                                 kind=kind,
-                                message=f"窗口内 529={window_hits} 次 → {action_label} P={tier.priority}{w_msg}",
+                                message=f"窗口内 529={window_hits} 次 → {action_label} P={tier.priority}{w_msg}{affinity_note}",
                                 priority=tier.priority,
                                 weight=tier.weight if state.policy.sync_weight else None,
                             ),

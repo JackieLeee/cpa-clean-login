@@ -21,6 +21,23 @@ const state = {
   connectedVncToken: null,
   watchedAutoJobs: new Set(),
   pollTimer: null,
+  accountFilter: 'all',
+  accountSearch: '',
+  accountSort: 'default',
+  openMenuFor: null,
+  drawer: {
+    cpaName: null,
+    tab: 'overview',
+    siwc: null,
+    siwcError: null,
+    siwcLoading: false,
+    siwcLoadedFor: null,
+    vaultEntry: null,
+    vaultLoading: false,
+    vaultLoadedFor: null,
+    emailCode: '',
+    fetchingCode: false,
+  },
   busy: {
     probeAll: false,
     probingIds: new Set(),
@@ -136,6 +153,53 @@ function closeModal() {
   $('modalBody').innerHTML = '';
 }
 
+function isFpWarnAccount(a) {
+  return Boolean(
+    a.identity?.os_renderer_mismatch ||
+    (a.last_identity_check && a.last_identity_check.status && a.last_identity_check.status !== 'pass')
+  );
+}
+
+function isDegradedAccount(a) {
+  return Boolean((a.hits_529_window ?? 0) > 0 || (a.cpa_priority !== null && a.cpa_priority !== undefined && a.cpa_priority < 100 && a.cpa_priority > 0));
+}
+
+function accountMatchesFilter(a, filter) {
+  if (filter === 'all') return true;
+  if (filter === 'relogin') return Boolean(a.requires_sign_in);
+  if (filter === 'degraded') return isDegradedAccount(a);
+  if (filter === 'drift') return Boolean(a.proxy_drift);
+  if (filter === 'fp_warn') return isFpWarnAccount(a);
+  if (filter === 'unchecked') return Boolean(a.isolated && !a.last_identity_check && !a.missing_in_cpa);
+  if (filter === 'missing') return Boolean(a.missing_in_cpa);
+  return true;
+}
+
+function getFilteredSortedAccounts() {
+  const q = (state.accountSearch || '').trim().toLowerCase();
+  const list = state.accounts.filter((a) => {
+    if (!accountMatchesFilter(a, state.accountFilter)) return false;
+    if (!q) return true;
+    const hay = [a.email, a.cpa_name, a.proxy_label, a.cpa_proxy_url_redacted, a.plan_type]
+      .filter(Boolean)
+      .join(' ')
+      .toLowerCase();
+    return hay.includes(q);
+  });
+
+  const sort = state.accountSort || 'default';
+  if (sort === 'hits_desc') {
+    list.sort((a, b) => (b.hits_529_window ?? 0) - (a.hits_529_window ?? 0) || (b.hits_529_24h ?? 0) - (a.hits_529_24h ?? 0));
+  } else if (sort === 'prio_asc') {
+    list.sort((a, b) => (a.cpa_priority ?? 0) - (b.cpa_priority ?? 0));
+  } else if (sort === 'prio_desc') {
+    list.sort((a, b) => (b.cpa_priority ?? 0) - (a.cpa_priority ?? 0));
+  } else if (sort === 'email_asc') {
+    list.sort((a, b) => String(a.email || a.cpa_name || '').localeCompare(String(b.email || b.cpa_name || '')));
+  }
+  return list;
+}
+
 // ---- Render Accounts & 529 Priority Guard ----
 async function loadAccounts() {
   const [data, guardData] = await Promise.all([
@@ -147,10 +211,25 @@ async function loadAccounts() {
     state.priorityGuard = guardData;
   }
   const stats = data.stats || {};
+  const fpWarnCount = state.accounts.filter(isFpWarnAccount).length;
+  const degradedCount = state.accounts.filter(isDegradedAccount).length;
+  const uncheckedCount = state.accounts.filter((a) => accountMatchesFilter(a, 'unchecked')).length;
+  const missingCount = stats.missing_in_cpa ?? state.accounts.filter((a) => a.missing_in_cpa).length;
+
   $('statTotal').textContent = stats.total ?? 0;
   $('statIsolated').textContent = stats.isolated ?? 0;
   $('statDrift').textContent = stats.drift ?? 0;
   $('statRelogin').textContent = stats.requires_sign_in ?? 0;
+  if ($('statFpWarn')) $('statFpWarn').textContent = fpWarnCount;
+
+  const setCount = (id, val) => { const el = $(id); if (el) el.textContent = val; };
+  setCount('fcAll', state.accounts.length);
+  setCount('fcRelogin', stats.requires_sign_in ?? state.accounts.filter((a) => a.requires_sign_in).length);
+  setCount('fcDegraded', degradedCount);
+  setCount('fcDrift', stats.drift ?? state.accounts.filter((a) => a.proxy_drift).length);
+  setCount('fcFpWarn', fpWarnCount);
+  setCount('fcUnchecked', uncheckedCount);
+  setCount('fcMissing', missingCount);
 
   const banner = $('cpaAlertBanner');
   if (data.cpa_error) {
@@ -160,7 +239,6 @@ async function loadAccounts() {
     banner.classList.add('hidden');
   }
 
-  const missingCount = stats.missing_in_cpa ?? state.accounts.filter((a) => a.missing_in_cpa).length;
   const pruneBtn = $('pruneMissingBtn');
   if (pruneBtn) {
     pruneBtn.classList.toggle('hidden', missingCount <= 0);
@@ -169,6 +247,13 @@ async function loadAccounts() {
 
   renderPriorityGuard();
   renderAccounts();
+  if (state.drawer.cpaName) {
+    if (state.accounts.some((a) => a.cpa_name === state.drawer.cpaName)) {
+      renderAccountDrawer();
+    } else {
+      closeAccountDrawer();
+    }
+  }
 }
 
 function renderPriorityGuard() {
@@ -226,78 +311,103 @@ function renderAccounts() {
     return;
   }
 
-  tbody.innerHTML = state.accounts
+  const rows = getFilteredSortedAccounts();
+  if (!rows.length) {
+    tbody.innerHTML = `<tr><td colspan="6" class="muted">当前筛选或搜索条件下没有匹配的账号。</td></tr>`;
+    return;
+  }
+
+  tbody.innerHTML = rows
     .map((a) => {
       const cpaBadge = a.requires_sign_in
-        ? '<span class="pill pill-danger">需重新登录</span>'
+        ? '<span class="pill pill-danger">需续登</span>'
         : a.disabled
         ? '<span class="pill pill-muted">已禁用</span>'
         : a.missing_in_cpa
-        ? '<span class="pill pill-warn">CPA 中已移除</span>'
+        ? '<span class="pill pill-warn">已移除</span>'
         : `<span class="pill pill-ok">${escapeHtml(a.cpa_status || 'active')}</span>`;
 
+      const proxyTitle = a.proxy_label
+        ? `${a.proxy_label}${a.proxy_drift ? '（CPA proxy_url 漂移）' : ''}`
+        : a.cpa_proxy_url_redacted || '未绑定 Clash 出口';
       const proxyCell = a.proxy_label
-        ? `<div><strong>${escapeHtml(a.proxy_label)}</strong></div>
-           ${a.proxy_drift ? '<div class="pill pill-warn" style="margin-top:4px;">CPA proxy_url 漂移</div>' : ''}`
+        ? `<div class="cell-main">
+             <span class="cell-ellipsis" title="${escapeHtml(proxyTitle)}">${escapeHtml(a.proxy_label)}</span>
+             ${a.proxy_drift ? '<span class="pill pill-warn pill-xs" title="CPA proxy_url 与本地绑定不一致">漂移</span>' : ''}
+           </div>`
         : a.cpa_proxy_url_redacted
-        ? `<div class="muted">${escapeHtml(a.cpa_proxy_url_redacted)}</div><div class="pill pill-muted">仅 CPA 侧</div>`
-        : '<span class="pill pill-warn">未绑定 Clash 出口</span>';
+        ? `<div class="cell-main">
+             <span class="cell-ellipsis muted" title="${escapeHtml(proxyTitle)}">${escapeHtml(a.cpa_proxy_url_redacted)}</span>
+             <span class="pill pill-muted pill-xs">仅CPA</span>
+           </div>`
+        : '<span class="pill pill-warn pill-xs">未绑定</span>';
 
       const hitsW = a.hits_529_window ?? 0;
       const hits24 = a.hits_529_24h ?? 0;
       const hitsCls = hitsW === 0 ? 'pill-muted' : hitsW === 1 ? 'pill-warn' : 'pill-danger';
       const lastHitTitle = `近 24h 529: ${hits24} 次${a.last_529_at ? ' · 最近: ' + a.last_529_at : ''}`;
       const lockBadge = a.routing_locked
-        ? ' <span class="pill pill-info" title="已锁定，不参与自动降权">锁定</span>'
+        ? '<span class="pill pill-info pill-xs" title="已锁定，不参与自动降权">锁</span>'
         : '';
       const routingHtml = `
-        <div><strong>P:${escapeHtml(a.cpa_priority ?? 0)}</strong> · <span class="muted">W:${escapeHtml(a.cpa_weight ?? 1)}</span>${lockBadge}</div>
-        <div style="margin-top:4px;"><span class="pill ${hitsCls}" title="${escapeHtml(lastHitTitle)}">529: ${hitsW}</span></div>
-      `;
+        <div class="routing-inline">
+          <strong>P:${escapeHtml(a.cpa_priority ?? 0)}</strong>
+          <span class="muted">W:${escapeHtml(a.cpa_weight ?? 1)}</span>
+          <span class="pill ${hitsCls} pill-xs" title="${escapeHtml(lastHitTitle)}">529:${hitsW}</span>
+          ${lockBadge}
+        </div>`;
 
       const isChecking = Boolean(a.account_key && state.busy.checkingAccountKey === a.account_key);
-      let fpHtml = '<span class="pill pill-muted">未生成指纹</span>';
+      let fpHtml = '<span class="pill pill-muted pill-xs">未隔离</span>';
       if (a.isolated && a.identity) {
         const chk = a.last_identity_check;
+        const mismatch = Boolean(a.identity.os_renderer_mismatch);
         const chkBadge = isChecking
-          ? '<span class="pill pill-info btn-inline"><span class="spinner-sm"></span>自检中…</span>'
+          ? '<span class="pill pill-info pill-xs"><span class="spinner-sm"></span></span>'
+          : mismatch
+          ? `<span class="pill pill-danger pill-xs" title="OS (${escapeHtml(a.identity.os)}) 与 GPU (${escapeHtml(a.identity.webgl_renderer || '')}) 不匹配">⚠</span>`
           : !chk
-          ? '<span class="pill pill-muted">未自检</span>'
+          ? '<span class="pill pill-muted pill-xs">未自检</span>'
           : chk.status === 'pass'
-          ? '<span class="pill pill-ok">自检通过</span>'
+          ? '<span class="pill pill-ok pill-xs" title="指纹自检通过">✓</span>'
           : chk.status === 'warn'
-          ? '<span class="pill pill-warn">自检警告</span>'
-          : '<span class="pill pill-danger">自检异常</span>';
+          ? '<span class="pill pill-warn pill-xs" title="指纹自检警告">⚠</span>'
+          : '<span class="pill pill-danger pill-xs" title="指纹自检异常">✕</span>';
+        const gpuShort = a.identity.webgl_renderer || '';
         fpHtml = `
-          <div><span class="pill pill-info">${escapeHtml(a.identity.os || 'windows')}</span> ${chkBadge}</div>
-          <div class="muted" style="font-size:12px;margin-top:4px;">${escapeHtml(a.identity.webgl_renderer || '')}</div>
-        `;
+          <div class="cell-main" title="${escapeHtml(gpuShort)}">
+            <span class="pill pill-info pill-xs">${escapeHtml(a.identity.os || 'macos')}</span>
+            ${chkBadge}
+          </div>`;
       }
+
+      const displayName = a.email || a.cpa_name;
+      const wsPill = a.cpa_websockets === true ? '<span class="pill pill-ok pill-xs" title="CPA 已开启 websockets: true">WS</span>' : '';
+      const vaultPill = a.has_vault ? '<span class="pill pill-info pill-xs" title="凭据库已保存账号密码/2FA">凭据</span>' : '';
+      const subText = `${a.cpa_name}${a.plan_type ? ` · ${a.plan_type}` : ''}`;
 
       return `
         <tr>
           <td>
-            <div><strong>${escapeHtml(a.email || a.cpa_name)}</strong> ${a.has_vault ? '<span class="pill pill-info" title="凭据库已保存账号密码/2FA">已存凭据</span>' : ''} ${a.cpa_websockets === true ? '<span class="pill pill-ok" title="CPA 已开启 websockets: true">WS</span>' : ''}</div>
-            <div class="muted" style="font-size:12px;">${escapeHtml(a.cpa_name)} ${a.plan_type ? `· ${escapeHtml(a.plan_type)}` : ''}</div>
+            <div class="cell-main">
+              <span class="cell-email" data-act="drawer" data-name="${escapeHtml(a.cpa_name)}" title="点击查看详情：${escapeHtml(displayName)}">${escapeHtml(displayName)}</span>
+              ${wsPill}${vaultPill}
+            </div>
+            <div class="cell-sub" title="${escapeHtml(subText)}">${escapeHtml(subText)}</div>
           </td>
           <td>${cpaBadge}</td>
           <td>${proxyCell}</td>
           <td>${routingHtml}</td>
           <td>${fpHtml}</td>
-          <td>
-            <div class="btn-row">
+          <td style="text-align:right;">
+            <div class="row-actions">
               ${a.missing_in_cpa && a.account_key ? `
-                <button class="btn btn-danger btn-sm" data-act="delete_local" data-key="${escapeHtml(a.account_key)}" data-name="${escapeHtml(a.cpa_name)}">删除本地记录</button>
+                <button class="btn btn-secondary btn-sm" data-act="drawer" data-name="${escapeHtml(a.cpa_name)}">详情</button>
+                <button class="btn btn-danger btn-sm" data-act="delete_local" data-key="${escapeHtml(a.account_key)}" data-name="${escapeHtml(a.cpa_name)}">删除</button>
               ` : `
-                <button class="btn btn-primary btn-sm" data-act="relogin" data-name="${escapeHtml(a.cpa_name)}">定向续登</button>
-                <button class="btn btn-secondary btn-sm" data-act="bind" data-name="${escapeHtml(a.cpa_name)}">${a.proxy_drift ? '同步/改绑代理' : '绑定代理'}</button>
-                <button class="btn btn-secondary btn-sm" data-act="routing" data-name="${escapeHtml(a.cpa_name)}">调权</button>
-                ${a.isolated ? `
-                  <button class="btn btn-secondary btn-sm btn-inline" data-act="idcheck" data-key="${escapeHtml(a.account_key)}" ${state.busy.checkingAccountKey || state.busy.scoringProxyId || state.busy.batchScoreJob ? 'disabled' : ''}>
-                    ${isChecking ? '<span class="spinner-sm"></span>自检中…' : '指纹自检'}
-                  </button>
-                  <button class="btn btn-danger btn-sm" data-act="rotate" data-key="${escapeHtml(a.account_key)}" ${isChecking ? 'disabled' : ''}>换指纹</button>
-                ` : ''}
+                <button class="btn btn-primary btn-sm" data-act="relogin" data-name="${escapeHtml(a.cpa_name)}" title="打开隔离浏览器定向续登">续登</button>
+                <button class="btn btn-secondary btn-sm" data-act="drawer" data-name="${escapeHtml(a.cpa_name)}">详情</button>
+                <button class="btn btn-ghost btn-sm" data-act="menu" data-name="${escapeHtml(a.cpa_name)}" title="更多操作" aria-label="更多操作">···</button>
               `}
             </div>
           </td>
@@ -305,9 +415,455 @@ function renderAccounts() {
     })
     .join('');
 
-  tbody.querySelectorAll('button[data-act]').forEach((btn) => {
-    btn.addEventListener('click', () => handleAccountAction(btn.dataset.act, btn.dataset.name, btn.dataset.key));
+  tbody.querySelectorAll('[data-act]').forEach((el) => {
+    el.addEventListener('click', (ev) => {
+      ev.stopPropagation();
+      const act = el.dataset.act;
+      if (act === 'menu') {
+        openRowMenu(el, el.dataset.name);
+        return;
+      }
+      if (act === 'drawer') {
+        openAccountDrawer(el.dataset.name, 'overview');
+        return;
+      }
+      handleAccountAction(act, el.dataset.name, el.dataset.key);
+    });
   });
+}
+
+function closeRowMenu() {
+  const menu = $('rowActionMenu');
+  if (menu) {
+    menu.classList.add('hidden');
+    menu.innerHTML = '';
+  }
+  state.openMenuFor = null;
+}
+
+function openRowMenu(anchorBtn, cpaName) {
+  if (state.openMenuFor === cpaName) {
+    closeRowMenu();
+    return;
+  }
+  const acct = state.accounts.find((a) => a.cpa_name === cpaName);
+  if (!acct) return;
+  const menu = $('rowActionMenu');
+  if (!menu) return;
+  const isChecking = Boolean(acct.account_key && state.busy.checkingAccountKey === acct.account_key);
+  const bgBusy = Boolean(state.busy.checkingAccountKey || state.busy.scoringProxyId || state.busy.batchScoreJob);
+
+  menu.innerHTML = `
+    <button type="button" class="action-menu-item" data-mact="bind">${acct.proxy_drift ? '同步 / 改绑代理' : '绑定代理'}</button>
+    <button type="button" class="action-menu-item" data-mact="routing">调权 / 锁定</button>
+    <button type="button" class="action-menu-item" data-mact="edit_vault">编辑凭据 (密码/2FA)</button>
+    <button type="button" class="action-menu-item" data-mact="clear_affinity">清粘性会话</button>
+    <div class="action-menu-sep"></div>
+    <button type="button" class="action-menu-item" data-mact="siwc">查询 SIWC 状态</button>
+    ${acct.isolated && acct.account_key ? `
+      <button type="button" class="action-menu-item" data-mact="idcheck" ${bgBusy ? 'disabled' : ''}>${isChecking ? '自检中…' : '指纹自检'}</button>
+      <button type="button" class="action-menu-item danger" data-mact="rotate" ${isChecking ? 'disabled' : ''}>换指纹并重置</button>
+    ` : ''}
+    ${acct.account_key ? `
+      <div class="action-menu-sep"></div>
+      <button type="button" class="action-menu-item danger" data-mact="delete_local">删除本地记录</button>
+    ` : ''}
+  `;
+
+  menu.classList.remove('hidden');
+  const rect = anchorBtn.getBoundingClientRect();
+  const menuW = 186;
+  const menuH = menu.offsetHeight || 220;
+  let left = rect.right - menuW;
+  if (left < 8) left = 8;
+  let top = rect.bottom + 4;
+  if (top + menuH > window.innerHeight - 8) {
+    top = Math.max(8, rect.top - menuH - 4);
+  }
+  menu.style.left = `${left}px`;
+  menu.style.top = `${top}px`;
+  state.openMenuFor = cpaName;
+
+  menu.querySelectorAll('button[data-mact]').forEach((btn) => {
+    btn.addEventListener('click', (ev) => {
+      ev.stopPropagation();
+      const mact = btn.dataset.mact;
+      closeRowMenu();
+      if (mact === 'edit_vault') {
+        openAccountDrawer(cpaName, 'vault');
+      } else if (mact === 'siwc') {
+        openAccountDrawer(cpaName, 'fingerprint', { fetchSiwc: true });
+      } else {
+        handleAccountAction(mact, cpaName, acct.account_key);
+      }
+    });
+  });
+}
+
+async function openAccountDrawer(cpaName, tab = 'overview', { fetchSiwc = false } = {}) {
+  closeRowMenu();
+  const changed = state.drawer.cpaName !== cpaName;
+  state.drawer.cpaName = cpaName;
+  state.drawer.tab = tab;
+  if (changed) {
+    state.drawer.siwc = null;
+    state.drawer.siwcError = null;
+    state.drawer.siwcLoadedFor = null;
+    state.drawer.vaultEntry = null;
+    state.drawer.vaultLoadedFor = null;
+    state.drawer.emailCode = '';
+  }
+  $('accountDrawerBackdrop').classList.remove('hidden');
+  renderAccountDrawer();
+  if (tab === 'vault') {
+    await ensureDrawerVaultLoaded(cpaName);
+  } else if (tab === 'fingerprint' && (fetchSiwc || state.drawer.siwcLoadedFor !== cpaName)) {
+    await fetchDrawerSiwcStatus(cpaName);
+  }
+}
+
+function closeAccountDrawer() {
+  state.drawer.cpaName = null;
+  $('accountDrawerBackdrop').classList.add('hidden');
+  $('drawerBody').innerHTML = '';
+}
+
+async function ensureDrawerVaultLoaded(cpaName) {
+  const acct = state.accounts.find((a) => a.cpa_name === cpaName);
+  if (!acct || !acct.email) return;
+  if (state.drawer.vaultLoadedFor === acct.email) return;
+  state.drawer.vaultLoading = true;
+  renderAccountDrawer();
+  try {
+    const res = await api(`/api/vault/${encodeURIComponent(acct.email)}`);
+    state.drawer.vaultEntry = res.entry || null;
+  } catch (err) {
+    state.drawer.vaultEntry = null;
+    if (err.status !== 404) {
+      showToast(err.message, true);
+    }
+  } finally {
+    state.drawer.vaultLoading = false;
+    state.drawer.vaultLoadedFor = acct.email;
+    if (state.drawer.cpaName === cpaName) renderAccountDrawer();
+  }
+}
+
+async function fetchDrawerSiwcStatus(cpaName) {
+  state.drawer.siwcLoading = true;
+  state.drawer.siwcError = null;
+  renderAccountDrawer();
+  try {
+    const res = await api(`/api/accounts/${encodeURIComponent(cpaName)}/siwc-status`);
+    state.drawer.siwc = res;
+    state.drawer.siwcLoadedFor = cpaName;
+  } catch (err) {
+    state.drawer.siwc = null;
+    state.drawer.siwcError = err.message;
+  } finally {
+    state.drawer.siwcLoading = false;
+    if (state.drawer.cpaName === cpaName) renderAccountDrawer();
+  }
+}
+
+function renderAccountDrawer() {
+  const cpaName = state.drawer.cpaName;
+  const acct = state.accounts.find((a) => a.cpa_name === cpaName);
+  if (!acct) return;
+
+  $('drawerTitle').textContent = acct.email || acct.cpa_name;
+  $('drawerSub').textContent = `${acct.cpa_name}${acct.plan_type ? ` · ${acct.plan_type}` : ''}${acct.cpa_websockets === true ? ' · WS' : ''}`;
+  const badge = $('drawerStatusBadge');
+  if (acct.requires_sign_in) {
+    badge.className = 'pill pill-danger';
+    badge.textContent = '需续登';
+  } else if (acct.disabled) {
+    badge.className = 'pill pill-muted';
+    badge.textContent = '已禁用';
+  } else if (acct.missing_in_cpa) {
+    badge.className = 'pill pill-warn';
+    badge.textContent = '已移除';
+  } else {
+    badge.className = 'pill pill-ok';
+    badge.textContent = acct.cpa_status || 'active';
+  }
+
+  $('drawerTabs').querySelectorAll('.drawer-tab').forEach((btn) => {
+    btn.classList.toggle('active', btn.dataset.dtab === state.drawer.tab);
+  });
+
+  const body = $('drawerBody');
+  const tab = state.drawer.tab;
+
+  if (tab === 'overview') {
+    const driftAlert = acct.proxy_drift
+      ? `<div class="alert alert-warn" style="margin:0;padding:8px 10px;font-size:12px;">
+           <span>检测到 CPA <code>proxy_url</code> 与本地绑定不一致，建议同步代理。</span>
+         </div>`
+      : '';
+    body.innerHTML = `
+      <div class="drawer-section">
+        <h4>出口代理与快捷操作</h4>
+        ${driftAlert}
+        <div class="kv-grid">
+          <div class="kv-k">绑定出口</div>
+          <div class="kv-v">${escapeHtml(acct.proxy_label || '未绑定 Clash 出口')}</div>
+          <div class="kv-k">CPA 代理</div>
+          <div class="kv-v"><code>${escapeHtml(acct.cpa_proxy_url_redacted || '-')}</code></div>
+          <div class="kv-k">WebSockets</div>
+          <div class="kv-v">${acct.cpa_websockets === true ? '<span class="pill pill-ok pill-xs">已开启</span>' : '<span class="pill pill-muted pill-xs">未开启</span>'}</div>
+          <div class="kv-k">近窗口 529</div>
+          <div class="kv-v"><strong>${acct.hits_529_window ?? 0}</strong> 次（24h 共 ${acct.hits_529_24h ?? 0} 次）</div>
+        </div>
+        <div class="btn-row">
+          ${acct.missing_in_cpa ? '' : `
+            <button type="button" class="btn btn-primary btn-sm" id="drReloginBtn">定向续登</button>
+            <button type="button" class="btn btn-secondary btn-sm" id="drBindBtn">绑定代理</button>
+            <button type="button" class="btn btn-secondary btn-sm" id="drClearAffinityBtn">清粘性会话</button>
+            <button type="button" class="btn btn-ghost btn-sm" id="drReset529Btn">重置 529</button>
+          `}
+        </div>
+      </div>
+      ${acct.missing_in_cpa ? '' : `
+      <div class="drawer-section">
+        <h4>调度权重与锁定</h4>
+        <form id="drRoutingForm">
+          <div class="inline-pair">
+            <label style="flex:1;"><span>Priority（越大越优先）</span>
+              <input id="drPriority" type="number" min="-1000" max="100000" value="${escapeHtml(acct.cpa_priority ?? 0)}" required>
+            </label>
+            <label style="flex:1;"><span>Weight（0 = 摘流）</span>
+              <input id="drWeight" type="number" min="0" max="1000000" value="${escapeHtml(acct.cpa_weight ?? 1)}" required>
+            </label>
+          </div>
+          <label class="inline-check" style="margin-top:8px;">
+            <input id="drLocked" type="checkbox" ${acct.routing_locked ? 'checked' : ''}>
+            <span>锁定该账号（不参与 529 自动降权/恢复）</span>
+          </label>
+          <div class="btn-row" style="justify-content:flex-end;margin-top:10px;">
+            <button type="submit" class="btn btn-primary btn-sm">应用到 CPA</button>
+          </div>
+        </form>
+      </div>`}`;
+
+    body.querySelector('#drReloginBtn')?.addEventListener('click', () => {
+      closeAccountDrawer();
+      handleAccountAction('relogin', acct.cpa_name, acct.account_key);
+    });
+    body.querySelector('#drBindBtn')?.addEventListener('click', () => openBindModal(acct));
+    body.querySelector('#drClearAffinityBtn')?.addEventListener('click', () => handleAccountAction('clear_affinity', acct.cpa_name, acct.account_key));
+    body.querySelector('#drReset529Btn')?.addEventListener('click', async () => {
+      try {
+        const snap = await api('/api/priority-guard/reset', { method: 'POST', body: { cpa_name: acct.cpa_name } });
+        state.priorityGuard = snap;
+        showToast(`已重置 ${acct.cpa_name} 的 529 计数`);
+        await loadAccounts();
+      } catch (err) {
+        showToast(err.message, true);
+      }
+    });
+    body.querySelector('#drRoutingForm')?.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      try {
+        const snap = await api(`/api/accounts/${encodeURIComponent(acct.cpa_name)}/routing`, {
+          method: 'POST',
+          body: {
+            priority: Number(body.querySelector('#drPriority').value),
+            weight: Number(body.querySelector('#drWeight').value),
+            locked: body.querySelector('#drLocked').checked,
+          },
+        });
+        state.priorityGuard = snap;
+        showToast('优先级与权重已热更新到 CPA');
+        await loadAccounts();
+      } catch (err) {
+        showToast(err.message, true);
+      }
+    });
+  } else if (tab === 'vault') {
+    if (!acct.email) {
+      body.innerHTML = `<div class="drawer-section"><div class="muted">该凭据缺少邮箱字段，请到「账号凭据库」手动管理。</div></div>`;
+      return;
+    }
+    if (state.drawer.vaultLoading) {
+      body.innerHTML = `<div class="drawer-section"><div class="btn-row"><span class="spinner-sm"></span><span>读取凭据库…</span></div></div>`;
+      return;
+    }
+    const v = state.drawer.vaultEntry;
+    const passHint = v?.password ? '已保存（留空保持原密码）' : '未保存，可直接输入';
+    const totpHint = v?.totp_secret ? '已保存（留空保持原密钥）' : '未保存，可粘贴 Base32 或 otpauth://';
+    const codeHtml = state.drawer.emailCode
+      ? `<div class="email-code-box" style="margin-top:8px;"><span class="email-code-val">${escapeHtml(state.drawer.emailCode)}</span><button type="button" class="btn btn-secondary btn-sm" id="drCopyCodeBtn">复制</button></div>`
+      : '';
+    body.innerHTML = `
+      <div class="drawer-section">
+        <h4>编辑账号凭据（0600 本机加密权限保存）</h4>
+        <div class="muted" style="font-size:12px;">账号：<strong>${escapeHtml(acct.email)}</strong></div>
+        <form id="drVaultForm" class="assistant-stack">
+          <label><span>密码</span>
+            <input id="dvPass" type="password" autocomplete="new-password" placeholder="${passHint}">
+          </label>
+          ${v?.password ? `<label class="inline-check"><input id="dvClearPass" type="checkbox"><span>清空已保存密码</span></label>` : ''}
+          <label><span>2FA (TOTP) 密钥</span>
+            <input id="dvTotp" type="text" autocomplete="off" spellcheck="false" placeholder="${totpHint}">
+          </label>
+          ${v?.totp_secret ? `<label class="inline-check"><input id="dvClearTotp" type="checkbox"><span>清空已保存 2FA 密钥</span></label>` : ''}
+          <label><span>邮箱验证码提取链接</span>
+            <input id="dvUrl" type="url" value="${escapeHtml(v?.email_code_url || '')}" placeholder="https://mail.example.com/code?email=...">
+          </label>
+          ${v?.email_code_url ? `<label class="inline-check"><input id="dvClearUrl" type="checkbox"><span>清空取码链接</span></label>` : ''}
+          <label><span>备注</span>
+            <input id="dvNote" type="text" value="${escapeHtml(v?.note || '')}" placeholder="可选备注">
+          </label>
+          <div class="btn-row" style="justify-content:flex-end;margin-top:6px;">
+            <button type="submit" class="btn btn-primary btn-sm">保存凭据修改</button>
+          </div>
+        </form>
+      </div>
+      <div class="drawer-section">
+        <h4>便捷测试</h4>
+        <div class="btn-row">
+          <button type="button" class="btn btn-secondary btn-sm btn-inline" id="drTestCodeBtn" ${!v?.email_code_url || state.drawer.fetchingCode ? 'disabled' : ''}>
+            ${state.drawer.fetchingCode ? '<span class="spinner-sm"></span>提取中…' : '测试提取验证码'}
+          </button>
+          <button type="button" class="btn btn-secondary btn-sm" id="drLoadWsBtn" ${!v ? 'disabled' : ''}>载入到登录工作台</button>
+        </div>
+        ${codeHtml}
+      </div>`;
+
+    body.querySelector('#drVaultForm').addEventListener('submit', async (e) => {
+      e.preventDefault();
+      try {
+        const res = await api(`/api/vault/${encodeURIComponent(acct.email)}`, {
+          method: 'PATCH',
+          body: {
+            password: body.querySelector('#dvPass').value || null,
+            totp_secret: body.querySelector('#dvTotp').value.trim() || null,
+            email_code_url: body.querySelector('#dvUrl').value.trim(),
+            note: body.querySelector('#dvNote').value.trim(),
+            clear_password: Boolean(body.querySelector('#dvClearPass')?.checked),
+            clear_totp: Boolean(body.querySelector('#dvClearTotp')?.checked),
+            clear_email_code_url: Boolean(body.querySelector('#dvClearUrl')?.checked),
+          },
+        });
+        state.drawer.vaultEntry = res.entry;
+        state.drawer.vaultLoadedFor = acct.email;
+        if (state.activeVault?.email?.toLowerCase() === acct.email.toLowerCase()) {
+          state.activeVault = res.entry;
+          renderActiveVaultBox();
+        }
+        showToast('凭据已更新');
+        await Promise.all([loadVaultList(), loadAccounts()]);
+      } catch (err) {
+        showToast(err.message, true);
+      }
+    });
+    body.querySelector('#drTestCodeBtn')?.addEventListener('click', async () => {
+      const url = state.drawer.vaultEntry?.email_code_url;
+      if (!url) return;
+      state.drawer.fetchingCode = true;
+      renderAccountDrawer();
+      try {
+        const res = await api('/api/vault/fetch-email-code', {
+          method: 'POST',
+          body: { url, proxy_id: acct.proxy_id || null },
+        });
+        state.drawer.emailCode = res.code || '';
+        showToast(res.code ? `提取成功：${res.code}` : '未找到验证码字段', !res.code);
+      } catch (err) {
+        showToast(err.message, true);
+      } finally {
+        state.drawer.fetchingCode = false;
+        if (state.drawer.cpaName === cpaName) renderAccountDrawer();
+      }
+    });
+    body.querySelector('#drCopyCodeBtn')?.addEventListener('click', () =>
+      copyTextWithFallback(state.drawer.emailCode).then(() => showToast('已复制验证码')).catch((err) => showToast(err.message, true))
+    );
+    body.querySelector('#drLoadWsBtn')?.addEventListener('click', async () => {
+      await loadVaultEntryIntoWorkspace(acct.email);
+      closeAccountDrawer();
+      switchTab('workspace');
+      showToast(`已载入 ${acct.email} 到登录工作台`);
+    });
+  } else if (tab === 'fingerprint') {
+    const id = acct.identity || {};
+    const chk = acct.last_identity_check;
+    const isChecking = Boolean(acct.account_key && state.busy.checkingAccountKey === acct.account_key);
+    const mismatchBanner = id.os_renderer_mismatch
+      ? `<div class="alert alert-danger" style="margin:0;padding:8px 10px;font-size:12px;">
+           <span><strong>OS / GPU 指纹不匹配：</strong>当前 OS 为 <code>${escapeHtml(id.os)}</code>，但渲染器为 <code>${escapeHtml(id.webgl_renderer || '')}</code>。建议尽快换指纹。</span>
+         </div>`
+      : '';
+    let siwcHtml = '';
+    if (state.drawer.siwcLoading) {
+      siwcHtml = `<div class="btn-row"><span class="spinner-sm"></span><span class="muted">查询 CPA SIWC 状态…</span></div>`;
+    } else if (state.drawer.siwcError) {
+      siwcHtml = `<div class="error-text" style="margin:0;">查询失败：${escapeHtml(state.drawer.siwcError)}</div>`;
+    } else if (state.drawer.siwc) {
+      const s = state.drawer.siwc;
+      const st = s.status || s.siwc_status || 'unknown';
+      const cls = st === 'valid' ? 'pill-ok' : st === 'invalid' ? 'pill-danger' : 'pill-muted';
+      siwcHtml = `
+        <div class="kv-grid">
+          <div class="kv-k">状态</div>
+          <div class="kv-v"><span class="pill ${cls}">${escapeHtml(st)}</span></div>
+          <div class="kv-k">详情</div>
+          <div class="kv-v"><code>${escapeHtml(JSON.stringify(s))}</code></div>
+        </div>`;
+    } else {
+      siwcHtml = `<div class="muted" style="font-size:12px;">点击下方按钮查询 CPA <code>/v8/management/credentials/siwc/status</code>。</div>`;
+    }
+
+    body.innerHTML = `
+      <div class="drawer-section">
+        <h4>固定指纹与自检</h4>
+        ${mismatchBanner}
+        ${acct.isolated && acct.identity ? `
+          <div class="kv-grid">
+            <div class="kv-k">系统 OS</div><div class="kv-v">${escapeHtml(id.os || '-')}</div>
+            <div class="kv-k">WebGL Vendor</div><div class="kv-v">${escapeHtml(id.webgl_vendor || '-')}</div>
+            <div class="kv-k">WebGL 渲染器</div><div class="kv-v">${escapeHtml(id.webgl_renderer || '-')}</div>
+            <div class="kv-k">分辨率</div><div class="kv-v">${escapeHtml(id.screen_width || '-')} × ${escapeHtml(id.screen_height || '-')}</div>
+            <div class="kv-k">User-Agent</div><div class="kv-v">${escapeHtml(id.user_agent || '-')}</div>
+            <div class="kv-k">上次自检</div><div class="kv-v">${chk ? `${escapeHtml(chk.status)} · WebRTC 泄漏: ${chk.webrtc_leak ? '是' : '否'}${chk.exit_ip ? ` · IP: ${escapeHtml(chk.exit_ip)}` : ''}` : '未自检'}</div>
+          </div>
+          <div class="btn-row">
+            <button type="button" class="btn btn-secondary btn-sm btn-inline" id="drIdCheckBtn" ${isChecking || state.busy.scoringProxyId || state.busy.batchScoreJob ? 'disabled' : ''}>
+              ${isChecking ? '<span class="spinner-sm"></span>自检中…' : '指纹自检'}
+            </button>
+            <button type="button" class="btn btn-danger btn-sm" id="drRotateBtn" ${isChecking ? 'disabled' : ''}>换指纹并重置</button>
+          </div>` : `<div class="muted" style="font-size:12px;">尚未生成隔离指纹，请先使用「定向续登」或「新增干净登录」。</div>`}
+      </div>
+      <div class="drawer-section">
+        <h4>SIWC 绑定状态</h4>
+        ${siwcHtml}
+        <div class="btn-row">
+          <button type="button" class="btn btn-secondary btn-sm" id="drRefreshSiwcBtn" ${state.drawer.siwcLoading ? 'disabled' : ''}>刷新 SIWC 状态</button>
+        </div>
+      </div>`;
+
+    body.querySelector('#drIdCheckBtn')?.addEventListener('click', () => handleAccountAction('idcheck', acct.cpa_name, acct.account_key));
+    body.querySelector('#drRotateBtn')?.addEventListener('click', () => handleAccountAction('rotate', acct.cpa_name, acct.account_key));
+    body.querySelector('#drRefreshSiwcBtn')?.addEventListener('click', () => fetchDrawerSiwcStatus(acct.cpa_name));
+  } else if (tab === 'events') {
+    const events = (state.priorityGuard?.recent_events || []).filter((ev) => ev.cpa_name === acct.cpa_name);
+    const listHtml = events.length
+      ? events
+          .map(
+            (ev) => `
+          <div class="event-item">
+            <div class="event-meta">
+              <span class="pill ${ev.kind === 'hit_529' ? 'pill-danger' : ev.kind === 'adjusted' ? 'pill-warn' : 'pill-ok'}">${escapeHtml(ev.kind)}</span>
+              <span class="muted">${escapeHtml(new Date(ev.timestamp).toLocaleString())}</span>
+            </div>
+            <div class="muted" style="font-size:12px;">${escapeHtml(ev.message)}</div>
+          </div>`
+          )
+          .join('')
+      : '<div class="muted" style="font-size:12px;">暂无该账号的 529 命中或调权事件记录。</div>';
+    body.innerHTML = `<div class="drawer-section"><h4>近期 529 与调度事件（${events.length}）</h4><div class="events-list" style="max-height:none;">${listHtml}</div></div>`;
+  }
 }
 
 async function handleAccountAction(act, cpaName, accountKey) {
@@ -337,6 +893,13 @@ async function handleAccountAction(act, cpaName, accountKey) {
   } else if (act === 'routing') {
     const acct = state.accounts.find((a) => a.cpa_name === cpaName);
     if (acct) openRoutingModal(acct);
+  } else if (act === 'clear_affinity') {
+    try {
+      const res = await api(`/api/accounts/${encodeURIComponent(cpaName)}/clear-affinity`, { method: 'POST' });
+      showToast(`已清理粘性会话 ${res.removed ?? 0} 条`);
+    } catch (err) {
+      showToast(err.message, true);
+    }
   } else if (act === 'idcheck') {
     state.busy.checkingAccountKey = accountKey;
     renderAccounts();
@@ -512,6 +1075,10 @@ function openPriorityGuardModal() {
         <input id="gpSyncWeight" type="checkbox" ${p.sync_weight !== false ? 'checked' : ''}>
         <span>同时按阶梯调整 weight（配合 CPA <code>weighted-round-robin</code> 策略）</span>
       </label>
+      <label class="inline-check" style="margin-top:6px;">
+        <input id="gpClearAffinity" type="checkbox" ${p.clear_affinity_on_degrade !== false ? 'checked' : ''}>
+        <span>降权时自动清理该账号的粘性会话绑定（session-affinity）</span>
+      </label>
       <div style="margin-top:10px;">
         <div class="tier-head muted" style="font-size:12px;">
           <span>触发次数 &ge;</span><span>目标 Priority</span><span>目标 Weight</span>
@@ -545,6 +1112,7 @@ function openPriorityGuardModal() {
               poll_interval_sec: Number(root.querySelector('#gpPollSec').value),
               dedup_seconds: Number(root.querySelector('#gpDedupSec').value),
               sync_weight: root.querySelector('#gpSyncWeight').checked,
+              clear_affinity_on_degrade: root.querySelector('#gpClearAffinity').checked,
               tiers: parsedTiers,
             },
           });
@@ -1261,6 +1829,7 @@ function openVaultManagerModal() {
             </div>
           </div>
           <div class="btn-row" style="flex-shrink:0;">
+            <button type="button" class="btn btn-secondary btn-sm" data-vact="edit" data-email="${escapeHtml(e.email)}">编辑</button>
             <button type="button" class="btn btn-secondary btn-sm" data-vact="use" data-email="${escapeHtml(e.email)}">载入工作台</button>
             <button type="button" class="btn btn-danger btn-sm" data-vact="del" data-email="${escapeHtml(e.email)}">删除</button>
           </div>
@@ -1304,7 +1873,9 @@ function openVaultManagerModal() {
       root.querySelectorAll('button[data-vact]').forEach((btn) => {
         btn.addEventListener('click', async () => {
           const email = btn.dataset.email;
-          if (btn.dataset.vact === 'use') {
+          if (btn.dataset.vact === 'edit') {
+            await openVaultEditModal(email);
+          } else if (btn.dataset.vact === 'use') {
             await loadVaultEntryIntoWorkspace(email);
             closeModal();
             switchTab('workspace');
@@ -1320,6 +1891,77 @@ function openVaultManagerModal() {
             openVaultManagerModal();
           }
         });
+      });
+    }
+  );
+}
+
+async function openVaultEditModal(email) {
+  let entry = null;
+  try {
+    const res = await api(`/api/vault/${encodeURIComponent(email)}`);
+    entry = res.entry || null;
+  } catch (err) {
+    if (err.status !== 404) {
+      showToast(err.message, true);
+      return;
+    }
+  }
+  const passHint = entry?.password ? '已保存（留空保持原密码）' : '未保存，可直接输入';
+  const totpHint = entry?.totp_secret ? '已保存（留空保持原密钥）' : '未保存，可粘贴 Base32 或 otpauth://';
+  openModal(
+    `编辑凭据 — ${email}`,
+    `<form id="vaultEditForm" class="assistant-stack">
+      <label><span>密码</span>
+        <input id="vePass" type="password" autocomplete="new-password" placeholder="${passHint}">
+      </label>
+      ${entry?.password ? `<label class="inline-check"><input id="veClearPass" type="checkbox"><span>清空已保存密码</span></label>` : ''}
+      <label><span>2FA (TOTP) 密钥</span>
+        <input id="veTotp" type="text" autocomplete="off" spellcheck="false" placeholder="${totpHint}">
+      </label>
+      ${entry?.totp_secret ? `<label class="inline-check"><input id="veClearTotp" type="checkbox"><span>清空已保存 2FA 密钥</span></label>` : ''}
+      <label><span>邮箱验证码提取链接</span>
+        <input id="veUrl" type="url" value="${escapeHtml(entry?.email_code_url || '')}" placeholder="https://mail.example.com/code?email=...">
+      </label>
+      ${entry?.email_code_url ? `<label class="inline-check"><input id="veClearUrl" type="checkbox"><span>清空取码链接</span></label>` : ''}
+      <label><span>备注</span>
+        <input id="veNote" type="text" value="${escapeHtml(entry?.note || '')}" placeholder="可选备注">
+      </label>
+      <div class="btn-row" style="justify-content:flex-end;margin-top:10px;">
+        <button type="button" class="btn btn-secondary" id="veCancel">返回列表</button>
+        <button type="submit" class="btn btn-primary">保存修改</button>
+      </div>
+    </form>`,
+    (root) => {
+      root.querySelector('#veCancel').addEventListener('click', openVaultManagerModal);
+      root.querySelector('#vaultEditForm').addEventListener('submit', async (e) => {
+        e.preventDefault();
+        try {
+          const res = await api(`/api/vault/${encodeURIComponent(email)}`, {
+            method: 'PATCH',
+            body: {
+              password: root.querySelector('#vePass').value || null,
+              totp_secret: root.querySelector('#veTotp').value.trim() || null,
+              email_code_url: root.querySelector('#veUrl').value.trim(),
+              note: root.querySelector('#veNote').value.trim(),
+              clear_password: Boolean(root.querySelector('#veClearPass')?.checked),
+              clear_totp: Boolean(root.querySelector('#veClearTotp')?.checked),
+              clear_email_code_url: Boolean(root.querySelector('#veClearUrl')?.checked),
+            },
+          });
+          if (state.activeVault?.email?.toLowerCase() === email.toLowerCase()) {
+            state.activeVault = res.entry;
+            renderActiveVaultBox();
+          }
+          if (state.drawer.vaultLoadedFor?.toLowerCase() === email.toLowerCase()) {
+            state.drawer.vaultEntry = res.entry;
+          }
+          showToast(`已更新 ${email} 的凭据`);
+          await Promise.all([loadVaultList(), loadAccounts()]);
+          openVaultManagerModal();
+        } catch (err) {
+          showToast(err.message, true);
+        }
       });
     }
   );
@@ -1852,6 +2494,52 @@ function bindEvents() {
   $('modalCloseBtn').addEventListener('click', closeModal);
   $('modalBackdrop').addEventListener('click', (e) => {
     if (e.target === $('modalBackdrop')) closeModal();
+  });
+
+  // Accounts toolbar filters, search, sort
+  $('accountFilterPills')?.querySelectorAll('.filter-pill').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      state.accountFilter = btn.dataset.filter || 'all';
+      $('accountFilterPills').querySelectorAll('.filter-pill').forEach((b) => {
+        b.classList.toggle('active', b === btn);
+      });
+      renderAccounts();
+    });
+  });
+  $('accountSearchInput')?.addEventListener('input', (e) => {
+    state.accountSearch = e.target.value || '';
+    renderAccounts();
+  });
+  $('accountSortSelect')?.addEventListener('change', (e) => {
+    state.accountSort = e.target.value || 'default';
+    renderAccounts();
+  });
+
+  // Slide-over Account Detail Drawer
+  $('drawerCloseBtn')?.addEventListener('click', closeAccountDrawer);
+  $('accountDrawerBackdrop')?.addEventListener('click', (e) => {
+    if (e.target === $('accountDrawerBackdrop')) closeAccountDrawer();
+  });
+  $('drawerTabs')?.querySelectorAll('.drawer-tab').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      if (!state.drawer.cpaName) return;
+      openAccountDrawer(state.drawer.cpaName, btn.dataset.dtab || 'overview');
+    });
+  });
+
+  // Close floating row menu on outside click, scroll, resize, or Escape
+  document.addEventListener('click', () => closeRowMenu());
+  window.addEventListener('resize', () => closeRowMenu());
+  window.addEventListener('scroll', () => closeRowMenu(), true);
+  document.addEventListener('keydown', (e) => {
+    if (e.key !== 'Escape') return;
+    if (state.openMenuFor) {
+      closeRowMenu();
+    } else if (!$('modalBackdrop').classList.contains('hidden')) {
+      closeModal();
+    } else if (state.drawer.cpaName) {
+      closeAccountDrawer();
+    }
   });
 
   $('pruneMissingBtn').addEventListener('click', async () => {
