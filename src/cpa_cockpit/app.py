@@ -22,6 +22,7 @@ from .credentials_vault import (
 )
 from .models import (
     AccountBindRequest,
+    AccountCooldownRequest,
     AccountRoutingUpdateRequest,
     ClashYamlImportRequest,
     EmailCodeFetchRequest,
@@ -511,7 +512,46 @@ def create_app(
         names = None
         if isinstance(body, dict) and isinstance(body.get("cpa_names"), list):
             names = [str(n) for n in body["cpa_names"] if n]
-        return await manager.health_engine.check_auth_batch(cpa_names=names)
+        local_created_map = {a.cpa_name: a.created_at for a in state_store.list_accounts()}
+        return await manager.health_engine.check_auth_batch(
+            cpa_names=names,
+            local_created_map=local_created_map,
+        )
+
+    @app.post("/api/accounts/refresh-quota", dependencies=[Depends(require_admin)])
+    async def api_accounts_refresh_quota(body: dict[str, Any] | None = None) -> dict[str, Any]:
+        names = None
+        if isinstance(body, dict) and isinstance(body.get("cpa_names"), list):
+            names = [str(n) for n in body["cpa_names"] if n]
+        local_created_map = {a.cpa_name: a.created_at for a in state_store.list_accounts()}
+        return await manager.health_engine.refresh_quotas_and_apply_brake(
+            cpa_names=names,
+            local_created_map=local_created_map,
+        )
+
+    @app.post("/api/accounts/enable-websockets", dependencies=[Depends(require_admin)])
+    async def api_accounts_enable_websockets(body: dict[str, Any] | None = None) -> dict[str, Any]:
+        names = None
+        if isinstance(body, dict) and isinstance(body.get("cpa_names"), list):
+            names = [str(n) for n in body["cpa_names"] if n]
+        return await manager.enable_websockets_batch(cpa_names=names)
+
+    @app.post("/api/accounts/{cpa_name}/cooldown", dependencies=[Depends(require_admin)])
+    async def api_account_cooldown(cpa_name: str, body: AccountCooldownRequest) -> dict[str, Any]:
+        return await manager.health_engine.set_account_cooldown(
+            cpa_name,
+            hours=body.hours,
+            reason=body.reason,
+            restore_routing=body.restore_routing,
+        )
+
+    @app.get("/api/safety/audit", dependencies=[Depends(require_admin)])
+    async def api_safety_audit() -> dict[str, Any]:
+        return await manager.get_anti_ban_safety_audit()
+
+    @app.post("/api/safety/apply", dependencies=[Depends(require_admin)])
+    async def api_safety_apply() -> dict[str, Any]:
+        return await manager.apply_anti_ban_recommended_defaults()
 
     @app.post("/api/login/start", dependencies=[Depends(require_admin)])
     async def api_login_start(body: LoginStartRequest) -> dict[str, Any]:

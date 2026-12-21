@@ -8,6 +8,7 @@ import os
 import secrets
 import signal
 import sys
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
@@ -15,16 +16,23 @@ from typing import Any, Callable
 from .browser_adapter import check_environment
 from .cpa_client import CPAClient, CPAClientError, diff_new_credential
 from .identity import generate_pinned_identity, summarize_identity
-from .inspection_engine import HealthEngineService
+from .inspection_engine import (
+    HealthEngineService,
+    compute_account_age_days,
+    is_account_in_cooldown,
+    is_account_quota_throttled,
+)
 from .native_eval import NativeEvalService
 from .models import (
     AccountBindRequest,
     AccountRecord,
     BackgroundJobState,
+    HealthEnginePolicyUpdate,
     IdentityCheckResult,
     LoginMode,
     LoginSessionState,
     OsFamily,
+    PriorityGuardPolicyUpdate,
     ProxyScoreResult,
     redact_proxy_secrets,
     utc_now_iso,
@@ -364,7 +372,10 @@ class SessionManager:
             cpa_error = str(exc)
 
         guard_metrics = self.priority_guard.get_account_metrics_map()
-        health_map = self.health_engine.get_account_health_map()
+        h_state = self.store.get_health_engine_state()
+        h_policy = h_state.policy
+        health_map = self.health_engine.get_account_health_map(state=h_state)
+        now_ts = time.time()
         merged: list[dict[str, Any]] = []
         seen_cpa_names: set[str] = set()
         protected_name = self._active_login_target_cpa_name()
@@ -394,6 +405,10 @@ class SessionManager:
             gm = guard_metrics.get(cpa_name, {})
             hm = health_map.get(cpa_name, {})
             email_val = cred.get("email") or (rec.email if rec else None)
+            age_days = compute_account_age_days(cred, rec.created_at if rec else None, now_ts)
+            is_new_acct = (age_days is None) or (age_days < h_policy.new_account_days)
+            in_cd = is_account_in_cooldown(hm, now_ts)
+            q_thr = is_account_quota_throttled(hm, now_ts)
 
             merged.append(
                 {
@@ -403,6 +418,9 @@ class SessionManager:
                     "has_vault": bool(email_val and email_val.strip().lower() in vault_emails),
                     "account_id": cred.get("account_id") or (rec.account_id if rec else None),
                     "plan_type": cred.get("plan_type"),
+                    "created_at": cred.get("created_at") or (rec.created_at if rec else None),
+                    "age_days": round(age_days, 1) if age_days is not None else None,
+                    "is_new_account": is_new_acct,
                     "cpa_status": cred.get("status"),
                     "cpa_status_message": cred.get("status_message"),
                     "cpa_priority": cred.get("priority") if cred.get("priority") is not None else 0,
@@ -422,6 +440,16 @@ class SessionManager:
                     "auth_status": hm.get("auth_status"),
                     "auth_message": hm.get("auth_message"),
                     "auth_checked_at": hm.get("auth_checked_at"),
+                    "in_cooldown": in_cd,
+                    "cooldown_until": hm.get("cooldown_until") if in_cd else None,
+                    "cooldown_reason": hm.get("cooldown_reason") if in_cd else None,
+                    "five_hour_used_pct": hm.get("five_hour_used_pct"),
+                    "five_hour_reset_at": hm.get("five_hour_reset_at"),
+                    "weekly_used_pct": hm.get("weekly_used_pct"),
+                    "weekly_reset_at": hm.get("weekly_reset_at"),
+                    "quota_updated_at": hm.get("quota_updated_at"),
+                    "quota_throttled": q_thr,
+                    "quota_throttle_reason": hm.get("quota_throttle_reason") if q_thr else None,
                     "health_verdict": hm.get("health_verdict", "unknown"),
                     "disabled": cred.get("disabled", False),
                     "unavailable": cred.get("unavailable", False),
@@ -444,6 +472,19 @@ class SessionManager:
                     "last_login_at": rec.last_login_at if rec else None,
                     "last_identity_check": rec.last_identity_check.model_dump(mode="json") if (rec and rec.last_identity_check) else None,
                     "missing_in_cpa": False,
+                    "created_at": None,
+                    "age_days": None,
+                    "is_new_account": False,
+                    "in_cooldown": False,
+                    "cooldown_until": None,
+                    "cooldown_reason": None,
+                    "five_hour_used_pct": None,
+                    "five_hour_reset_at": None,
+                    "weekly_used_pct": None,
+                    "weekly_reset_at": None,
+                    "quota_updated_at": None,
+                    "quota_throttled": False,
+                    "quota_throttle_reason": None,
                 }
             )
 
@@ -497,6 +538,19 @@ class SessionManager:
                     "last_login_at": rec.last_login_at,
                     "last_identity_check": rec.last_identity_check.model_dump(mode="json") if rec.last_identity_check else None,
                     "missing_in_cpa": not bool(cpa_error),
+                    "created_at": rec.created_at,
+                    "age_days": None,
+                    "is_new_account": False,
+                    "in_cooldown": is_account_in_cooldown(hm, now_ts),
+                    "cooldown_until": hm.get("cooldown_until") if is_account_in_cooldown(hm, now_ts) else None,
+                    "cooldown_reason": hm.get("cooldown_reason") if is_account_in_cooldown(hm, now_ts) else None,
+                    "five_hour_used_pct": hm.get("five_hour_used_pct"),
+                    "five_hour_reset_at": hm.get("five_hour_reset_at"),
+                    "weekly_used_pct": hm.get("weekly_used_pct"),
+                    "weekly_reset_at": hm.get("weekly_reset_at"),
+                    "quota_updated_at": hm.get("quota_updated_at"),
+                    "quota_throttled": is_account_quota_throttled(hm, now_ts),
+                    "quota_throttle_reason": hm.get("quota_throttle_reason") if is_account_quota_throttled(hm, now_ts) else None,
                 }
             )
 
@@ -557,6 +611,19 @@ class SessionManager:
                     "last_login_at": None,
                     "last_identity_check": None,
                     "missing_in_cpa": False,
+                    "created_at": None,
+                    "age_days": None,
+                    "is_new_account": False,
+                    "in_cooldown": False,
+                    "cooldown_until": None,
+                    "cooldown_reason": None,
+                    "five_hour_used_pct": None,
+                    "five_hour_reset_at": None,
+                    "weekly_used_pct": None,
+                    "weekly_reset_at": None,
+                    "quota_updated_at": None,
+                    "quota_throttled": False,
+                    "quota_throttle_reason": None,
                 }
             )
 
@@ -600,8 +667,158 @@ class SessionManager:
                 "degraded_529": sum(1 for a in merged if a["hits_529_window"] > 0),
                 "health_degraded": sum(1 for a in merged if a.get("health_verdict") == "degraded" or a.get("audio_status") == "unavailable"),
                 "missing_in_cpa": sum(1 for a in merged if a["missing_in_cpa"]),
+                "ws_missing": sum(1 for a in merged if not a["missing_in_cpa"] and a.get("cpa_websockets") is not True),
+                "in_cooldown": sum(1 for a in merged if a.get("in_cooldown")),
+                "quota_throttled": sum(1 for a in merged if a.get("quota_throttled")),
                 "auto_pruned": auto_pruned_count,
             },
+        }
+
+    async def enable_websockets_batch(self, *, cpa_names: list[str] | None = None) -> dict[str, Any]:
+        """Batch-enable websockets: true on existing Codex credentials."""
+        cpa = self.get_cpa_client()
+        creds = await cpa.list_codex_credentials(include_proxy_url=True)
+        if cpa_names:
+            wanted = set(cpa_names)
+            creds = [c for c in creds if c.get("name") in wanted]
+        already_enabled = 0
+        targets: list[str] = []
+        for cred in creds:
+            name = str(cred.get("name") or "")
+            if not name:
+                continue
+            if cred.get("websockets") is True:
+                already_enabled += 1
+            else:
+                targets.append(name)
+
+        sem = asyncio.Semaphore(12)
+        updated_names: list[str] = []
+        errors: list[str] = []
+
+        async def _patch_one(name: str) -> None:
+            async with sem:
+                try:
+                    await cpa.patch_credential_fields(name, {"websockets": True})
+                    updated_names.append(name)
+                except Exception as exc:
+                    errors.append(f"{name}: {exc}")
+
+        await asyncio.gather(*(_patch_one(n) for n in targets))
+        return {
+            "total": len(creds),
+            "already_enabled": already_enabled,
+            "updated": len(updated_names),
+            "updated_names": sorted(updated_names),
+            "errors": errors,
+        }
+
+    async def get_anti_ban_safety_audit(self) -> dict[str, Any]:
+        """Audit local Cockpit & live CPA routing settings against OpenAI anti-ban risks."""
+        pg = self.store.get_priority_guard_state().policy
+        he = self.store.get_health_engine_state().policy
+        cpa = self.get_cpa_client()
+        cpa_routing = await cpa.get_routing_safety_config()
+
+        ws_missing_count = 0
+        try:
+            creds = await cpa.list_codex_credentials(include_proxy_url=True)
+            ws_missing_count = sum(1 for c in creds if c.get("websockets") is not True)
+        except Exception:
+            ws_missing_count = 0
+
+        issues: list[dict[str, Any]] = []
+        if pg.clear_affinity_on_degrade or he.clear_affinity_on_degrade:
+            issues.append(
+                {
+                    "code": "clear_affinity_enabled",
+                    "severity": "high",
+                    "auto_fixable": True,
+                    "title": "降权清理粘性会话已开启（易致跨号连续对话连坐）",
+                    "detail": "建议关闭 clear_affinity_on_degrade，降权仅拦截新会话，不强拆进行中的老对话。",
+                }
+            )
+        if ws_missing_count > 0:
+            issues.append(
+                {
+                    "code": "ws_missing",
+                    "severity": "warn",
+                    "auto_fixable": True,
+                    "title": f"有 {ws_missing_count} 个存量账号未开启 WebSockets",
+                    "detail": "原生 Codex 客户端走持久化 Responses WebSocket，建议一键全池补齐 websockets: true。",
+                }
+            )
+        if cpa_routing.get("available"):
+            rebind_on = str(cpa_routing.get("session_affinity_rebind_on") or "").strip().lower()
+            if rebind_on and rebind_on != "never":
+                issues.append(
+                    {
+                        "code": "cpa_rebind_not_never",
+                        "severity": "high",
+                        "auto_fixable": False,
+                        "title": f"CPA session-affinity-rebind-on 当前为 {rebind_on}",
+                        "detail": "建议在 CPA config.yaml 改为 \"never\"（并把 TTL 拉长到 24h），杜绝半截对话跨号接力。",
+                    }
+                )
+            if cpa_routing.get("session_affinity") is False:
+                issues.append(
+                    {
+                        "code": "cpa_affinity_off",
+                        "severity": "high",
+                        "auto_fixable": False,
+                        "title": "CPA session-affinity 未开启",
+                        "detail": "建议在 CPA config.yaml 开启 session-affinity: true 与 session-affinity-subagents: true。",
+                    }
+                )
+            if str(cpa_routing.get("strategy") or "").strip().lower() == "fill-first":
+                issues.append(
+                    {
+                        "code": "cpa_fill_first",
+                        "severity": "warn",
+                        "auto_fixable": False,
+                        "title": "CPA 路由策略为 fill-first（易把单号短时间刷爆）",
+                        "detail": "建议改为 round-robin 均匀分散流量。",
+                    }
+                )
+
+        recommended_yaml = (
+            "routing:\n"
+            '  strategy: "round-robin"\n'
+            "  session-affinity: true\n"
+            '  session-affinity-ttl: "24h"\n'
+            "  session-affinity-subagents: true\n"
+            '  session-affinity-rebind-on: "never"'
+        )
+        return {
+            "ok": len(issues) == 0,
+            "auto_fixable_count": sum(1 for i in issues if i.get("auto_fixable")),
+            "ws_missing_count": ws_missing_count,
+            "cpa_routing": cpa_routing,
+            "issues": issues,
+            "recommended_cpa_yaml": recommended_yaml,
+        }
+
+    async def apply_anti_ban_recommended_defaults(self) -> dict[str, Any]:
+        """One-click harden local anti-ban policies and batch-enable websockets."""
+        await self.priority_guard.update_policy(
+            PriorityGuardPolicyUpdate(clear_affinity_on_degrade=False)
+        )
+        await self.health_engine.update_policy(
+            HealthEnginePolicyUpdate(
+                clear_affinity_on_degrade=False,
+                cooldown_enabled=True,
+                quota_brake_enabled=True,
+            )
+        )
+        ws_res: dict[str, Any] = {"total": 0, "already_enabled": 0, "updated": 0, "updated_names": [], "errors": []}
+        try:
+            ws_res = await self.enable_websockets_batch()
+        except Exception as exc:
+            ws_res["errors"] = [str(exc)]
+        return {
+            "applied": True,
+            "websockets": ws_res,
+            "audit": await self.get_anti_ban_safety_audit(),
         }
 
     @staticmethod

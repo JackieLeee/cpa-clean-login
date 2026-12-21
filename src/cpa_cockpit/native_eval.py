@@ -547,6 +547,8 @@ class NativeEvalService:
         cpa = self._cpa_client_provider()
         creds = await cpa.list_codex_credentials(include_proxy_url=False)
         target_set = set(cpa_names or [])
+        hst = self.store.get_health_engine_state() if run_all else None
+        now_ts = time.time()
         selected: list[dict[str, Any]] = []
         busy = 0
         for c in creds:
@@ -555,6 +557,11 @@ class NativeEvalService:
                 continue
             if not run_all and name not in target_set:
                 continue
+            if run_all and hst is not None:
+                from .inspection_engine import is_account_in_cooldown
+
+                if is_account_in_cooldown(hst.accounts.get(name), now_ts):
+                    continue
             if name in self._running:
                 busy += 1
                 continue

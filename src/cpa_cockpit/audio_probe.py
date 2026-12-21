@@ -6,7 +6,9 @@ import base64
 import io
 import json
 import re
+import time
 import wave
+from datetime import datetime, timezone
 from typing import Any
 
 from .cpa_client import CPAClient
@@ -148,6 +150,97 @@ _AUTH_INVALID_RE = re.compile(
 )
 
 
+def _extract_window_usage(win: dict[str, Any], *, ref_now: float) -> tuple[float | None, str | None]:
+    used_pct: float | None = None
+    if isinstance(win.get("used_percent"), (int, float)):
+        used_pct = float(win["used_percent"])
+    elif isinstance(win.get("remaining_percent"), (int, float)):
+        used_pct = 100.0 - float(win["remaining_percent"])
+    elif isinstance(win.get("used"), (int, float)) and isinstance(win.get("limit"), (int, float)) and float(win["limit"]) > 0:
+        used_pct = (float(win["used"]) / float(win["limit"])) * 100.0
+    if used_pct is not None:
+        used_pct = round(max(0.0, min(100.0, used_pct)), 1)
+
+    reset_at: str | None = None
+    raw_reset = win.get("reset_at")
+    if isinstance(raw_reset, (int, float)) and float(raw_reset) > 1_000_000_000:
+        reset_at = datetime.fromtimestamp(float(raw_reset), tz=timezone.utc).isoformat()
+    elif isinstance(raw_reset, str) and raw_reset.strip():
+        reset_at = raw_reset.strip()
+    elif isinstance(win.get("reset_after_seconds"), (int, float)) and float(win["reset_after_seconds"]) >= 0:
+        reset_at = datetime.fromtimestamp(ref_now + float(win["reset_after_seconds"]), tz=timezone.utc).isoformat()
+    return used_pct, reset_at
+
+
+def parse_wham_usage(body_text: str, *, now_ts: float | None = None) -> dict[str, Any] | None:
+    """Parse ChatGPT wham/usage JSON into 5h and weekly usage percentages + reset timestamps.
+
+    Returns None for non-JSON or responses that carry no rate-limit/window fields.
+    """
+    raw = (body_text or "").strip()
+    if not raw or not raw.startswith("{"):
+        return None
+    try:
+        data = json.loads(raw)
+    except (json.JSONDecodeError, TypeError, ValueError):
+        return None
+    if not isinstance(data, dict):
+        return None
+
+    rl = data.get("rate_limit") if isinstance(data.get("rate_limit"), dict) else data
+    if not isinstance(rl, dict):
+        return None
+
+    ref_now = time.time() if now_ts is None else float(now_ts)
+    fh_pct: float | None = None
+    fh_reset: str | None = None
+    wk_pct: float | None = None
+    wk_reset: str | None = None
+
+    def _assign(win: Any, fallback_slot: str | None) -> None:
+        nonlocal fh_pct, fh_reset, wk_pct, wk_reset
+        if not isinstance(win, dict):
+            return
+        pct, rst = _extract_window_usage(win, ref_now=ref_now)
+        if pct is None and rst is None:
+            return
+        slot = fallback_slot
+        lws = win.get("limit_window_seconds")
+        if isinstance(lws, (int, float)) and float(lws) > 0:
+            slot = "5h" if float(lws) <= 86400 else "wk"
+        if slot == "5h":
+            if fh_pct is None and pct is not None:
+                fh_pct = pct
+            if fh_reset is None and rst is not None:
+                fh_reset = rst
+        elif slot == "wk":
+            if wk_pct is None and pct is not None:
+                wk_pct = pct
+            if wk_reset is None and rst is not None:
+                wk_reset = rst
+
+    _assign(rl.get("primary_window"), "5h")
+    _assign(rl.get("secondary_window"), "wk")
+    _assign(rl.get("five_hour"), "5h")
+    _assign(rl.get("weekly"), "wk")
+    windows = rl.get("windows")
+    if isinstance(windows, list):
+        for w in windows:
+            _assign(w, None)
+
+    has_limit_flag = ("limit_reached" in rl) or ("allowed" in rl)
+    if fh_pct is None and wk_pct is None and not has_limit_flag:
+        return None
+
+    return {
+        "five_hour_used_pct": fh_pct,
+        "five_hour_reset_at": fh_reset,
+        "weekly_used_pct": wk_pct,
+        "weekly_reset_at": wk_reset,
+        "limit_reached": bool(rl.get("limit_reached") or rl.get("allowed") is False),
+    }
+
+
 def classify_auth_probe_response(status_code: int, body_text: str) -> tuple[str, str]:
     """Classify a Codex usage/auth probe result into ok / requires_sign_in / error."""
     snippet = (body_text or "").strip().replace("\n", " ")[:220]
@@ -206,8 +299,11 @@ async def probe_credential_auth(
     body = res.get("body")
     body_text = body if isinstance(body, str) else json.dumps(body, ensure_ascii=False) if body is not None else ""
     verdict, message = classify_auth_probe_response(http_status, body_text)
-    return {
+    out: dict[str, Any] = {
         "status": verdict,
         "http_status": http_status or None,
         "message": message,
     }
+    if 200 <= http_status < 300:
+        out["quota"] = parse_wham_usage(body_text)
+    return out

@@ -7,11 +7,14 @@ import json
 import re
 import time
 from collections import deque
+from datetime import datetime, timezone
 from typing import Any, Callable
 
 from .cpa_client import CPAClient
+from .inspection_engine import is_account_in_cooldown, is_account_quota_throttled
 from .models import (
     Account529Record,
+    AccountHealthRecord,
     AccountRoutingUpdateRequest,
     PriorityGuardEvent,
     PriorityGuardPolicyUpdate,
@@ -326,17 +329,24 @@ class PriorityGuardService:
                 window_cutoff = now - (state.policy.window_minutes * 60.0)
                 locked_set = set(state.policy.locked_accounts)
                 health_state = self.store.get_health_engine_state()
-                health_degraded_set = (
-                    {
-                        hname
-                        for hname, hrec in health_state.accounts.items()
-                        if hrec.health_verdict == "degraded"
-                        or hrec.audio_status == "unavailable"
-                        or hrec.candy_status == "degraded"
-                    }
-                    if health_state.policy.adjust_priority
-                    else set()
+                health_dirty = False
+                cooldown_hit_threshold = (
+                    health_state.policy.cooldown_on_529_hits if health_state.policy.cooldown_enabled else 0
                 )
+                health_degraded_set = {
+                    hname
+                    for hname, hrec in health_state.accounts.items()
+                    if (
+                        health_state.policy.adjust_priority
+                        and (
+                            hrec.health_verdict == "degraded"
+                            or hrec.audio_status == "unavailable"
+                            or hrec.candy_status == "degraded"
+                        )
+                    )
+                    or is_account_in_cooldown(hrec, now)
+                    or is_account_quota_throttled(hrec, now)
+                }
                 for cred in creds:
                     cpa_name = cred.get("name") or ""
                     if not cpa_name or cpa_name in locked_set:
@@ -348,12 +358,41 @@ class PriorityGuardService:
                         else 0
                     )
                     tier = resolve_tier(window_hits, state.policy.tiers)
+                    if cooldown_hit_threshold > 0 and window_hits >= cooldown_hit_threshold:
+                        hrec = health_state.accounts.get(cpa_name) or AccountHealthRecord(cpa_name=cpa_name)
+                        if not is_account_in_cooldown(hrec, now):
+                            hrec.cooldown_started_at = datetime.fromtimestamp(now, tz=timezone.utc).isoformat()
+                            hrec.cooldown_until = datetime.fromtimestamp(
+                                now + float(health_state.policy.cooldown_hours) * 3600.0,
+                                tz=timezone.utc,
+                            ).isoformat()
+                            hrec.cooldown_reason = f"529 窗口命中 {window_hits} 次"
+                            health_state.accounts[cpa_name] = hrec
+                            health_dirty = True
+                            health_degraded_set.add(cpa_name)
+                            self._append_event(
+                                state,
+                                PriorityGuardEvent(
+                                    cpa_name=cpa_name,
+                                    kind="cooldown",
+                                    message=(
+                                        f"窗口内 529={window_hits} 次 ≥ {cooldown_hit_threshold}"
+                                        f" → 进入 {health_state.policy.cooldown_hours}h 静置隔离"
+                                    ),
+                                    priority=health_state.policy.degraded_priority,
+                                ),
+                            )
+                        tier = PriorityTier(
+                            min_hits=window_hits,
+                            priority=health_state.policy.degraded_priority,
+                            weight=health_state.policy.degraded_weight,
+                        )
                     cur_prio = cred.get("priority") if cred.get("priority") is not None else 0
                     cur_weight = cred.get("weight") if cred.get("weight") is not None else 1
                     degraded = tier.priority < cur_prio or (
                         tier.priority == cur_prio and state.policy.sync_weight and tier.weight < cur_weight
                     )
-                    # Do NOT let 529 guard (529=0) clobber an account degraded by Health Engine
+                    # Do NOT let 529 guard (529=0) clobber degraded, cooldown, or quota-throttled accounts
                     if cpa_name in health_degraded_set and not degraded:
                         continue
                     need_prio = cur_prio != tier.priority
@@ -373,9 +412,6 @@ class PriorityGuardService:
                         acct.managed_priority = tier.priority
                         acct.managed_weight = tier.weight if state.policy.sync_weight else cur_weight
                         acct.last_applied_at = utc_now_iso()
-                        degraded = tier.priority < cur_prio or (
-                            tier.priority == cur_prio and state.policy.sync_weight and tier.weight < cur_weight
-                        )
                         affinity_note = ""
                         if degraded and state.policy.clear_affinity_on_degrade:
                             try:
@@ -398,6 +434,8 @@ class PriorityGuardService:
                         )
                     except Exception as exc:
                         errors.append(f"patch {cpa_name}: {exc}")
+                if health_dirty:
+                    await self.store.save_health_engine_state(health_state)
 
             state.last_poll_at = utc_now_iso()
             state.last_error = "; ".join(errors) if errors else None

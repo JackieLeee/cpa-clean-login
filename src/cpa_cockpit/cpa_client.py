@@ -155,6 +155,8 @@ def _normalize_credential_item(item: dict[str, Any]) -> dict[str, Any]:
         "model_states": model_states,
         "requires_sign_in": _infer_requires_sign_in(item),
         "last_refresh": item.get("last_refresh"),
+        "created_at": item.get("created_at"),
+        "adopted_at": item.get("adopted_at"),
         "updated_at": item.get("updated_at") or item.get("modtime"),
         "access_token_expires_at": item.get("access_token_expires_at"),
         "next_refresh_after": item.get("next_refresh_after"),
@@ -219,6 +221,40 @@ class CPAClient:
                 raise CPAClientError(_extract_error_message(resp), status_code=resp.status_code)
             data = resp.json() if resp.content else {}
             return {"ok": True, "server_id": data.get("server_id") or data.get("server-id")}
+
+    async def get_routing_safety_config(self) -> dict[str, Any]:
+        """Read non-secret routing settings from CPA v8 /config (best-effort)."""
+        try:
+            async with self._client() as client:
+                resp = await client.get("/v8/management/config")
+                if resp.status_code >= 400:
+                    return {"available": False}
+                data: Any = None
+                try:
+                    data = resp.json()
+                except Exception:
+                    try:
+                        import yaml
+
+                        data = yaml.safe_load(resp.text)
+                    except Exception:
+                        data = None
+                if not isinstance(data, dict):
+                    return {"available": False}
+                inner_cfg = data.get("config") if isinstance(data.get("config"), dict) else {}
+                routing = data.get("routing") if isinstance(data.get("routing"), dict) else inner_cfg.get("routing")
+                if not isinstance(routing, dict):
+                    routing = {}
+                return {
+                    "available": True,
+                    "strategy": routing.get("strategy"),
+                    "session_affinity": routing.get("session-affinity") if "session-affinity" in routing else routing.get("session_affinity"),
+                    "session_affinity_ttl": routing.get("session-affinity-ttl") or routing.get("session_affinity_ttl"),
+                    "session_affinity_subagents": routing.get("session-affinity-subagents") if "session-affinity-subagents" in routing else routing.get("session_affinity_subagents"),
+                    "session_affinity_rebind_on": routing.get("session-affinity-rebind-on") or routing.get("session_affinity_rebind_on"),
+                }
+        except Exception:
+            return {"available": False}
 
     async def list_codex_credentials(self, *, include_proxy_url: bool = True) -> list[dict[str, Any]]:
         """List Codex credentials from CPA v8, optionally hydrating proxy_url from auth files."""

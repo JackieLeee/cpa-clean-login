@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import fnmatch
 import time
+from datetime import datetime, timezone
 from typing import Any, Callable
 
 from .audio_probe import probe_credential_audio
@@ -44,6 +45,64 @@ def _normalize_patterns(raw: list[str] | None) -> list[str]:
     if not raw:
         return []
     return [p.strip() for p in raw if p and p.strip()]
+
+
+def parse_iso_ts(val: str | None) -> float | None:
+    """Safely parse an ISO-8601 timestamp into a UTC epoch float."""
+    if not val or not isinstance(val, str):
+        return None
+    s = val.strip()
+    if not s:
+        return None
+    try:
+        dt = datetime.fromisoformat(s.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(timezone.utc).timestamp()
+    except Exception:
+        return None
+
+
+def _get_field(rec: AccountHealthRecord | dict[str, Any] | None, key: str) -> Any:
+    if rec is None:
+        return None
+    if isinstance(rec, dict):
+        return rec.get(key)
+    return getattr(rec, key, None)
+
+
+def is_account_in_cooldown(rec: AccountHealthRecord | dict[str, Any] | None, now_ts: float) -> bool:
+    """Return True iff cooldown_until is in the future relative to now_ts."""
+    ts = parse_iso_ts(_get_field(rec, "cooldown_until"))
+    return ts is not None and ts > now_ts
+
+
+def is_account_quota_throttled(rec: AccountHealthRecord | dict[str, Any] | None, now_ts: float) -> bool:
+    """Return True iff quota_throttled is active and not yet past quota_throttled_until."""
+    if not bool(_get_field(rec, "quota_throttled")):
+        return False
+    until_raw = _get_field(rec, "quota_throttled_until")
+    if until_raw is None:
+        return True
+    ts = parse_iso_ts(until_raw)
+    return ts is None or ts > now_ts
+
+
+def compute_account_age_days(
+    cred: dict[str, Any],
+    local_created_at: str | None,
+    now_ts: float,
+) -> float | None:
+    """Return account age in days from the earliest known creation/adoption timestamp."""
+    candidates = [
+        parse_iso_ts(local_created_at),
+        parse_iso_ts(cred.get("created_at")),
+        parse_iso_ts(cred.get("adopted_at")),
+    ]
+    valid = [t for t in candidates if t is not None]
+    if not valid:
+        return None
+    return max(0.0, (now_ts - min(valid)) / 86400.0)
 
 
 class HealthEngineService:
@@ -180,9 +239,12 @@ class HealthEngineService:
 
     def get_snapshot(self, *, state: HealthEngineState | None = None) -> dict[str, Any]:
         st = state or self.store.get_health_engine_state()
+        now_ts = self._now()
         healthy = sum(1 for a in st.accounts.values() if a.health_verdict == "healthy")
         degraded = sum(1 for a in st.accounts.values() if a.health_verdict == "degraded")
         audio_bad = sum(1 for a in st.accounts.values() if a.audio_status == "unavailable")
+        in_cooldown = sum(1 for a in st.accounts.values() if is_account_in_cooldown(a, now_ts))
+        quota_throttled = sum(1 for a in st.accounts.values() if is_account_quota_throttled(a, now_ts))
         return {
             "policy": self._public_policy(st.policy),
             "running": self._running,
@@ -202,6 +264,8 @@ class HealthEngineService:
                 "healthy": healthy,
                 "degraded": degraded,
                 "audio_unavailable": audio_bad,
+                "in_cooldown": in_cooldown,
+                "quota_throttled": quota_throttled,
             },
             "accounts": {k: v.model_dump(mode="json") for k, v in st.accounts.items()},
             "recent_events": [e.model_dump(mode="json") for e in reversed(st.recent_events)],
@@ -221,8 +285,91 @@ class HealthEngineService:
         rec.auth_checked_at = utc_now_iso()
         await self.store.save_health_engine_state(st)
 
-    async def check_auth_batch(self, *, cpa_names: list[str] | None = None) -> dict[str, Any]:
-        """Actively probe Codex credential auth validity via CPA v8 /api-call (wham/usage)."""
+    async def set_account_cooldown(
+        self,
+        cpa_name: str,
+        *,
+        hours: float,
+        reason: str = "手动静置",
+        restore_routing: bool = True,
+    ) -> dict[str, Any]:
+        """Place an account into cooldown quarantine (hours > 0) or release it (hours <= 0)."""
+        st = self.store.get_health_engine_state()
+        rec = self._ensure_record(st, cpa_name)
+        now_ts = self._now()
+        policy = st.policy
+        locked = cpa_name in self._get_locked_accounts()
+        cpa = self._cpa_client_provider()
+
+        if hours > 0:
+            rec.cooldown_started_at = datetime.fromtimestamp(now_ts, tz=timezone.utc).isoformat()
+            rec.cooldown_until = datetime.fromtimestamp(now_ts + float(hours) * 3600.0, tz=timezone.utc).isoformat()
+            rec.cooldown_reason = (reason or "手动静置").strip()[:160]
+            msg = f"进入静置隔离 {hours:g}h（{rec.cooldown_reason}）"
+            self._append_event(st, HealthEngineEvent(cpa_name=cpa_name, kind="cooldown", message=msg))
+            await self.store.save_health_engine_state(st)
+            if not locked:
+                try:
+                    await cpa.patch_credential_routing(
+                        cpa_name,
+                        priority=policy.degraded_priority,
+                        weight=policy.degraded_weight if policy.sync_weight else None,
+                    )
+                except Exception as exc:
+                    st.last_error = f"cooldown patch {cpa_name}: {exc}"
+                    await self.store.save_health_engine_state(st)
+        else:
+            rec.cooldown_started_at = None
+            rec.cooldown_until = None
+            rec.cooldown_reason = None
+            self._append_event(
+                st,
+                HealthEngineEvent(cpa_name=cpa_name, kind="cooldown", message="已手动解除静置隔离"),
+            )
+            await self.store.save_health_engine_state(st)
+            if not locked and restore_routing and not is_account_quota_throttled(rec, now_ts):
+                try:
+                    await cpa.patch_credential_routing(
+                        cpa_name,
+                        priority=policy.normal_priority,
+                        weight=policy.normal_weight if policy.sync_weight else None,
+                    )
+                except Exception as exc:
+                    st.last_error = f"release cooldown patch {cpa_name}: {exc}"
+                    await self.store.save_health_engine_state(st)
+        return self.get_snapshot(state=st)
+
+    def _evaluate_quota_brake(
+        self,
+        quota: dict[str, Any],
+        policy: HealthEnginePolicy,
+        cred: dict[str, Any],
+        local_created_at: str | None,
+        now_ts: float,
+    ) -> tuple[bool, str | None, str | None]:
+        age_days = compute_account_age_days(cred, local_created_at, now_ts)
+        is_new = (age_days is None) or (age_days < policy.new_account_days)
+        w_cap = policy.new_account_weekly_limit_pct if is_new else policy.old_account_weekly_limit_pct
+        wk_pct = quota.get("weekly_used_pct")
+        fh_pct = quota.get("five_hour_used_pct")
+        wk_rst = quota.get("weekly_reset_at")
+        fh_rst = quota.get("five_hour_reset_at")
+        tag = "新号" if is_new else "老号"
+        if quota.get("limit_reached"):
+            return True, f"{tag}已触发上游限额", wk_rst or fh_rst
+        if wk_pct is not None and float(wk_pct) >= w_cap:
+            return True, f"{tag}周额度 {float(wk_pct):.0f}% ≥ {w_cap}%", wk_rst or fh_rst
+        if fh_pct is not None and float(fh_pct) >= policy.five_hour_limit_pct:
+            return True, f"5h 额度 {float(fh_pct):.0f}% ≥ {policy.five_hour_limit_pct}%", fh_rst or wk_rst
+        return False, None, None
+
+    async def refresh_quotas_and_apply_brake(
+        self,
+        *,
+        cpa_names: list[str] | None = None,
+        local_created_map: dict[str, str] | None = None,
+    ) -> dict[str, Any]:
+        """Probe auth validity + wham/usage quotas and apply soft-brake priority demotion."""
         from .audio_probe import probe_credential_auth
 
         cpa = self._cpa_client_provider()
@@ -230,6 +377,8 @@ class HealthEngineService:
         if cpa_names:
             wanted = set(cpa_names)
             creds = [c for c in creds if c.get("name") in wanted]
+        if local_created_map is None:
+            local_created_map = {a.cpa_name: a.created_at for a in self.store.list_accounts()}
 
         sem = asyncio.Semaphore(6)
         results: dict[str, dict[str, Any]] = {}
@@ -239,14 +388,21 @@ class HealthEngineService:
             if not name:
                 return
             async with sem:
-                res = await probe_credential_auth(cpa, cred)
-                results[name] = res
+                results[name] = await probe_credential_auth(cpa, cred)
 
         await asyncio.gather(*(_probe_one(c) for c in creds))
 
-        now = utc_now_iso()
+        now_ts = self._now()
+        now_iso = datetime.fromtimestamp(now_ts, tz=timezone.utc).isoformat()
         st = self.store.get_health_engine_state()
+        policy = st.policy
+        locked_set = self._get_locked_accounts()
+        guard_state = self.store.get_priority_guard_state()
+        guard_cutoff = now_ts - (guard_state.policy.window_minutes * 60.0)
+        cred_by_name = {str(c.get("name")): c for c in creds if c.get("name")}
         counts = {"ok": 0, "requires_sign_in": 0, "error": 0, "unknown": 0}
+        throttled_count = 0
+
         for name, res in results.items():
             rec = self._ensure_record(st, name)
             status = str(res.get("status") or "unknown")
@@ -255,13 +411,108 @@ class HealthEngineService:
             counts[status] += 1
             rec.auth_status = status  # type: ignore[assignment]
             rec.auth_message = str(res.get("message") or "")
-            rec.auth_checked_at = now
+            rec.auth_checked_at = now_iso
+
+            quota = res.get("quota")
+            if not isinstance(quota, dict):
+                if is_account_quota_throttled(rec, now_ts):
+                    throttled_count += 1
+                continue
+
+            rec.five_hour_used_pct = quota.get("five_hour_used_pct")
+            rec.five_hour_reset_at = quota.get("five_hour_reset_at")
+            rec.weekly_used_pct = quota.get("weekly_used_pct")
+            rec.weekly_reset_at = quota.get("weekly_reset_at")
+            rec.quota_updated_at = now_iso
+
+            cred = cred_by_name.get(name, {})
+            if not policy.quota_brake_enabled:
+                if is_account_quota_throttled(rec, now_ts):
+                    throttled_count += 1
+                continue
+
+            should_brake, reason, until_iso = self._evaluate_quota_brake(
+                quota, policy, cred, local_created_map.get(name), now_ts
+            )
+            if should_brake:
+                was_throttled = rec.quota_throttled
+                rec.quota_throttled = True
+                rec.quota_throttle_reason = reason
+                rec.quota_throttled_until = until_iso
+                throttled_count += 1
+                if not was_throttled:
+                    self._append_event(
+                        st,
+                        HealthEngineEvent(
+                            cpa_name=name,
+                            kind="quota_brake",
+                            message=f"额度软刹车：{reason}，已休眠降权",
+                        ),
+                    )
+                if policy.adjust_priority and name not in locked_set and not cred.get("disabled"):
+                    cur_prio = cred.get("priority") if cred.get("priority") is not None else 0
+                    cur_weight = cred.get("weight") if cred.get("weight") is not None else 1
+                    need_prio = cur_prio != policy.degraded_priority
+                    need_weight = policy.sync_weight and cur_weight != policy.degraded_weight
+                    if need_prio or need_weight:
+                        try:
+                            await cpa.patch_credential_routing(
+                                name,
+                                priority=policy.degraded_priority,
+                                weight=policy.degraded_weight if policy.sync_weight else None,
+                            )
+                        except Exception as exc:
+                            st.last_error = f"quota brake patch {name}: {exc}"
+            elif rec.quota_throttled:
+                rec.quota_throttled = False
+                rec.quota_throttle_reason = None
+                rec.quota_throttled_until = None
+                g_acct = guard_state.accounts.get(name)
+                g_hits = sum(1 for ts in g_acct.hit_timestamps if ts >= guard_cutoff) if g_acct else 0
+                if (
+                    policy.adjust_priority
+                    and name not in locked_set
+                    and not cred.get("disabled")
+                    and rec.health_verdict != "degraded"
+                    and not is_account_in_cooldown(rec, now_ts)
+                    and g_hits == 0
+                ):
+                    try:
+                        await cpa.patch_credential_routing(
+                            name,
+                            priority=policy.normal_priority,
+                            weight=policy.normal_weight if policy.sync_weight else None,
+                        )
+                        self._append_event(
+                            st,
+                            HealthEngineEvent(
+                                cpa_name=name,
+                                kind="recovered",
+                                message=f"额度窗口已重置，解除软刹车并恢复 P={policy.normal_priority}",
+                            ),
+                        )
+                    except Exception as exc:
+                        st.last_error = f"quota recover patch {name}: {exc}"
+
         await self.store.save_health_engine_state(st)
         return {
             "checked": len(results),
             "counts": counts,
+            "throttled_count": throttled_count,
             "results": results,
         }
+
+    async def check_auth_batch(
+        self,
+        *,
+        cpa_names: list[str] | None = None,
+        local_created_map: dict[str, str] | None = None,
+    ) -> dict[str, Any]:
+        """Actively probe Codex credential auth validity and quotas via wham/usage."""
+        return await self.refresh_quotas_and_apply_brake(
+            cpa_names=cpa_names,
+            local_created_map=local_created_map,
+        )
 
     async def update_policy(self, patch: HealthEnginePolicyUpdate) -> dict[str, Any]:
         async with self._run_lock:
@@ -436,8 +687,11 @@ class HealthEngineService:
                 return self.get_snapshot(state=st)
 
             try:
+                now_ts = self._now()
                 scoped: list[dict[str, Any]] = []
                 skipped_free = 0
+                skipped_cooldown = 0
+                skipped_quota = 0
                 for c in creds:
                     name = str(c.get("name") or "")
                     email = c.get("email")
@@ -457,7 +711,85 @@ class HealthEngineService:
                         rec.health_verdict = "free_skipped"
                         skipped_free += 1
                         continue
+                    existing_rec = st.accounts.get(name)
+                    if target_set is None and is_account_in_cooldown(existing_rec, now_ts):
+                        skipped_cooldown += 1
+                        self._push_log(
+                            f"[静置保护] {name} 静置冷却中（原因: {existing_rec.cooldown_reason or '降智'}），跳过探针唤醒"
+                        )
+                        continue
                     scoped.append(c)
+
+                # Pre-probe quota check & soft-brake on full inspection
+                if mode == "full" and policy.refresh_quota_on_inspect and scoped:
+                    from .audio_probe import probe_credential_auth
+
+                    self._current_phase = "quota_check"
+                    self._progress["phase_label"] = "检查账号额度水位"
+                    local_created_map = {a.cpa_name: a.created_at for a in self.store.list_accounts()}
+                    q_sem = asyncio.Semaphore(6)
+
+                    async def _q_probe(cred_obj: dict[str, Any]) -> tuple[str, dict[str, Any]]:
+                        n_s = str(cred_obj["name"])
+                        async with q_sem:
+                            return n_s, await probe_credential_auth(cpa, cred_obj)
+
+                    q_pairs = await asyncio.gather(*(_q_probe(c) for c in scoped))
+                    q_now_iso = datetime.fromtimestamp(now_ts, tz=timezone.utc).isoformat()
+                    next_scoped: list[dict[str, Any]] = []
+                    q_cred_map = {str(c.get("name")): c for c in scoped if c.get("name")}
+                    for qname, qres in q_pairs:
+                        qrec = self._ensure_record(st, qname)
+                        qstatus = str(qres.get("status") or "unknown")
+                        if qstatus in ("ok", "requires_sign_in", "error", "unknown"):
+                            qrec.auth_status = qstatus  # type: ignore[assignment]
+                            qrec.auth_message = str(qres.get("message") or "")
+                            qrec.auth_checked_at = q_now_iso
+                        quota = qres.get("quota")
+                        if not isinstance(quota, dict):
+                            next_scoped.append(q_cred_map[qname])
+                            continue
+                        qrec.five_hour_used_pct = quota.get("five_hour_used_pct")
+                        qrec.five_hour_reset_at = quota.get("five_hour_reset_at")
+                        qrec.weekly_used_pct = quota.get("weekly_used_pct")
+                        qrec.weekly_reset_at = quota.get("weekly_reset_at")
+                        qrec.quota_updated_at = q_now_iso
+                        if policy.quota_brake_enabled:
+                            should_brake, reason, until_iso = self._evaluate_quota_brake(
+                                quota, policy, q_cred_map[qname], local_created_map.get(qname), now_ts
+                            )
+                            if should_brake:
+                                was_thr = qrec.quota_throttled
+                                qrec.quota_throttled = True
+                                qrec.quota_throttle_reason = reason
+                                qrec.quota_throttled_until = until_iso
+                                skipped_quota += 1
+                                self._push_log(f"[额度刹车] {qname}：{reason}，跳过探针并休眠降权")
+                                if not was_thr:
+                                    self._append_event(
+                                        st,
+                                        HealthEngineEvent(
+                                            cpa_name=qname,
+                                            kind="quota_brake",
+                                            message=f"额度软刹车：{reason}，已休眠降权",
+                                        ),
+                                    )
+                                if policy.adjust_priority and qname not in locked_set:
+                                    try:
+                                        await cpa.patch_credential_routing(
+                                            qname,
+                                            priority=policy.degraded_priority,
+                                            weight=policy.degraded_weight if policy.sync_weight else None,
+                                        )
+                                    except Exception as exc:
+                                        errors.append(f"quota patch {qname}: {exc}")
+                                continue
+                            elif qrec.quota_throttled:
+                                qrec.quota_throttled = False
+                                qrec.quota_throttle_reason = None
+                                qrec.quota_throttled_until = None
+                        next_scoped.append(q_cred_map[qname])
+                    scoped = next_scoped
 
                 do_audio = mode in ("full", "audio_only") and policy.enable_audio_probe
                 do_candy = mode in ("full", "candy_only") and policy.enable_candy_eval
@@ -467,7 +799,7 @@ class HealthEngineService:
                 self._progress["total"] = total_steps
                 self._progress["done"] = 0
                 self._push_log(
-                    f"目标账号 {len(scoped)} 个（跳过 Free {skipped_free} 个），共 {total_steps} 个检测步骤"
+                    f"目标账号 {len(scoped)} 个（跳过 Free {skipped_free} / 静置 {skipped_cooldown} / 额度刹车 {skipped_quota}），共 {total_steps} 个检测步骤"
                 )
 
                 # Phase 1: codex-pool-style input_audio probe
@@ -657,6 +989,22 @@ class HealthEngineService:
                             reasons.append("音频拒收")
                         if c_stat == "degraded":
                             reasons.append("糖果三次答错")
+                        if policy.cooldown_enabled and not is_account_in_cooldown(rec, guard_now):
+                            rec.cooldown_started_at = datetime.fromtimestamp(guard_now, tz=timezone.utc).isoformat()
+                            rec.cooldown_until = datetime.fromtimestamp(
+                                guard_now + float(policy.cooldown_hours) * 3600.0,
+                                tz=timezone.utc,
+                            ).isoformat()
+                            rec.cooldown_reason = " + ".join(reasons) or "健康巡检异常"
+                            self._append_event(
+                                st,
+                                HealthEngineEvent(
+                                    cpa_name=name,
+                                    kind="cooldown",
+                                    message=f"进入 {policy.cooldown_hours}h 静置冷却（{rec.cooldown_reason}）",
+                                ),
+                            )
+                            self._push_log(f"[静置隔离] {name} 进入 {policy.cooldown_hours}h 静置冷却")
                     else:
                         # Healthy only when at least one probe succeeded and none failed/inconclusive
                         positive_audio = a_stat == "ok"
@@ -665,13 +1013,21 @@ class HealthEngineService:
                         no_bad_candy = c_stat in (None, "pass")
                         if (positive_audio or positive_candy) and no_bad_audio and no_bad_candy:
                             rec.health_verdict = "healthy"
+                            rec.cooldown_started_at = None
+                            rec.cooldown_until = None
+                            rec.cooldown_reason = None
                             if mode == "full" or (mode == "audio_only" and positive_audio) or (mode == "candy_only" and positive_candy):
-                                target_prio = policy.normal_priority
-                                target_weight = policy.normal_weight if policy.sync_weight else None
-                                if positive_audio:
-                                    reasons.append("音频通过")
-                                if positive_candy:
-                                    reasons.append("糖果通过")
+                                if is_account_quota_throttled(rec, guard_now):
+                                    target_prio = policy.degraded_priority
+                                    target_weight = policy.degraded_weight if policy.sync_weight else None
+                                    reasons.append("额度软刹车保持休眠")
+                                else:
+                                    target_prio = policy.normal_priority
+                                    target_weight = policy.normal_weight if policy.sync_weight else None
+                                    if positive_audio:
+                                        reasons.append("音频通过")
+                                    if positive_candy:
+                                        reasons.append("糖果通过")
 
                     if target_prio is None or not policy.adjust_priority:
                         if target_prio is not None and not policy.adjust_priority:
@@ -751,8 +1107,10 @@ class HealthEngineService:
                             errors.append("notify: " + "; ".join(nres["errors"]))
 
                 st.last_run_at = utc_now_iso()
+                cd_note = f" / 静置 {skipped_cooldown}" if skipped_cooldown > 0 else ""
+                qb_note = f" / 额度刹车 {skipped_quota}" if skipped_quota > 0 else ""
                 st.last_run_summary = (
-                    f"巡检 {len(scoped)} 号（跳过 Free {skipped_free}），"
+                    f"巡检 {len(scoped)} 号（跳过 Free {skipped_free}{cd_note}{qb_note}），"
                     f"降权 {len(degraded_notes)}，恢复 {len(recovered_notes)}"
                 )
                 st.last_error = "; ".join(errors) if errors else None

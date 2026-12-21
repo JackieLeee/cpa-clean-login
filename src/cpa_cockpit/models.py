@@ -464,7 +464,7 @@ class PriorityGuardPolicy(BaseModel):
     window_minutes: int = Field(default=60, ge=5, le=1440)
     dedup_seconds: int = Field(default=10, ge=1, le=300)
     sync_weight: bool = True
-    clear_affinity_on_degrade: bool = True
+    clear_affinity_on_degrade: bool = False
     tiers: list[PriorityTier] = Field(default_factory=default_priority_tiers)
     locked_accounts: list[str] = Field(default_factory=list)
 
@@ -527,7 +527,7 @@ class PriorityGuardEvent(BaseModel):
 
     timestamp: str = Field(default_factory=utc_now_iso)
     cpa_name: str
-    kind: Literal["hit_529", "adjusted", "recovered", "reset", "manual"]
+    kind: Literal["hit_529", "adjusted", "recovered", "reset", "manual", "cooldown"]
     message: str
     priority: int | None = None
     weight: int | None = None
@@ -649,7 +649,16 @@ class HealthEnginePolicy(BaseModel):
     degraded_priority: int = Field(default=0, ge=-1000, le=100000)
     degraded_weight: int = Field(default=0, ge=0, le=1000000)
     sync_weight: bool = True
-    clear_affinity_on_degrade: bool = True
+    clear_affinity_on_degrade: bool = False
+    cooldown_enabled: bool = True
+    cooldown_hours: int = Field(default=48, ge=1, le=720)
+    cooldown_on_529_hits: int = Field(default=4, ge=0, le=50)
+    quota_brake_enabled: bool = True
+    refresh_quota_on_inspect: bool = True
+    new_account_days: int = Field(default=14, ge=1, le=365)
+    new_account_weekly_limit_pct: int = Field(default=80, ge=10, le=100)
+    old_account_weekly_limit_pct: int = Field(default=95, ge=10, le=100)
+    five_hour_limit_pct: int = Field(default=90, ge=10, le=100)
     include_patterns: list[str] = Field(default_factory=list)
     exclude_patterns: list[str] = Field(default_factory=list)
     notifications: NotificationConfig = Field(default_factory=NotificationConfig)
@@ -674,6 +683,15 @@ class HealthEnginePolicyUpdate(BaseModel):
     degraded_weight: int | None = Field(default=None, ge=0, le=1000000)
     sync_weight: bool | None = None
     clear_affinity_on_degrade: bool | None = None
+    cooldown_enabled: bool | None = None
+    cooldown_hours: int | None = Field(default=None, ge=1, le=720)
+    cooldown_on_529_hits: int | None = Field(default=None, ge=0, le=50)
+    quota_brake_enabled: bool | None = None
+    refresh_quota_on_inspect: bool | None = None
+    new_account_days: int | None = Field(default=None, ge=1, le=365)
+    new_account_weekly_limit_pct: int | None = Field(default=None, ge=10, le=100)
+    old_account_weekly_limit_pct: int | None = Field(default=None, ge=10, le=100)
+    five_hour_limit_pct: int | None = Field(default=None, ge=10, le=100)
     include_patterns: list[str] | None = None
     exclude_patterns: list[str] | None = None
     notifications: NotificationConfigUpdate | None = None
@@ -693,6 +711,17 @@ class AccountHealthRecord(BaseModel):
     auth_status: Literal["ok", "requires_sign_in", "error", "unknown"] | None = None
     auth_message: str | None = None
     auth_checked_at: str | None = None
+    cooldown_started_at: str | None = None
+    cooldown_until: str | None = None
+    cooldown_reason: str | None = None
+    five_hour_used_pct: float | None = None
+    five_hour_reset_at: str | None = None
+    weekly_used_pct: float | None = None
+    weekly_reset_at: str | None = None
+    quota_updated_at: str | None = None
+    quota_throttled: bool = False
+    quota_throttle_reason: str | None = None
+    quota_throttled_until: str | None = None
     health_verdict: HealthVerdict = "unknown"
     last_transition_at: str | None = None
 
@@ -700,7 +729,7 @@ class AccountHealthRecord(BaseModel):
 class HealthEngineEvent(BaseModel):
     timestamp: str = Field(default_factory=utc_now_iso)
     cpa_name: str | None = None
-    kind: Literal["audio_ok", "audio_unavailable", "candy_pass", "candy_degraded", "adjusted", "recovered", "run", "notify", "error"]
+    kind: Literal["audio_ok", "audio_unavailable", "candy_pass", "candy_degraded", "adjusted", "recovered", "run", "notify", "error", "cooldown", "quota_brake"]
     message: str
 
 
@@ -722,3 +751,9 @@ class HealthRunRequest(BaseModel):
 class NotificationTestRequest(BaseModel):
     title: str = "CPA Cockpit 测试通知"
     message: str = "如果你收到这条消息，说明 ntfy / Bark 通知配置正常。"
+
+
+class AccountCooldownRequest(BaseModel):
+    hours: float = Field(default=48.0, ge=0.0, le=720.0)
+    reason: str = "手动静置"
+    restore_routing: bool = True

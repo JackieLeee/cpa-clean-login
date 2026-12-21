@@ -65,6 +65,8 @@
           </div>
           <div class="btn-row">
             <button id="pruneMissingBtn" class="btn btn-danger hidden" type="button">清理已移除 (0)</button>
+            <button id="enableAllWsBtn" class="btn btn-secondary hidden" type="button" title="为未开启 WebSockets 的存量账号批量开启 websockets: true">补齐 WS (0)</button>
+            <button id="refreshQuotaBtn" class="btn btn-secondary" type="button" title="拉取 5h / 周额度并执行安全水位软刹车">刷新额度</button>
             <button id="openVaultModalBtn" class="btn btn-secondary" type="button">账号凭据库</button>
             <button id="checkAuthBtn" class="btn btn-secondary" type="button" title="主动调用 wham/usage 检测真实登录态（识别已失效需续登账号）">测登录态</button>
             <button id="refreshAccountsBtn" class="btn btn-secondary" type="button">刷新状态</button>
@@ -113,6 +115,8 @@
             <button type="button" class="filter-pill" data-filter="relogin">需续登 <span id="fcRelogin">0</span></button>
             <button type="button" class="filter-pill" data-filter="degraded">529/降权 <span id="fcDegraded">0</span></button>
             <button type="button" class="filter-pill" data-filter="health_bad">降智/无音频 <span id="fcHealthBad">0</span></button>
+            <button type="button" class="filter-pill" data-filter="cooldown">静置中 <span id="fcCooldown">0</span></button>
+            <button type="button" class="filter-pill" data-filter="quota_brake">额度刹车 <span id="fcQuotaBrake">0</span></button>
             <button type="button" class="filter-pill" data-filter="drift">代理漂移 <span id="fcDrift">0</span></button>
             <button type="button" class="filter-pill" data-filter="fp_warn">指纹异常 <span id="fcFpWarn">0</span></button>
             <button type="button" class="filter-pill" data-filter="unchecked">未自检 <span id="fcUnchecked">0</span></button>
@@ -135,11 +139,12 @@
             <thead>
               <tr>
                 <th>账号 / CPA 凭据</th>
-                <th style="width:92px;">状态</th>
-                <th style="width:200px;">绑定出口</th>
-                <th style="width:162px;">调度 / 529</th>
-                <th style="width:138px;">指纹</th>
-                <th style="width:214px;text-align:right;">操作</th>
+                <th style="width:94px;">状态</th>
+                <th style="width:178px;">绑定出口</th>
+                <th style="width:132px;">额度 (周 / 5h)</th>
+                <th style="width:152px;">调度 / 529</th>
+                <th style="width:122px;">指纹</th>
+                <th style="width:206px;text-align:right;">操作</th>
               </tr>
             </thead>
             <tbody id="accountsTbody"></tbody>
@@ -190,6 +195,9 @@
             </div>
           </button>
         </div>
+
+        <!-- Anti-Ban Safety Audit Banner -->
+        <div id="antiBanSafetyBar" class="safety-audit-bar hidden"></div>
 
         <!-- 2-Column Symmetric Control Deck -->
         <div class="control-deck">
