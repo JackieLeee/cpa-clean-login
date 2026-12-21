@@ -60,9 +60,9 @@ func renderEmbedHTML(cfg pluginConfig) []byte {
       display: flex;
       align-items: center;
       justify-content: space-between;
-      gap: 12px;
-      height: 44px;
-      padding: 0 14px;
+      gap: 10px;
+      height: 36px;
+      padding: 0 12px;
       background: var(--bar);
       border-bottom: 1px solid var(--border);
       flex-shrink: 0;

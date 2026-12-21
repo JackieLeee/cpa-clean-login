@@ -8,7 +8,7 @@ import time
 from typing import Any, Callable
 
 from .audio_probe import probe_credential_audio
-from .cpa_client import CPAClient, CPAClientError
+from .cpa_client import CPAClient
 from .models import (
     AccountHealthRecord,
     HealthEngineEvent,
@@ -18,6 +18,7 @@ from .models import (
     NotificationConfig,
     utc_now_iso,
 )
+from .native_eval import NativeEvalService
 from .notifications import is_notification_configured, redact_notification_config, send_notifications
 from .storage import StateStore
 
@@ -53,6 +54,7 @@ class HealthEngineService:
         store: StateStore,
         cpa_client_provider: Callable[[], CPAClient],
         *,
+        native_eval: NativeEvalService | None = None,
         candy_poll_interval_sec: float = 15.0,
         sleep_fn: Callable[[float], Any] | None = None,
         now_fn: Callable[[], float] | None = None,
@@ -60,6 +62,7 @@ class HealthEngineService:
     ) -> None:
         self.store = store
         self._cpa_client_provider = cpa_client_provider
+        self._native_eval = native_eval or NativeEvalService(store, cpa_client_provider)
         self._candy_poll_interval_sec = candy_poll_interval_sec
         self._sleep = sleep_fn or asyncio.sleep
         self._now = now_fn or time.time
@@ -407,92 +410,90 @@ class HealthEngineService:
                                 ),
                             )
 
-                # Phase 2: cpa-codex-candy-eval 1+2 confirmation
+                # Phase 2: Built-in native candy eval 1+2 confirmation (zero external plugin dependency)
                 if do_candy and scoped:
                     self._current_phase = "candy_eval"
+                    st.candy_plugin_available = True
                     try:
-                        candy_state = await cpa.get_candy_eval_state()
-                        st.candy_plugin_available = True
-                        candy_creds = candy_state.get("credentials") or []
-                        by_name = {str(x.get("name") or ""): x for x in candy_creds if x.get("name")}
-                        eligible_candy = [
-                            by_name[str(c["name"])]
-                            for c in scoped
-                            if str(c["name"]) in by_name
-                            and not by_name[str(c["name"])].get("disabled")
-                            and not by_name[str(c["name"])].get("unavailable")
-                            and not by_name[str(c["name"])].get("running")
-                        ]
-                        if eligible_candy:
-                            first = await self._run_candy_batch(cpa, policy, eligible_candy, 1)
-                            groups: dict[int, list[dict[str, Any]]] = {
-                                policy.degraded_priority: [],
-                                policy.normal_priority: [],
-                            }
+                        sem_c = asyncio.Semaphore(max(1, policy.audio_probe_concurrency))
+
+                        async def _run_candy_n(cred_obj: dict[str, Any], runs: int) -> tuple[str, list[bool] | None]:
+                            async with sem_c:
+                                recs = await self._native_eval.run_candy_sync(
+                                    cpa,
+                                    cred_obj,
+                                    model=policy.model.strip(),
+                                    effort=policy.effort.strip(),
+                                    runs=runs,
+                                )
+                                if len(recs) == runs and all(r.get("status") in ("correct", "wrong") for r in recs):
+                                    return str(cred_obj["name"]), [r["status"] == "correct" for r in recs]
+                                return str(cred_obj["name"]), None
+
+                        first_pairs = await asyncio.gather(*(_run_candy_n(c, 1) for c in scoped))
+                        first_map = dict(first_pairs)
+                        groups: dict[int, list[dict[str, Any]]] = {
+                            policy.degraded_priority: [],
+                            policy.normal_priority: [],
+                        }
+                        now_iso = utc_now_iso()
+                        for c in scoped:
+                            name = str(c["name"])
+                            ans = first_map.get(name)
+                            rec = self._ensure_record(st, name)
+                            rec.candy_checked_at = now_iso
+                            if ans is None:
+                                rec.candy_status = "inconclusive"
+                                rec.candy_message = "首测无有效结论"
+                                candy_decisions[name] = "inconclusive"
+                                continue
+                            cur_prio = c.get("priority") if c.get("priority") is not None else 0
+                            if cur_prio == policy.degraded_priority and ans[0]:
+                                groups[policy.normal_priority].append(c)
+                            elif cur_prio == policy.normal_priority and not ans[0]:
+                                groups[policy.degraded_priority].append(c)
+                            else:
+                                rec.candy_status = "pass" if ans[0] else "degraded"
+                                rec.candy_message = "首测答对" if ans[0] else "首测答错"
+                                candy_decisions[name] = rec.candy_status
+
+                        for target_prio in (policy.degraded_priority, policy.normal_priority):
+                            grp = groups[target_prio]
+                            if not grp:
+                                continue
+                            want_correct = target_prio == policy.normal_priority
+                            if want_correct and policy.candy_recovery_delay_sec > 0:
+                                self._current_phase = "candy_recovery_wait"
+                                await self._sleep(float(policy.candy_recovery_delay_sec))
+                            self._current_phase = "candy_retest"
+                            rep_pairs = await asyncio.gather(*(_run_candy_n(c, 2) for c in grp))
+                            rep_map = dict(rep_pairs)
                             now_iso = utc_now_iso()
-                            for item in eligible_candy:
-                                cid = str(item["id"])
-                                name = str(item["name"])
-                                ans = first.get(cid)
+                            for c in grp:
+                                name = str(c["name"])
+                                ans = rep_map.get(name)
                                 rec = self._ensure_record(st, name)
                                 rec.candy_checked_at = now_iso
                                 if ans is None:
                                     rec.candy_status = "inconclusive"
-                                    rec.candy_message = "首测无有效结论"
+                                    rec.candy_message = "复测无有效结论"
                                     candy_decisions[name] = "inconclusive"
-                                    continue
-                                if item.get("source") == "auth_files":
-                                    if item.get("priority") == policy.degraded_priority and ans[0]:
-                                        groups[policy.normal_priority].append(item)
-                                    elif item.get("priority") == policy.normal_priority and not ans[0]:
-                                        groups[policy.degraded_priority].append(item)
-                                    else:
-                                        rec.candy_status = "pass" if ans[0] else "degraded"
-                                        rec.candy_message = "首测答对" if ans[0] else "首测答错"
-                                        candy_decisions[name] = "pass" if ans[0] else "degraded"
-
-                            for target_prio in (policy.degraded_priority, policy.normal_priority):
-                                grp = groups[target_prio]
-                                if not grp:
-                                    continue
-                                want_correct = target_prio == policy.normal_priority
-                                if want_correct and policy.candy_recovery_delay_sec > 0:
-                                    self._current_phase = "candy_recovery_wait"
-                                    await self._sleep(float(policy.candy_recovery_delay_sec))
-                                self._current_phase = "candy_retest"
-                                repeated = await self._run_candy_batch(cpa, policy, grp, 2)
-                                now_iso = utc_now_iso()
-                                for item in grp:
-                                    cid = str(item["id"])
-                                    name = str(item["name"])
-                                    ans = repeated.get(cid)
-                                    rec = self._ensure_record(st, name)
-                                    rec.candy_checked_at = now_iso
-                                    if ans is None:
-                                        rec.candy_status = "inconclusive"
-                                        rec.candy_message = "复测无有效结论"
-                                        candy_decisions[name] = "inconclusive"
-                                    elif ans == [want_correct, want_correct]:
-                                        rec.candy_status = "pass" if want_correct else "degraded"
-                                        rec.candy_message = "三次均答对" if want_correct else "三次均答错"
-                                        candy_decisions[name] = rec.candy_status
-                                        self._append_event(
-                                            st,
-                                            HealthEngineEvent(
-                                                cpa_name=name,
-                                                kind="candy_pass" if want_correct else "candy_degraded",
-                                                message=f"糖果 1+2 判定：{rec.candy_message}",
-                                            ),
-                                        )
-                                    else:
-                                        rec.candy_status = "inconclusive"
-                                        rec.candy_message = "三次答题结果不一致"
-                                        candy_decisions[name] = "inconclusive"
-                    except CPAClientError as exc:
-                        if exc.status_code == 404:
-                            st.candy_plugin_available = False
-                        else:
-                            errors.append(f"candy: {exc}")
+                                elif ans == [want_correct, want_correct]:
+                                    rec.candy_status = "pass" if want_correct else "degraded"
+                                    rec.candy_message = "三次均答对" if want_correct else "三次均答错"
+                                    candy_decisions[name] = rec.candy_status
+                                    self._append_event(
+                                        st,
+                                        HealthEngineEvent(
+                                            cpa_name=name,
+                                            kind="candy_pass" if want_correct else "candy_degraded",
+                                            message=f"内置糖果 1+2 判定：{rec.candy_message}",
+                                        ),
+                                    )
+                                else:
+                                    rec.candy_status = "inconclusive"
+                                    rec.candy_message = "三次答题结果不一致"
+                                    candy_decisions[name] = "inconclusive"
                     except Exception as exc:
                         errors.append(f"candy: {exc}")
 

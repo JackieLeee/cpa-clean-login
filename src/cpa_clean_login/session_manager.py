@@ -16,6 +16,7 @@ from .browser_adapter import check_environment
 from .cpa_client import CPAClient, CPAClientError, diff_new_credential
 from .identity import generate_pinned_identity, summarize_identity
 from .inspection_engine import HealthEngineService
+from .native_eval import NativeEvalService
 from .models import (
     AccountBindRequest,
     AccountRecord,
@@ -68,6 +69,7 @@ class SessionManager:
         worker_command: list[str] | None = None,
         priority_guard: PriorityGuardService | None = None,
         health_engine: HealthEngineService | None = None,
+        native_eval: NativeEvalService | None = None,
         enable_prewarm: bool | None = None,
         auto_probe_enabled: bool = True,
     ) -> None:
@@ -93,7 +95,12 @@ class SessionManager:
         self._standby_task: asyncio.Task[None] | None = None
         self._shutting_down: bool = False
         self.priority_guard = priority_guard or PriorityGuardService(store, self.get_cpa_client)
-        self.health_engine = health_engine or HealthEngineService(store, self.get_cpa_client)
+        self.native_eval = native_eval or NativeEvalService(store, self.get_cpa_client)
+        self.health_engine = health_engine or HealthEngineService(
+            store,
+            self.get_cpa_client,
+            native_eval=self.native_eval,
+        )
 
     def get_cpa_client(self) -> CPAClient:
         cfg = self.store.get_config()
@@ -299,6 +306,7 @@ class SessionManager:
             await self.store.cleanup_staging(sid)
         for proc in list(self._bg_processes):
             await self._kill_process_group(proc)
+        await self.native_eval.shutdown()
 
     # ---- Accounts & CPA Sync ----
 

@@ -130,76 +130,105 @@
         </div>
       </section>
 
-      <!-- Tab: Health, 529 Priority Guard & Codex Candy Eval -->
+      <!-- Tab: Health, 529 Priority Guard & Native Codex Eval -->
       <section id="tab-health" class="tab-panel">
-        <div class="panel-header">
+        <div class="panel-header" style="margin-bottom:14px;">
           <div>
-            <h2>健康巡检、529 降权与降智测试</h2>
-            <p class="muted">集中管理 529 自动降权守护、音频探针定时巡检（ntfy/Bark 告警）与 <code>cpa-codex-candy-eval</code> 降智测试。</p>
+            <h2>健康与降权中心</h2>
+            <p class="muted">内置糖果推理评测、<code>input_audio</code> 探针、画鹈鹕测试与 529 自动降权（零外部插件依赖）。</p>
           </div>
           <div class="btn-row">
-            <button id="refreshHealthTabBtn" class="btn btn-secondary" type="button">刷新全部状态</button>
+            <button id="refreshHealthTabBtn" class="btn btn-secondary btn-sm" type="button">刷新状态</button>
           </div>
         </div>
 
-        <div id="priorityGuardBar" class="guard-bar health-card-block">
-          <div class="guard-head">
-            <div class="guard-info">
+        <!-- 4 Clickable Summary KPI Cards -->
+        <div class="health-kpi-grid">
+          <button type="button" class="health-kpi kpi-ok" data-hkpi="healthy">
+            <span class="kpi-dot dot-ok"></span>
+            <div>
+              <span class="stat-label">健康 / 正常</span>
+              <strong id="hkHealthy">0</strong>
+            </div>
+          </button>
+          <button type="button" class="health-kpi kpi-danger" data-hkpi="bad">
+            <span class="kpi-dot dot-danger"></span>
+            <div>
+              <span class="stat-label">降智 / 无音频</span>
+              <strong id="hkBad">0</strong>
+            </div>
+          </button>
+          <button type="button" class="health-kpi kpi-warn" data-hkpi="degraded_529">
+            <span class="kpi-dot dot-warn"></span>
+            <div>
+              <span class="stat-label">529 命中 / 降权</span>
+              <strong id="hk529">0</strong>
+            </div>
+          </button>
+          <button type="button" class="health-kpi kpi-muted" data-hkpi="untested">
+            <span class="kpi-dot dot-muted"></span>
+            <div>
+              <span class="stat-label">待评测 / 未知</span>
+              <strong id="hkUntested">0</strong>
+            </div>
+          </button>
+        </div>
+
+        <!-- 2-Column Symmetric Control Deck -->
+        <div class="control-deck">
+          <div id="healthEngineBar" class="deck-card">
+            <div class="deck-card-head">
+              <label class="toggle-wrap" for="healthEnabledToggle">
+                <input id="healthEnabledToggle" type="checkbox" class="toggle-input">
+                <span class="toggle-track"><span class="toggle-thumb"></span></span>
+                <strong class="guard-title">自动健康巡检</strong>
+              </label>
+              <span id="healthStatusBadge" class="pill pill-muted">手动模式</span>
+            </div>
+            <p id="healthSummaryText" class="deck-summary">内置糖果 1+2 + gpt-6.3-astra 音频探针 + ntfy/Bark 告警</p>
+            <div class="btn-row deck-actions">
+              <button id="healthRunBtn" class="btn btn-primary btn-sm btn-inline" type="button">全面巡检</button>
+              <button id="healthAudioBtn" class="btn btn-secondary btn-sm btn-inline" type="button">仅测音频</button>
+              <button id="healthConfigBtn" class="btn btn-ghost btn-sm" type="button">策略与通知</button>
+            </div>
+          </div>
+
+          <div id="priorityGuardBar" class="deck-card">
+            <div class="deck-card-head">
               <label class="toggle-wrap" for="guardEnabledToggle">
                 <input id="guardEnabledToggle" type="checkbox" class="toggle-input">
                 <span class="toggle-track"><span class="toggle-thumb"></span></span>
                 <strong class="guard-title">529 智能降权守护</strong>
               </label>
               <span id="guardStatusBadge" class="pill pill-muted">已暂停</span>
-              <span id="guardSummaryText" class="muted guard-summary">按滑动窗口内 529/过载次数自动阶梯调权并清粘性，无新 529 后自动恢复。</span>
             </div>
-            <div class="btn-row" style="flex-shrink:0;">
-              <button id="guardPollBtn" class="btn btn-secondary btn-sm btn-inline" type="button">立即巡检</button>
-              <button id="guardConfigBtn" class="btn btn-secondary btn-sm" type="button">策略与记录</button>
-              <button id="guardResetAllBtn" class="btn btn-ghost btn-sm" type="button">重置优先级</button>
+            <p id="guardSummaryText" class="deck-summary">滑动窗口统计 529 命中，阶梯调权并自动清粘性会话。</p>
+            <div class="btn-row deck-actions">
+              <button id="guardPollBtn" class="btn btn-secondary btn-sm btn-inline" type="button">立即扫描</button>
+              <button id="guardConfigBtn" class="btn btn-secondary btn-sm" type="button">阶梯策略</button>
+              <button id="guardResetAllBtn" class="btn btn-ghost btn-sm" type="button">全部重置</button>
             </div>
-          </div>
-          <div id="guardLogsDisabledHint" class="alert alert-warn hidden" style="margin:10px 0 0;padding:8px 12px;font-size:12px;">
-            <span>检测到 CPA 未开启文件日志（<code>logging-to-file: false</code>），当前仅通过凭据状态兜底识别 529。建议在 CPA <code>config.yaml</code> 中开启 <code>observability.logs.logging-to-file: true</code> 与 <code>routing.strategy: "weighted-round-robin"</code> 并重启 CPA。</span>
-          </div>
-        </div>
-
-        <div id="healthEngineBar" class="guard-bar health-card-block">
-          <div class="guard-head">
-            <div class="guard-info">
-              <label class="toggle-wrap" for="healthEnabledToggle">
-                <input id="healthEnabledToggle" type="checkbox" class="toggle-input">
-                <span class="toggle-track"><span class="toggle-thumb"></span></span>
-                <strong class="guard-title">健康巡检引擎</strong>
-              </label>
-              <span id="healthStatusBadge" class="pill pill-muted">未开启</span>
-              <span id="healthSummaryText" class="muted guard-summary">整合 gpt-6.3-astra 音频探针 + 糖果 1+2 复测 + ntfy/Bark 告警（可替代 crontab）。</span>
-            </div>
-            <div class="btn-row" style="flex-shrink:0;">
-              <button id="healthAudioBtn" class="btn btn-secondary btn-sm btn-inline" type="button">仅测音频</button>
-              <button id="healthRunBtn" class="btn btn-secondary btn-sm btn-inline" type="button">立即巡检</button>
-              <button id="healthConfigBtn" class="btn btn-secondary btn-sm" type="button">巡检与通知</button>
+            <div id="guardLogsDisabledHint" class="alert alert-warn hidden" style="margin:8px 0 0;padding:7px 10px;font-size:11px;">
+              <span>CPA 未开启 <code>logging-to-file: true</code>，当前仅靠凭据状态兜底识别 529。</span>
             </div>
           </div>
         </div>
 
-        <div id="candyEvalPanel" class="candy-panel">
-          <div class="candy-head">
-            <div class="guard-info">
-              <strong style="font-size:14px;">Codex 降智测试（<code>cpa-codex-candy-eval</code>）</strong>
-              <span id="candyPluginBadge" class="pill pill-muted">检测中…</span>
-              <span id="candyRunningBadge" class="pill pill-info hidden"></span>
+        <!-- Unified Evaluation & Health Workbench -->
+        <div id="candyEvalPanel" class="eval-workbench">
+          <div class="eval-top-bar">
+            <div class="filter-pills" id="evalFilterPills">
+              <button type="button" class="filter-pill active" data-efilter="all">全部 <span id="efcAll">0</span></button>
+              <button type="button" class="filter-pill" data-efilter="bad">异常 <span id="efcBad">0</span></button>
+              <button type="button" class="filter-pill" data-efilter="audio_bad">音频拒收 <span id="efcAudioBad">0</span></button>
+              <button type="button" class="filter-pill" data-efilter="candy_bad">糖果答错 <span id="efcCandyBad">0</span></button>
+              <button type="button" class="filter-pill" data-efilter="degraded_529">529降权 <span id="efc529">0</span></button>
+              <button type="button" class="filter-pill" data-efilter="untested">未测 <span id="efcUntested">0</span></button>
             </div>
-            <div class="btn-row">
-              <button id="candyRefreshBtn" class="btn btn-secondary btn-sm" type="button">刷新结果</button>
-              <button id="candyClearBtn" class="btn btn-ghost btn-sm" type="button">清空记录</button>
-            </div>
-          </div>
-
-          <div class="candy-toolbar">
-            <div class="candy-controls">
-              <input id="candyModelInput" type="text" value="gpt-6.3-astra" placeholder="模型名称" title="测试模型" style="width:160px;">
-              <select id="candyEffortSelect" title="推理强度" style="width:104px;">
+            <div class="eval-params">
+              <input id="evalSearchInput" type="search" class="search-input" style="width:170px;" placeholder="搜索账号…">
+              <input id="candyModelInput" type="text" value="gpt-6.3-astra" title="评测模型" style="width:136px;padding:5px 8px;font-size:12px;">
+              <select id="candyEffortSelect" title="推理强度" style="width:86px;padding:5px 7px;font-size:12px;">
                 <option value="none">none</option>
                 <option value="low" selected>low</option>
                 <option value="medium">medium</option>
@@ -207,40 +236,48 @@
                 <option value="xhigh">xhigh</option>
                 <option value="max">max</option>
               </select>
-              <select id="candyRunsSelect" title="糖果题次数" style="width:88px;">
+              <select id="candyRunsSelect" title="糖果次数" style="width:74px;padding:5px 6px;font-size:12px;">
                 <option value="1" selected>1 次</option>
                 <option value="2">2 次</option>
                 <option value="3">3 次</option>
               </select>
-              <select id="candyPelicanVariant" title="画鹈鹕版本" style="width:112px;">
+              <select id="candyPelicanVariant" title="画鹈鹕版本" style="width:94px;padding:5px 6px;font-size:12px;">
                 <option value="original" selected>原版 HTML</option>
                 <option value="all-in-one">多合一 SVG</option>
               </select>
             </div>
+          </div>
+
+          <div class="eval-action-strip" id="evalActionStrip">
+            <div class="eval-action-left">
+              <span id="evalSelectionLabel" class="muted" style="font-size:12px;">全池快捷评测：</span>
+              <span id="candyRunningBadge" class="pill pill-info hidden"></span>
+              <span id="candyPluginBadge" class="pill pill-ok pill-xs">内置引擎</span>
+            </div>
             <div class="btn-row">
-              <button id="candyRunAllBtn" class="btn btn-primary btn-sm" type="button">全池糖果测试</button>
-              <button id="candyFpAllBtn" class="btn btn-secondary btn-sm" type="button">全池指纹检测</button>
-              <button id="candyPelicanAllBtn" class="btn btn-secondary btn-sm" type="button">全池画鹈鹕</button>
-              <button id="candySiwcAllBtn" class="btn btn-secondary btn-sm" type="button">全池 SIWC</button>
-              <button id="candyCancelAllBtn" class="btn btn-danger btn-sm" type="button">停止运行中</button>
+              <button id="candyRunAllBtn" class="btn btn-primary btn-sm" type="button">糖果题</button>
+              <button id="evalAudioAllBtn" class="btn btn-secondary btn-sm" type="button">音频探针</button>
+              <button id="candyPelicanAllBtn" class="btn btn-secondary btn-sm" type="button">画鹈鹕</button>
+              <button id="candySiwcAllBtn" class="btn btn-secondary btn-sm" type="button">查 SIWC</button>
+              <button id="evalClearSelBtn" class="btn btn-ghost btn-sm hidden" type="button">取消选择</button>
+              <button id="candyCancelAllBtn" class="btn btn-danger btn-sm hidden" type="button">停止运行中</button>
+              <button id="candyClearBtn" class="btn btn-ghost btn-sm" type="button">清空记录</button>
             </div>
           </div>
 
-          <div id="candyNotInstalledHint" class="alert alert-warn hidden" style="margin:0 0 12px;font-size:12px;">
-            <span>CPA 当前未检测到 <code>cpa-codex-candy-eval</code> 插件。请确认插件已加载到 CPA，上方「健康巡检引擎」中的 <code>input_audio</code> 音频探针仍可独立使用。</span>
-          </div>
-
-          <div class="table-wrap accounts-table-wrap">
+          <div class="table-wrap eval-table-wrap">
             <table class="accounts-table">
               <thead>
                 <tr>
-                  <th>账号 / 套餐</th>
-                  <th style="width:84px;">状态</th>
-                  <th style="width:155px;">糖果题（答对/总）</th>
-                  <th style="width:130px;">模型指纹</th>
-                  <th style="width:130px;">画鹈鹕</th>
-                  <th style="width:110px;">SIWC</th>
-                  <th style="width:205px;text-align:right;">单号测试</th>
+                  <th style="width:40px;text-align:center;"><input id="evalSelectAllCb" type="checkbox" style="width:auto;" title="全选当前列表"></th>
+                  <th>账号 / 套餐 / 优先级</th>
+                  <th style="width:86px;">综合</th>
+                  <th style="width:112px;">音频探针</th>
+                  <th style="width:142px;">糖果趋势 (近5次)</th>
+                  <th style="width:110px;">画鹈鹕</th>
+                  <th style="width:88px;">SIWC</th>
+                  <th style="width:70px;">529</th>
+                  <th style="width:152px;text-align:right;">单号操作</th>
                 </tr>
               </thead>
               <tbody id="candyEvalTbody"></tbody>

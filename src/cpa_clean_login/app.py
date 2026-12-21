@@ -383,57 +383,91 @@ def create_app(
         req = body or NotificationTestRequest()
         return await manager.health_engine.test_notification(req.title, req.message)
 
-    # ---- Integrated cpa-codex-candy-eval Proxy (v8 Management) ----
+    # ---- Native Self-Contained Codex Eval (Zero External Plugin Dependency) ----
 
-    @app.get("/api/candy-eval/state", dependencies=[Depends(require_admin)])
-    async def api_candy_eval_state() -> dict[str, Any]:
+    @app.get("/api/eval/state", dependencies=[Depends(require_admin)])
+    async def api_native_eval_state() -> dict[str, Any]:
+        creds: list[dict[str, Any]] = []
+        cpa_error: str | None = None
         try:
-            data = await manager.get_cpa_client().candy_eval_request("GET", "/state")
-            return {"installed": True, **data}
-        except CPAClientError as exc:
-            if exc.status_code == 404:
-                return {"installed": False, "credentials": [], "error": "CPA 未安装 cpa-codex-candy-eval 插件"}
-            raise
-
-    @app.post("/api/candy-eval/run/{kind}", dependencies=[Depends(require_admin)])
-    async def api_candy_eval_run(kind: str, body: dict[str, Any]) -> dict[str, Any]:
-        allowed = {"candy": "/candy/run", "fingerprint": "/fingerprint/run", "pelican": "/pelican/run", "siwc": "/siwc/run"}
-        subpath = allowed.get(kind)
-        if not subpath:
-            raise HTTPException(status_code=400, detail=f"Unsupported candy-eval test kind: {kind}")
-        return await manager.get_cpa_client().candy_eval_request("POST", subpath, payload=body)
-
-    @app.post("/api/candy-eval/cancel", dependencies=[Depends(require_admin)])
-    async def api_candy_eval_cancel(body: dict[str, Any]) -> dict[str, Any]:
-        return await manager.get_cpa_client().candy_eval_request("POST", "/cancel", payload=body)
-
-    @app.delete("/api/candy-eval/records/{scope}", dependencies=[Depends(require_admin)])
-    async def api_candy_eval_clear_records(scope: str) -> dict[str, Any]:
-        allowed = {
-            "all": "/records",
-            "candy": "/candy/records",
-            "fingerprint": "/fingerprint/records",
-            "pelican": "/pelican/records",
-            "siwc": "/siwc/records",
+            creds = await manager.get_cpa_client().list_codex_credentials(include_proxy_url=False)
+        except Exception as exc:
+            cpa_error = str(exc)
+        summaries = manager.native_eval.get_all_summaries(creds)
+        health_map = manager.health_engine.get_account_health_map()
+        guard_metrics = manager.priority_guard.get_account_metrics_map()
+        rows: list[dict[str, Any]] = []
+        cred_by_name = {str(c.get("name")): c for c in creds if c.get("name")}
+        for name, ev in summaries["accounts"].items():
+            cred = cred_by_name.get(name, {})
+            hm = health_map.get(name, {})
+            gm = guard_metrics.get(name, {})
+            rows.append(
+                {
+                    "cpa_name": name,
+                    "email": cred.get("email"),
+                    "plan_type": cred.get("plan_type"),
+                    "priority": cred.get("priority") if cred.get("priority") is not None else 0,
+                    "weight": cred.get("weight") if cred.get("weight") is not None else 1,
+                    "disabled": bool(cred.get("disabled")),
+                    "unavailable": bool(cred.get("unavailable")),
+                    "missing_in_cpa": name not in cred_by_name and not cpa_error,
+                    "hits_529_window": gm.get("hits_window", 0),
+                    "routing_locked": gm.get("locked", False),
+                    "audio_status": hm.get("audio_status") or (ev["audio"][-1].get("status") if ev["audio"] else None),
+                    "audio_message": hm.get("audio_message") or (ev["audio"][-1].get("message") if ev["audio"] else None),
+                    "health_verdict": hm.get("health_verdict", "unknown"),
+                    "running": ev["running"],
+                    "candies": ev["candies"],
+                    "pelicans": ev["pelicans"],
+                    "audio": ev["audio"],
+                    "siwc": ev["siwc"],
+                }
+            )
+        return {
+            "builtin": True,
+            "running_count": summaries["running_count"],
+            "cpa_error": cpa_error,
+            "accounts": rows,
         }
-        subpath = allowed.get(scope)
-        if not subpath:
-            raise HTTPException(status_code=400, detail=f"Unsupported record scope: {scope}")
-        return await manager.get_cpa_client().candy_eval_request("DELETE", subpath)
 
-    @app.get("/api/candy-eval/record/{kind}", dependencies=[Depends(require_admin)])
-    async def api_candy_eval_get_record(
+    @app.post("/api/eval/run", dependencies=[Depends(require_admin)])
+    async def api_native_eval_run(body: dict[str, Any]) -> dict[str, Any]:
+        kind = str(body.get("kind") or "candy").strip().lower()
+        if kind not in ("candy", "pelican", "audio", "siwc"):
+            raise HTTPException(status_code=400, detail=f"Unsupported eval kind: {kind}")
+        return await manager.native_eval.start_batch(
+            kind=kind,
+            cpa_names=body.get("cpa_names") or None,
+            run_all=bool(body.get("all", False)),
+            model=str(body.get("model") or "gpt-6.3-astra").strip(),
+            effort=str(body.get("effort") or "low").strip(),
+            runs=int(body.get("runs") or 1),
+            variant=str(body.get("variant") or "original").strip(),
+            concurrency=int(body.get("concurrency") or 3),
+        )
+
+    @app.post("/api/eval/cancel", dependencies=[Depends(require_admin)])
+    async def api_native_eval_cancel(body: dict[str, Any] | None = None) -> dict[str, Any]:
+        names = (body or {}).get("cpa_names") or None
+        return await manager.native_eval.cancel(names)
+
+    @app.delete("/api/eval/records/{scope}", dependencies=[Depends(require_admin)])
+    async def api_native_eval_clear(scope: str) -> dict[str, Any]:
+        if scope not in ("all", "candy", "pelican", "audio", "siwc"):
+            raise HTTPException(status_code=400, detail=f"Unsupported record scope: {scope}")
+        return await manager.native_eval.clear_records(scope)
+
+    @app.get("/api/eval/record/{kind}", dependencies=[Depends(require_admin)])
+    async def api_native_eval_record(
         kind: str,
-        credential_id: str = Query(...),
+        cpa_name: str = Query(...),
         id: str = Query(...),
     ) -> dict[str, Any]:
-        if kind not in ("fingerprint", "pelican"):
-            raise HTTPException(status_code=400, detail=f"Unsupported record kind: {kind}")
-        return await manager.get_cpa_client().candy_eval_request(
-            "GET",
-            f"/{kind}/record",
-            params={"credential_id": credential_id, "id": id},
-        )
+        rec = manager.native_eval.get_record_detail(cpa_name, kind, id)
+        if not rec:
+            raise HTTPException(status_code=404, detail="Eval record not found")
+        return rec
 
     # ---- Login Sessions ----
 

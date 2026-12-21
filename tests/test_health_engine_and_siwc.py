@@ -121,29 +121,52 @@ class MockHealthCPA:
                 body = json.loads(request.content.decode("utf-8"))
                 self.api_calls.append(body)
                 idx = body.get("auth_index")
-                if idx == "idx-bad":
-                    return httpx.Response(
-                        200,
-                        json={
-                            "status_code": 400,
-                            "body": json.dumps(
-                                {
-                                    "error": {
-                                        "code": "audio_input_unavailable",
-                                        "message": "Audio input is not available.",
-                                        "param": "input",
-                                        "type": "invalid_request_error",
+                req_data = body.get("data") or ""
+                if '"input_audio"' in req_data:
+                    if idx == "idx-bad":
+                        return httpx.Response(
+                            200,
+                            json={
+                                "status_code": 400,
+                                "body": json.dumps(
+                                    {
+                                        "error": {
+                                            "code": "audio_input_unavailable",
+                                            "message": "Audio input is not available.",
+                                            "param": "input",
+                                            "type": "invalid_request_error",
+                                        }
                                     }
-                                }
-                            ),
-                        },
+                                ),
+                            },
+                        )
+                    if idx == "idx-lock":
+                        return httpx.Response(
+                            200,
+                            json={"status_code": 400, "body": '{"error":{"code":"audio_input_unavailable"}}'},
+                        )
+                    return httpx.Response(200, json={"status_code": 200, "body": "data: [DONE]\n"})
+
+                # Text prompts (candy eval / pelican SVG/HTML)
+                prompt_text = ""
+                try:
+                    prompt_text = json.loads(req_data)["input"][0]["content"][0]["text"]
+                except Exception:
+                    prompt_text = req_data
+                if "鹈鹕" in prompt_text:
+                    svg_sse = (
+                        'data: {"type":"response.output_text.delta","delta":"```html\\n<!doctype html><html><body><svg></svg></body></html>\\n```"}\n'
+                        "data: [DONE]\n"
                     )
-                if idx == "idx-lock":
-                    return httpx.Response(
-                        200,
-                        json={"status_code": 400, "body": '{"error":{"code":"audio_input_unavailable"}}'},
-                    )
-                return httpx.Response(200, json={"status_code": 200, "body": "data: [DONE]\n"})
+                    return httpx.Response(200, json={"status_code": 200, "body": svg_sse})
+
+                # Candy prompt: idx-bad & idx-lock answer 19 (wrong), others answer 21 (correct)
+                ans = "19" if idx in ("idx-bad", "idx-lock") else "21"
+                candy_sse = (
+                    f'data: {{"type":"response.output_text.delta","delta":"推理完成。\\n{ans}"}}\n'
+                    "data: [DONE]\n"
+                )
+                return httpx.Response(200, json={"status_code": 200, "body": candy_sse})
             if path == "/v8/management/plugins/cpa-codex-candy-eval/state":
                 if not self.candy_plugin_installed:
                     return httpx.Response(404, json={"error": "plugin not found"})
@@ -339,17 +362,43 @@ async def test_health_engine_audio_candy_lock_free_affinity_and_notify(tmp_store
 
 
 @pytest.mark.asyncio
-async def test_health_engine_skips_missing_candy_plugin_gracefully(tmp_store: StateStore) -> None:
+async def test_health_engine_works_without_external_candy_plugin(tmp_store: StateStore) -> None:
     mock_cpa = MockHealthCPA()
-    mock_cpa.candy_plugin_installed = False
+    mock_cpa.candy_plugin_installed = False  # Even with plugin absent, native eval runs BOTH audio & candy!
     engine = HealthEngineService(
         tmp_store,
         lambda: CPAClient("http://cpa.test", "k", transport=mock_cpa.transport()),
+        candy_poll_interval_sec=0.0,
+        sleep_fn=lambda _s: __import__("asyncio").sleep(0),
     )
     res = await engine.run_once(mode="full")
-    assert res["candy_plugin_available"] is False
+    assert res["candy_plugin_available"] is True
     assert res["last_error"] is None
     assert res["accounts"]["codex-audio-bad+1@icloud.com-plus.json"]["audio_status"] == "unavailable"
+    assert res["accounts"]["codex-audio-bad+1@icloud.com-plus.json"]["candy_status"] == "degraded"
+    assert res["accounts"]["codex-recover@icloud.com-plus.json"]["candy_status"] == "pass"
+
+
+def test_native_eval_parsers() -> None:
+    from cpa_clean_login.native_eval import (
+        extract_pelican_markup,
+        extract_responses_text,
+        parse_candy_answer,
+    )
+
+    sse = (
+        'data: {"type":"response.output_text.delta","delta":"因此最少取出 "}\n'
+        'data: {"type":"response.output_text.delta","delta":"21"}\n'
+        "data: [DONE]\n"
+    )
+    txt = extract_responses_text(sse)
+    assert txt == "因此最少取出 21"
+    assert parse_candy_answer(txt) == ("correct", 21)
+    assert parse_candy_answer("最终答案：19") == ("wrong", 19)
+    assert parse_candy_answer("无法计算") == ("error", None)
+
+    pel = extract_pelican_markup("好的！\n```svg\n<svg><circle r='5'/></svg>\n```\n")
+    assert pel == "<svg><circle r='5'/></svg>"
 
 
 def test_siwc_bind_isolated_flow_and_health_endpoints(
@@ -435,27 +484,73 @@ def test_siwc_bind_isolated_flow_and_health_endpoints(
         assert tn.status_code == 200
         assert tn.json()["ok"] is False
 
-        # Dedicated Health & Guard tab + candy-eval panel markers exist
+        # Dedicated Health & Guard tab + redesigned native eval workbench markers exist
         assert 'id="tab-health"' in idx
         assert 'id="candyEvalPanel"' in idx
         assert 'id="gotoHealthTabBtn"' in idx
+        assert 'id="hkHealthy"' in idx
+        assert 'id="evalSelectAllCb"' in idx
 
-        # candy-eval proxy endpoints (installed=True)
-        ce_state = client.get("/api/candy-eval/state", headers=_headers())
-        assert ce_state.status_code == 200
-        assert ce_state.json()["installed"] is True
-        assert len(ce_state.json()["credentials"]) == 4
-
-        ce_run = client.post(
-            "/api/candy-eval/run/candy",
-            headers=_headers(),
-            json={"model": "gpt-6.3-astra", "effort": "low", "runs": 1, "credential_ids": ["idx-rec"], "all": False},
-        )
-        assert ce_run.status_code == 200
-        assert ce_run.json()["started"] == 1
-
-        # Graceful installed=False when candy-eval plugin returns 404
+        # Native self-contained eval endpoints (ZERO external plugin dependency)
         mock_cpa.candy_plugin_installed = False
-        ce_missing = client.get("/api/candy-eval/state", headers=_headers())
-        assert ce_missing.status_code == 200
-        assert ce_missing.json()["installed"] is False
+        ev_state = client.get("/api/eval/state", headers=_headers())
+        assert ev_state.status_code == 200
+        assert ev_state.json()["builtin"] is True
+        assert len(ev_state.json()["accounts"]) == 4
+
+        ev_run = client.post(
+            "/api/eval/run",
+            headers=_headers(),
+            json={"kind": "candy", "cpa_names": ["codex-recover@icloud.com-plus.json"], "model": "gpt-6.3-astra", "effort": "low", "runs": 1},
+        )
+        assert ev_run.status_code == 200
+        assert ev_run.json()["started"] == 1
+
+        import time
+
+        for _ in range(40):
+            st = client.get("/api/eval/state", headers=_headers()).json()
+            if st["running_count"] == 0:
+                break
+            time.sleep(0.05)
+        rec_row = next(a for a in st["accounts"] if a["cpa_name"] == "codex-recover@icloud.com-plus.json")
+        assert len(rec_row["candies"]) >= 1
+        assert rec_row["candies"][-1]["status"] == "correct"
+        assert rec_row["candies"][-1]["answer"] == 21
+
+        # Detail endpoint returns full excerpt
+        cid = rec_row["candies"][-1]["id"]
+        det = client.get(
+            f"/api/eval/record/candy?cpa_name=codex-recover@icloud.com-plus.json&id={cid}",
+            headers=_headers(),
+        )
+        assert det.status_code == 200
+        assert det.json()["answer"] == 21
+
+        # Pelican run & HTML extraction
+        pel_run = client.post(
+            "/api/eval/run",
+            headers=_headers(),
+            json={"kind": "pelican", "cpa_names": ["codex-recover@icloud.com-plus.json"], "model": "gpt-6.3-astra", "effort": "low", "variant": "original"},
+        )
+        assert pel_run.status_code == 200
+        for _ in range(40):
+            st2 = client.get("/api/eval/state", headers=_headers()).json()
+            if st2["running_count"] == 0:
+                break
+            time.sleep(0.05)
+        rec_row2 = next(a for a in st2["accounts"] if a["cpa_name"] == "codex-recover@icloud.com-plus.json")
+        assert rec_row2["pelicans"][-1]["status"] == "completed"
+        pid = rec_row2["pelicans"][-1]["id"]
+        pdet = client.get(
+            f"/api/eval/record/pelican?cpa_name=codex-recover@icloud.com-plus.json&id={pid}",
+            headers=_headers(),
+        )
+        assert pdet.status_code == 200
+        assert "<svg>" in pdet.json()["code"]
+
+        # Clear records works cleanly
+        clr = client.delete("/api/eval/records/all", headers=_headers())
+        assert clr.status_code == 200
+        st3 = client.get("/api/eval/state", headers=_headers()).json()
+        assert all(not a["candies"] and not a["pelicans"] for a in st3["accounts"])
