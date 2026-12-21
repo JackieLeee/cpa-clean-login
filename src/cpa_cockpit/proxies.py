@@ -552,6 +552,44 @@ async def probe_proxy(
         )
 
 
+async def measure_proxy_latency(
+    entry: ProxyEntry,
+    *,
+    target_url: str = "https://auth.openai.com/",
+    timeout: float = 6.0,
+    transport_factory: Any = None,
+) -> dict[str, Any]:
+    """Lightweight single-request RTT check through the proxy (no GeoIP lookup)."""
+    proxy_url = entry.build_url(redact=False)
+    t0 = time.monotonic()
+    try:
+        client_kwargs: dict[str, Any] = {"timeout": timeout, "follow_redirects": True}
+        if transport_factory is not None:
+            client_kwargs["transport"] = transport_factory(proxy_url)
+        else:
+            client_kwargs["proxy"] = proxy_url
+        async with httpx.AsyncClient(**client_kwargs) as client:
+            resp = await client.head(target_url)
+            if resp.status_code == 405:
+                resp = await client.get(target_url)
+            latency_ms = int((time.monotonic() - t0) * 1000)
+            ok = resp.status_code < 500
+            return {
+                "ok": ok,
+                "latency_ms": latency_ms,
+                "status_code": resp.status_code,
+                "error": None if ok else f"HTTP {resp.status_code}",
+            }
+    except Exception as exc:
+        latency_ms = int((time.monotonic() - t0) * 1000)
+        return {
+            "ok": False,
+            "latency_ms": latency_ms,
+            "status_code": None,
+            "error": redact_proxy_secrets(str(exc), [entry])[:200],
+        }
+
+
 async def probe_proxies_batch(
     store: StateStore,
     *,

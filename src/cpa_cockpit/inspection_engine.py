@@ -191,6 +191,58 @@ class HealthEngineService:
         st = state or self.store.get_health_engine_state()
         return {k: v.model_dump(mode="json") for k, v in st.accounts.items()}
 
+    async def set_account_auth_status(self, cpa_name: str, status: str, message: str = "") -> None:
+        if not cpa_name:
+            return
+        st = self.store.get_health_engine_state()
+        rec = self._ensure_record(st, cpa_name)
+        rec.auth_status = status  # type: ignore[assignment]
+        rec.auth_message = message
+        rec.auth_checked_at = utc_now_iso()
+        await self.store.save_health_engine_state(st)
+
+    async def check_auth_batch(self, *, cpa_names: list[str] | None = None) -> dict[str, Any]:
+        """Actively probe Codex credential auth validity via CPA v8 /api-call (wham/usage)."""
+        from .audio_probe import probe_credential_auth
+
+        cpa = self._cpa_client_provider()
+        creds = await cpa.list_codex_credentials(include_proxy_url=False)
+        if cpa_names:
+            wanted = set(cpa_names)
+            creds = [c for c in creds if c.get("name") in wanted]
+
+        sem = asyncio.Semaphore(6)
+        results: dict[str, dict[str, Any]] = {}
+
+        async def _probe_one(cred: dict[str, Any]) -> None:
+            name = str(cred.get("name") or "")
+            if not name:
+                return
+            async with sem:
+                res = await probe_credential_auth(cpa, cred)
+                results[name] = res
+
+        await asyncio.gather(*(_probe_one(c) for c in creds))
+
+        now = utc_now_iso()
+        st = self.store.get_health_engine_state()
+        counts = {"ok": 0, "requires_sign_in": 0, "error": 0, "unknown": 0}
+        for name, res in results.items():
+            rec = self._ensure_record(st, name)
+            status = str(res.get("status") or "unknown")
+            if status not in counts:
+                status = "unknown"
+            counts[status] += 1
+            rec.auth_status = status  # type: ignore[assignment]
+            rec.auth_message = str(res.get("message") or "")
+            rec.auth_checked_at = now
+        await self.store.save_health_engine_state(st)
+        return {
+            "checked": len(results),
+            "counts": counts,
+            "results": results,
+        }
+
     async def update_policy(self, patch: HealthEnginePolicyUpdate) -> dict[str, Any]:
         async with self._run_lock:
             st = self.store.get_health_engine_state()

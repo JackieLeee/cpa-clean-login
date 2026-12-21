@@ -2178,6 +2178,8 @@ function getFilteredSortedProxies() {
     list.sort((a, b) => (b.last_score?.score ?? -1) - (a.last_score?.score ?? -1));
   } else if (sort === 'free_first') {
     list.sort((a, b) => (a.bound_accounts || []).length - (b.bound_accounts || []).length);
+  } else if (sort === 'history_desc') {
+    list.sort((a, b) => (b.bound_history_count ?? 0) - (a.bound_history_count ?? 0));
   }
   return list;
 }
@@ -2278,11 +2280,19 @@ function renderProxies() {
 
       const bound = p.bound_accounts || [];
       const boundText = bound.length === 1 ? (bound[0].email || bound[0].cpa_name) : '';
-      const boundHtml = bound.length === 0
+      const histList = p.bound_history || [];
+      const histCnt = p.bound_history_count ?? histList.length;
+      const histCls = histCnt >= 4 ? 'pill-danger' : histCnt >= 2 ? 'pill-warn' : 'pill-muted';
+      const histTitle = histList.length ? `历史绑定过 ${histCnt} 个账号：\n${histList.join('\n')}` : '暂无绑定历史';
+      const histChip = histCnt > 0
+        ? `<span class="pill ${histCls} pill-xs" title="${escapeHtml(histTitle)}" style="flex-shrink:0;">历史 ${histCnt}</span>`
+        : '';
+      const mainBound = bound.length === 0
         ? '<span class="pill pill-muted pill-xs">空闲</span>'
         : bound.length === 1
-        ? `<span class="pill pill-info pill-xs cell-ellipsis" style="max-width:100%;" title="${escapeHtml(boundText)}">${escapeHtml(boundText)}</span>`
+        ? `<span class="pill pill-info pill-xs cell-ellipsis" style="max-width:148px;" title="${escapeHtml(boundText)}">${escapeHtml(boundText)}</span>`
         : `<span class="pill pill-danger pill-xs">多号共用 (${bound.length})</span>`;
+      const boundHtml = `<div class="cell-main">${mainBound}${histChip}</div>`;
 
       return `
         <tr>
@@ -3020,6 +3030,56 @@ function adjustZoom(deltaPct) {
   applyVncZoom();
 }
 
+let wsLatencyTimer = null;
+function stopWsLatencyTimer() {
+  if (wsLatencyTimer) {
+    clearInterval(wsLatencyTimer);
+    wsLatencyTimer = null;
+  }
+  const pill = $('wsLatencyPill');
+  if (pill) pill.classList.add('hidden');
+}
+
+async function pollWsLatency() {
+  const pill = $('wsLatencyPill');
+  const s = state.activeSession;
+  if (!pill || !s || !s.proxy_id || !['starting', 'awaiting_login'].includes(s.status)) {
+    if (pill) pill.classList.add('hidden');
+    return;
+  }
+  try {
+    const res = await api(`/api/proxies/${encodeURIComponent(s.proxy_id)}/latency`);
+    const ms = res.latency_ms;
+    pill.classList.remove('hidden');
+    if (res.ok && ms != null) {
+      const cls = ms < 300 ? 'pill-ok' : ms < 800 ? 'pill-warn' : 'pill-danger';
+      pill.className = `pill ${cls} pill-xs`;
+      pill.textContent = `${ms}ms`;
+      pill.title = `当前出口实时延迟: ${ms}ms（HTTP ${res.status_code ?? '-'}）`;
+    } else {
+      pill.className = 'pill pill-danger pill-xs';
+      pill.textContent = '超时/异常';
+      pill.title = res.error || '测速失败';
+    }
+  } catch {
+    pill.classList.remove('hidden');
+    pill.className = 'pill pill-danger pill-xs';
+    pill.textContent = '测速失败';
+  }
+}
+
+function ensureWsLatencyTimer() {
+  const s = state.activeSession;
+  if (!s || !s.proxy_id || !['starting', 'awaiting_login'].includes(s.status)) {
+    stopWsLatencyTimer();
+    return;
+  }
+  if (!wsLatencyTimer) {
+    pollWsLatency();
+    wsLatencyTimer = setInterval(pollWsLatency, 5000);
+  }
+}
+
 async function startLoginFlow(payload) {
   const proxyObj = state.proxies.find((p) => p.id === payload.proxy_id);
   state.launching = {
@@ -3038,7 +3098,42 @@ async function startLoginFlow(payload) {
     state.activeSession = res.session;
     renderWorkspace();
     startSessionPolling();
+    ensureWsLatencyTimer();
   } catch (err) {
+    if (err?.code === 'login_busy') {
+      state.launching = null;
+      renderWorkspace();
+      openModal(
+        '检测到进行中的登录会话',
+        `<div style="font-size:13px;line-height:1.6;">
+          <p class="muted" style="margin:0 0 12px;">${escapeHtml(err.message)}</p>
+          <p style="margin:0;">你可以关闭旧会话并立即启动本次登录，或回到当前正在进行的会话。</p>
+          <div class="btn-row" style="justify-content:flex-end;margin-top:16px;">
+            <button type="button" class="btn btn-secondary" id="busyKeepBtn">回到当前会话</button>
+            <button type="button" class="btn btn-danger" id="busyReplaceBtn">关闭旧会话并继续</button>
+          </div>
+        </div>`,
+        (root) => {
+          root.querySelector('#busyKeepBtn').addEventListener('click', async () => {
+            closeModal();
+            try {
+              const act = await api('/api/login/active');
+              if (act.session) {
+                state.activeSession = act.session;
+                renderWorkspace();
+                startSessionPolling();
+                ensureWsLatencyTimer();
+              }
+            } catch {}
+          });
+          root.querySelector('#busyReplaceBtn').addEventListener('click', async () => {
+            closeModal();
+            await startLoginFlow({ ...payload, replace_active: true });
+          });
+        }
+      );
+      return;
+    }
     state.launching = {
       ...state.launching,
       error: err.message,
@@ -3243,6 +3338,11 @@ function renderWorkspace() {
   const isActive = Boolean((s && activeStatuses.includes(s.status)) || (launching && !launching.error));
   $('activeSessionDot').classList.toggle('hidden', !isActive);
   updateSidebarControls();
+  if (s && ['starting', 'awaiting_login'].includes(s.status) && !launching) {
+    ensureWsLatencyTimer();
+  } else {
+    stopWsLatencyTimer();
+  }
 
   if (launching) {
     $('workspaceEmpty').classList.add('hidden');
@@ -3600,6 +3700,23 @@ function bindEvents() {
   });
   $('openVaultModalBtn').addEventListener('click', openVaultManagerModal);
   $('wsOpenVaultBtn').addEventListener('click', openVaultManagerModal);
+  $('checkAuthBtn')?.addEventListener('click', async () => {
+    const btn = $('checkAuthBtn');
+    btn.disabled = true;
+    const oldText = btn.textContent;
+    btn.innerHTML = '<span class="spinner-sm"></span> 检测中…';
+    try {
+      const res = await api('/api/accounts/check-auth', { method: 'POST' });
+      const c = res.counts || {};
+      showToast(`登录态检测完成：有效 ${c.ok ?? 0} · 需续登 ${c.requires_sign_in ?? 0} · 异常 ${c.error ?? 0}`);
+      await loadAccounts();
+    } catch (err) {
+      showToast(`检测登录态失败：${err.message}`, true);
+    } finally {
+      btn.disabled = false;
+      btn.textContent = oldText;
+    }
+  });
   $('refreshAccountsBtn').addEventListener('click', () => loadAccounts().then(() => showToast('账号列表已刷新')));
   $('openNewLoginBtn').addEventListener('click', () => openBindOrLoginModal('new'));
   $('workspaceStartBtn').addEventListener('click', () => openBindOrLoginModal('new'));
@@ -3932,6 +4049,7 @@ function bindEvents() {
           state.busy.rotatingWorkspaceFp = true;
           updateSidebarControls();
           disconnectVnc();
+          $('wsErrorBox')?.classList.add('hidden');
           setOverlayLoading('正在更换新指纹并重启隔离浏览器…', 2);
           try {
             const res = await api(
@@ -3942,6 +4060,7 @@ function bindEvents() {
             showToast(`已切换为全新 ${targetOs} 指纹并重启浏览器`);
             renderWorkspace();
             startSessionPolling();
+            ensureWsLatencyTimer();
           } catch (err) {
             setOverlayMessage(`换指纹失败：${err.message}`);
             showToast(err.message, true);

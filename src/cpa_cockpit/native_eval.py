@@ -433,8 +433,8 @@ class NativeEvalService:
                         "model": model,
                         "effort": effort,
                         "duration_ms": duration_ms,
-                        "excerpt": "",
-                        "error": f"HTTP {http_status}: {raw_err[:180]}",
+                        "excerpt": raw_err[:400] if raw_err else "",
+                        "error": f"HTTP {http_status}: {raw_err[:180]}" if raw_err else f"HTTP {http_status}",
                         "created_at": utc_now_iso(),
                     }
             except Exception as exc:

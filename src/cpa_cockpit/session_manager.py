@@ -55,6 +55,7 @@ class ActiveLoginRuntime:
     timeout_task: asyncio.Task[None] | None = None
     ready_event: asyncio.Event = field(default_factory=asyncio.Event)
     callback_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    generation: int = 0
 
 
 class SessionManager:
@@ -418,10 +419,15 @@ class SessionManager:
                     "candy_status": hm.get("candy_status"),
                     "candy_message": hm.get("candy_message"),
                     "candy_checked_at": hm.get("candy_checked_at"),
+                    "auth_status": hm.get("auth_status"),
+                    "auth_message": hm.get("auth_message"),
+                    "auth_checked_at": hm.get("auth_checked_at"),
                     "health_verdict": hm.get("health_verdict", "unknown"),
                     "disabled": cred.get("disabled", False),
                     "unavailable": cred.get("unavailable", False),
-                    "requires_sign_in": cred.get("requires_sign_in", False),
+                    "requires_sign_in": bool(
+                        cred.get("requires_sign_in", False) or hm.get("auth_status") == "requires_sign_in"
+                    ),
                     "access_token_expires_at": cred.get("access_token_expires_at"),
                     "last_refresh": cred.get("last_refresh"),
                     "cpa_proxy_url_redacted": self._redact_url(cpa_proxy_url),
@@ -674,7 +680,9 @@ class SessionManager:
 
         # Push proxy_url to CPA first (or fail before persisting inconsistent binding)
         await cpa.patch_credential_proxy(cpa_name, proxy.build_url(redact=False))
-        return await self.store.save_account(record)
+        saved = await self.store.save_account(record)
+        await self.store.record_proxy_binding(proxy.id, saved.email or saved.cpa_name)
+        return saved
 
     async def sync_proxy_to_bound_accounts(self, proxy_id: str) -> dict[str, Any]:
         """Propagate updated proxy_url to all CPA credentials bound to proxy_id."""
@@ -757,6 +765,7 @@ class SessionManager:
         cpa_name: str | None = None,
         os_family: OsFamily | None = None,
         force_shared_proxy: bool = False,
+        replace_active: bool = False,
     ) -> LoginSessionState:
         """Start an isolated interactive Camoucat login session with 3-leg proxy consistency."""
         async with self._login_lock:
@@ -769,11 +778,21 @@ class SessionManager:
                 "reconciling",
                 "conflict",
             ):
-                raise SessionError(
-                    f"Login session {existing_active.session_id} is already active",
-                    status_code=409,
-                    code="login_busy",
+                existing_rt = self._sessions.get(existing_active.session_id)
+                is_dead_worker = bool(
+                    existing_rt
+                    and existing_active.status in ("starting", "awaiting_login")
+                    and existing_rt.process is not None
+                    and existing_rt.process.returncode is not None
                 )
+                if replace_active or is_dead_worker:
+                    await self.cancel_login(existing_active.session_id)
+                else:
+                    raise SessionError(
+                        f"Login session {existing_active.session_id} is already active",
+                        status_code=409,
+                        code="login_busy",
+                    )
 
             cfg = self.store.get_config()
             cpa = self.get_cpa_client()
@@ -888,8 +907,9 @@ class SessionManager:
             try:
                 proc = await self._spawn_login_worker(launch_payload)
                 rt.process = proc
-
-                rt.reader_task = asyncio.create_task(self._read_login_worker_events(session_id))
+                rt.generation += 1
+                gen = rt.generation
+                rt.reader_task = asyncio.create_task(self._read_login_worker_events(session_id, proc, gen))
                 await asyncio.wait_for(rt.ready_event.wait(), timeout=45.0)
                 if rt.state.status == "error":
                     raise SessionError(rt.state.error or "Browser worker failed to start", status_code=502, code="worker_failed")
@@ -925,15 +945,28 @@ class SessionManager:
             if not proxy:
                 raise SessionError(f"Proxy {rt.state.proxy_id} not found", status_code=404, code="proxy_not_found")
 
+            # Bump generation BEFORE teardown so the old reader_task never marks restart as crash
+            rt.generation += 1
+            rt.state.status = "starting"
+            rt.state.error = None
+            rt.state.updated_at = utc_now_iso()
+
             # Tear down old browser & pending OAuth state
             if rt.timeout_task:
                 rt.timeout_task.cancel()
                 rt.timeout_task = None
-            if rt.reader_task:
-                rt.reader_task.cancel()
-                rt.reader_task = None
-            await self._kill_process_group(rt.process)
+            old_reader = rt.reader_task
+            rt.reader_task = None
+            if old_reader:
+                old_reader.cancel()
+            old_proc = rt.process
             rt.process = None
+            await self._kill_process_group(old_proc)
+            if old_reader:
+                try:
+                    await asyncio.wait_for(old_reader, timeout=2.0)
+                except (asyncio.CancelledError, asyncio.TimeoutError, Exception):
+                    pass
 
             cpa = self.get_cpa_client()
             if rt.state.oauth_state:
@@ -1004,7 +1037,8 @@ class SessionManager:
             try:
                 proc = await self._spawn_login_worker(launch_payload)
                 rt.process = proc
-                rt.reader_task = asyncio.create_task(self._read_login_worker_events(session_id))
+                gen = rt.generation
+                rt.reader_task = asyncio.create_task(self._read_login_worker_events(session_id, proc, gen))
                 await asyncio.wait_for(rt.ready_event.wait(), timeout=45.0)
                 if rt.state.status == "error":
                     return rt.state
@@ -1056,15 +1090,26 @@ class SessionManager:
         except asyncio.CancelledError:
             return
 
-    async def _read_login_worker_events(self, session_id: str) -> None:
+    async def _read_login_worker_events(
+        self,
+        session_id: str,
+        proc: asyncio.subprocess.Process | None = None,
+        generation: int | None = None,
+    ) -> None:
         rt = self._sessions.get(session_id)
-        if not rt or not rt.process or not rt.process.stdout:
+        if not rt:
+            return
+        target_proc = proc or rt.process
+        target_gen = rt.generation if generation is None else generation
+        if not target_proc or not target_proc.stdout:
             return
         try:
             while True:
-                line_bytes = await rt.process.stdout.readline()
+                line_bytes = await target_proc.stdout.readline()
                 if not line_bytes:
                     break
+                if rt.generation != target_gen or rt.process is not target_proc:
+                    return
                 line = line_bytes.decode("utf-8", errors="replace").strip()
                 if not line:
                     continue
@@ -1093,15 +1138,18 @@ class SessionManager:
         except asyncio.CancelledError:
             return
         finally:
+            # Ignore exits from stale/rotated worker processes
+            if rt.generation != target_gen or rt.process is not target_proc:
+                return
             rt.ready_event.set()
             # If worker died unexpectedly while awaiting login
             if rt.state.status in ("starting", "awaiting_login"):
                 rt.state.status = "error"
                 if not rt.state.error:
                     stderr_tail = ""
-                    if rt.process and rt.process.stderr:
+                    if target_proc and target_proc.stderr:
                         try:
-                            raw_err = await asyncio.wait_for(rt.process.stderr.read(2000), timeout=0.5)
+                            raw_err = await asyncio.wait_for(target_proc.stderr.read(2000), timeout=0.5)
                             stderr_tail = raw_err.decode("utf-8", errors="replace").strip()
                         except Exception:
                             pass
@@ -1203,9 +1251,12 @@ class SessionManager:
                             last_login_at=now,
                         )
                         await self.store.promote_staging(session_id, rec, overwrite=False)
+                    await self.store.record_proxy_binding(rt.state.proxy_id, rec.email or cpa_name)
 
                     # Guarantee CPA credential has exact proxy_url persisted
                     await cpa.patch_credential_proxy(target_name, rt.proxy_url)
+                    await self.store.record_proxy_binding(rt.state.proxy_id, (cred or {}).get("email") or target_name)
+                    await self.health_engine.set_account_auth_status(target_name, "ok", "定向续登完成")
                     rt.state.result_account_key = final_key
                     rt.state.result_cpa_name = target_name
                     rt.state.status = "done"
@@ -1250,6 +1301,7 @@ class SessionManager:
                         last_login_at=now,
                     )
                     await self.store.promote_staging(session_id, rec, overwrite=False)
+                    await self.store.record_proxy_binding(rt.state.proxy_id, rec.email or cpa_name)
                     # Belt-and-suspenders proxy sync + auto-enable websockets on new account
                     cfg = self.store.get_config()
                     patch_fields: dict[str, Any] = {}
@@ -1309,6 +1361,8 @@ class SessionManager:
                 }
             )
             await self.store.save_account(updated)
+            await self.store.record_proxy_binding(rt.state.proxy_id, updated.email or updated.cpa_name)
+            await self.health_engine.set_account_auth_status(updated.cpa_name, "ok", "重新登录完成")
             await cpa.patch_credential_proxy(updated.cpa_name, rt.proxy_url)
             rt.state.result_account_key = updated.account_key
             rt.state.result_cpa_name = updated.cpa_name
@@ -1327,6 +1381,8 @@ class SessionManager:
                 }
             )
             await self.store.promote_staging(session_id, updated, overwrite=True)
+            await self.store.record_proxy_binding(rt.state.proxy_id, updated.email or updated.cpa_name)
+            await self.health_engine.set_account_auth_status(updated.cpa_name, "ok", "重新登录完成")
             await cpa.patch_credential_proxy(updated.cpa_name, rt.proxy_url)
             rt.state.result_account_key = updated.account_key
             rt.state.result_cpa_name = updated.cpa_name
@@ -1348,14 +1404,27 @@ class SessionManager:
         rt = self._sessions.get(session_id)
         if not rt:
             raise SessionError(f"Session {session_id} not found", status_code=404)
+        rt.generation += 1
         if rt.timeout_task:
             rt.timeout_task.cancel()
+            rt.timeout_task = None
+        old_reader = rt.reader_task
+        rt.reader_task = None
+        if old_reader:
+            old_reader.cancel()
         if rt.state.oauth_state and rt.state.status in ("starting", "awaiting_login"):
             try:
                 await self.get_cpa_client().cancel_oauth_session(rt.state.oauth_state)
             except Exception:
                 pass
-        await self._kill_process_group(rt.process)
+        old_proc = rt.process
+        rt.process = None
+        await self._kill_process_group(old_proc)
+        if old_reader:
+            try:
+                await asyncio.wait_for(old_reader, timeout=2.0)
+            except (asyncio.CancelledError, asyncio.TimeoutError, Exception):
+                pass
         await self.store.cleanup_staging(session_id)
         rt.state.status = "cancelled"
         rt.state.updated_at = utc_now_iso()

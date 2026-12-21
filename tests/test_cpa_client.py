@@ -129,6 +129,24 @@ async def test_list_codex_credentials_infers_requires_sign_in_from_error_fields(
 
 
 @pytest.mark.asyncio
+async def test_proxy_api_call_falls_back_to_v0_on_404() -> None:
+    seen_paths: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen_paths.append(request.url.path)
+        if request.url.path == "/v8/management/api-call":
+            return httpx.Response(404)
+        if request.url.path == "/v0/management/api-call":
+            return httpx.Response(200, json={"status_code": 200, "body": "ok"})
+        return httpx.Response(404)
+
+    client = CPAClient("http://127.0.0.1:8317", "k", transport=httpx.MockTransport(handler))
+    res = await client.proxy_api_call(auth_index="idx-1", method="GET", url="https://example.com")
+    assert res["status_code"] == 200
+    assert seen_paths == ["/v8/management/api-call", "/v0/management/api-call"]
+
+
+@pytest.mark.asyncio
 async def test_callback_status_cancel_and_patch_proxy() -> None:
     calls: list[tuple[str, str, dict | None]] = []
 

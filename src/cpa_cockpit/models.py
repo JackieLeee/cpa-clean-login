@@ -210,6 +210,7 @@ class ProxyEntry(BaseModel):
     updated_at: str = Field(default_factory=utc_now_iso)
     last_probe: ProxyProbeResult | None = None
     last_score: ProxyScoreResult | None = None
+    bound_history: list[str] = Field(default_factory=list)
 
     def build_url(self, *, redact: bool = False) -> str:
         return format_proxy_url(
@@ -222,6 +223,7 @@ class ProxyEntry(BaseModel):
         )
 
     def to_public(self, bound_accounts: list[dict[str, Any]] | None = None) -> ProxyPublic:
+        history = list(self.bound_history)
         return ProxyPublic(
             id=self.id,
             label=self.label,
@@ -237,6 +239,8 @@ class ProxyEntry(BaseModel):
             last_probe=self.last_probe,
             last_score=self.last_score,
             bound_accounts=bound_accounts or [],
+            bound_history=history,
+            bound_history_count=len(history),
         )
 
 
@@ -257,6 +261,8 @@ class ProxyPublic(BaseModel):
     last_probe: ProxyProbeResult | None = None
     last_score: ProxyScoreResult | None = None
     bound_accounts: list[dict[str, Any]] = Field(default_factory=list)
+    bound_history: list[str] = Field(default_factory=list)
+    bound_history_count: int = 0
 
 
 class ProxyCreateRequest(BaseModel):
@@ -367,6 +373,7 @@ class LoginStartRequest(BaseModel):
     cpa_name: str | None = None
     os_family: OsFamily | None = None
     force_shared_proxy: bool = False
+    replace_active: bool = False
 
 
 class LoginSessionState(BaseModel):
@@ -680,6 +687,9 @@ class AccountHealthRecord(BaseModel):
     candy_status: Literal["pass", "degraded", "inconclusive"] | None = None
     candy_message: str | None = None
     candy_checked_at: str | None = None
+    auth_status: Literal["ok", "requires_sign_in", "error", "unknown"] | None = None
+    auth_message: str | None = None
+    auth_checked_at: str | None = None
     health_verdict: HealthVerdict = "unknown"
     last_transition_at: str | None = None
 

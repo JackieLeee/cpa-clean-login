@@ -498,9 +498,18 @@ class CPAClient:
         if data is not None:
             body["data"] = data
         async with self._client() as client:
-            resp = await client.post("/v8/management/api-call", json=body)
+            primary_path = getattr(self, "_api_call_path", "/v8/management/api-call")
+            resp = await client.post(primary_path, json=body)
+            if resp.status_code == 404 and primary_path == "/v8/management/api-call":
+                # Some CLIProxyAPI v8.1.x builds only expose /v0/management/api-call
+                fallback_path = "/v0/management/api-call"
+                fb_resp = await client.post(fallback_path, json=body)
+                if fb_resp.status_code != 404:
+                    self._api_call_path = fallback_path
+                    resp = fb_resp
             if resp.status_code >= 400:
-                raise CPAClientError(_extract_error_message(resp), status_code=resp.status_code)
+                msg = _extract_error_message(resp)
+                raise CPAClientError(f"{msg} ({primary_path})", status_code=resp.status_code)
             return resp.json() if resp.content else {}
 
     async def get_candy_eval_state(self) -> dict[str, Any]:

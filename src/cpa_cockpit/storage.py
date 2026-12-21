@@ -162,6 +162,66 @@ class StateStore:
             atomic_write_json(self.proxies_path, payload)
             return entry
 
+    async def record_proxy_binding(self, proxy_id: str, identifier: str) -> None:
+        """Record a distinct account identifier that has been bound to proxy_id."""
+        clean = (identifier or "").strip()
+        if not proxy_id or not clean:
+            return
+        async with self._lock:
+            proxies = self.list_proxies()
+            changed = False
+            for idx, existing in enumerate(proxies):
+                if existing.id != proxy_id:
+                    continue
+                lower_set = {item.lower() for item in existing.bound_history}
+                if clean.lower() not in lower_set:
+                    proxies[idx] = existing.model_copy(
+                        update={"bound_history": [*existing.bound_history, clean]}
+                    )
+                    changed = True
+                break
+            if changed:
+                atomic_write_json(
+                    self.proxies_path,
+                    {
+                        "schema_version": 1,
+                        "updated_at": utc_now_iso(),
+                        "proxies": [p.model_dump(mode="json") for p in proxies],
+                    },
+                )
+
+    async def sync_proxy_binding_history(self, occupancy: dict[str, list[dict[str, Any]]]) -> list[ProxyEntry]:
+        """Seed/update bound_history from currently occupied accounts and persist only if changed."""
+        async with self._lock:
+            proxies = self.list_proxies()
+            changed = False
+            for idx, existing in enumerate(proxies):
+                occ = occupancy.get(existing.id) or []
+                if not occ:
+                    continue
+                history = list(existing.bound_history)
+                lower_set = {item.lower() for item in history}
+                added = False
+                for item in occ:
+                    ident = str(item.get("email") or item.get("cpa_name") or "").strip()
+                    if ident and ident.lower() not in lower_set:
+                        history.append(ident)
+                        lower_set.add(ident.lower())
+                        added = True
+                if added:
+                    proxies[idx] = existing.model_copy(update={"bound_history": history})
+                    changed = True
+            if changed:
+                atomic_write_json(
+                    self.proxies_path,
+                    {
+                        "schema_version": 1,
+                        "updated_at": utc_now_iso(),
+                        "proxies": [p.model_dump(mode="json") for p in proxies],
+                    },
+                )
+            return proxies
+
     async def delete_proxy(self, proxy_id: str) -> bool:
         async with self._lock:
             proxies = self.list_proxies()

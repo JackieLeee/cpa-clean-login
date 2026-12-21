@@ -57,6 +57,7 @@ from .proxies import (
     import_clash_yaml,
     import_local_clash_file,
     import_port_range,
+    measure_proxy_latency,
     probe_proxies_batch,
     update_proxy_entry,
 )
@@ -195,9 +196,20 @@ def create_app(
         except Exception:
             pass
         occ = compute_proxy_occupancy(proxies, accounts, cpa_creds)
+        proxies = await state_store.sync_proxy_binding_history(occ)
         return {
             "proxies": [p.to_public(bound_accounts=occ.get(p.id, [])).model_dump(mode="json") for p in proxies]
         }
+
+    @app.get("/api/proxies/{proxy_id}/latency", dependencies=[Depends(require_admin)])
+    async def api_proxy_latency(proxy_id: str) -> dict[str, Any]:
+        proxy = state_store.get_proxy(proxy_id)
+        if not proxy:
+            raise HTTPException(status_code=404, detail="Proxy not found")
+        cfg = state_store.get_config()
+        target = cfg.openai_probe_url or cfg.probe_url or "https://auth.openai.com/"
+        res = await measure_proxy_latency(proxy, target_url=target, timeout=6.0)
+        return {"proxy_id": proxy_id, "label": proxy.label, **res}
 
     @app.post("/api/proxies", dependencies=[Depends(require_admin)])
     async def create_proxy(body: ProxyCreateRequest) -> dict[str, Any]:
@@ -485,6 +497,13 @@ def create_app(
 
     # ---- Login Sessions ----
 
+    @app.post("/api/accounts/check-auth", dependencies=[Depends(require_admin)])
+    async def api_accounts_check_auth(body: dict[str, Any] | None = None) -> dict[str, Any]:
+        names = None
+        if isinstance(body, dict) and isinstance(body.get("cpa_names"), list):
+            names = [str(n) for n in body["cpa_names"] if n]
+        return await manager.health_engine.check_auth_batch(cpa_names=names)
+
     @app.post("/api/login/start", dependencies=[Depends(require_admin)])
     async def api_login_start(body: LoginStartRequest) -> dict[str, Any]:
         session = await manager.start_login(
@@ -493,6 +512,7 @@ def create_app(
             cpa_name=body.cpa_name,
             os_family=body.os_family,
             force_shared_proxy=body.force_shared_proxy,
+            replace_active=body.replace_active,
         )
         return {"session": session.model_dump(mode="json")}
 

@@ -66,6 +66,7 @@
           <div class="btn-row">
             <button id="pruneMissingBtn" class="btn btn-danger hidden" type="button">清理已移除 (0)</button>
             <button id="openVaultModalBtn" class="btn btn-secondary" type="button">账号凭据库</button>
+            <button id="checkAuthBtn" class="btn btn-secondary" type="button" title="主动调用 wham/usage 检测真实登录态（识别已失效需续登账号）">测登录态</button>
             <button id="refreshAccountsBtn" class="btn btn-secondary" type="button">刷新状态</button>
             <button id="openNewLoginBtn" class="btn btn-primary" type="button">+ 新增干净登录</button>
           </div>
@@ -361,6 +362,7 @@
               <option value="latency_asc">延迟 ↑</option>
               <option value="score_desc">纯净度 ↓</option>
               <option value="free_first">空闲优先</option>
+              <option value="history_desc">历史绑定 ↓</option>
             </select>
           </div>
         </div>
@@ -416,6 +418,7 @@
               <div class="workspace-bar">
                 <div class="workspace-meta">
                   <span id="wsStatusBadge" class="pill pill-info">启动中</span>
+                  <span id="wsLatencyPill" class="pill pill-muted pill-xs hidden" title="当前出口节点实时延迟">--ms</span>
                   <span id="wsSessionMeta" class="muted"></span>
                   <div id="wsPageTabs" class="btn-row"></div>
                 </div>

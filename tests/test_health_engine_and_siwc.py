@@ -566,3 +566,27 @@ def test_siwc_bind_isolated_flow_and_health_endpoints(
         )
         assert he_on.status_code == 200
         assert he_on.json()["next_run_at"] is not None
+
+
+def test_classify_auth_probe_and_proxy_history(tmp_store: StateStore) -> None:
+    import asyncio
+    from cpa_cockpit.audio_probe import classify_auth_probe_response
+    from cpa_cockpit.models import ProxyEntry
+
+    assert classify_auth_probe_response(401, "")[0] == "requires_sign_in"
+    assert classify_auth_probe_response(403, "refresh_token_reused")[0] == "requires_sign_in"
+    assert classify_auth_probe_response(200, '{"plan_type":"plus"}')[0] == "ok"
+    assert classify_auth_probe_response(500, "upstream error")[0] == "error"
+
+    async def _run() -> None:
+        px = ProxyEntry(id="px_hist", label="hk-1", protocol="http", host="127.0.0.1", port=10099)
+        await tmp_store.upsert_proxy(px)
+        await tmp_store.record_proxy_binding("px_hist", "a@example.com")
+        await tmp_store.record_proxy_binding("px_hist", "A@EXAMPLE.COM")
+        await tmp_store.record_proxy_binding("px_hist", "b@example.com")
+        loaded = tmp_store.get_proxy("px_hist")
+        assert loaded is not None
+        assert loaded.bound_history == ["a@example.com", "b@example.com"]
+        assert loaded.to_public().bound_history_count == 2
+
+    asyncio.run(_run())
