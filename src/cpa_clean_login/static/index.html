@@ -63,6 +63,8 @@
             <p class="muted">每个账号绑定固定 Camoucat 指纹、持久 Profile 与专属 Clash 出口端口，三腿自动同步。</p>
           </div>
           <div class="btn-row">
+            <button id="pruneMissingBtn" class="btn btn-danger hidden" type="button">清理已移除 (0)</button>
+            <button id="openVaultModalBtn" class="btn btn-secondary" type="button">账号凭据库</button>
             <button id="refreshAccountsBtn" class="btn btn-secondary" type="button">刷新状态</button>
             <button id="openNewLoginBtn" class="btn btn-primary" type="button">+ 新增干净登录</button>
           </div>
@@ -125,10 +127,19 @@
           <div class="btn-row">
             <button id="discoverClashBtn" class="btn btn-primary" type="button">一键识别本机 Clash</button>
             <button id="probeAllBtn" class="btn btn-secondary" type="button">全量测活</button>
+            <button id="scoreBatchBtn" class="btn btn-secondary" type="button">批量测纯净度</button>
             <button id="openRangeImportBtn" class="btn btn-secondary" type="button">批量导入端口段</button>
             <button id="openYamlImportBtn" class="btn btn-secondary" type="button">导入 Clash YAML</button>
             <button id="openAddProxyBtn" class="btn btn-secondary" type="button">+ 手动添加</button>
           </div>
+        </div>
+
+        <div id="proxyBatchScoreBar" class="alert alert-info hidden">
+          <div class="btn-row">
+            <span class="spinner-sm"></span>
+            <span id="proxyBatchScoreText">批量纯净度评分进行中…</span>
+          </div>
+          <button id="stopBatchScoreBtn" class="btn btn-danger btn-sm" type="button">停止批量测分</button>
         </div>
 
         <div class="table-wrap">
@@ -172,6 +183,7 @@
                     <button id="wsZoomInBtn" class="btn btn-secondary btn-sm" type="button">+</button>
                   </div>
                   <button id="wsFullscreenBtn" class="btn btn-secondary btn-sm" type="button">全屏</button>
+                  <button id="wsRotateFpBtn" class="btn btn-secondary btn-sm" type="button" title="过不了 Cloudflare 验证时，立刻生成新指纹并重启浏览器">换指纹重开</button>
                   <button id="wsReconnectBtn" class="btn btn-secondary btn-sm" type="button">重连</button>
                   <button id="wsCancelBtn" class="btn btn-danger btn-sm" type="button">取消并关闭</button>
                 </div>
@@ -200,13 +212,51 @@
           <aside class="workspace-sidebar">
             <div class="assistant-card">
               <div class="assistant-card-head">
+                <strong>账号凭据速填</strong>
+                <button id="wsOpenVaultBtn" class="btn btn-ghost btn-sm" type="button">管理</button>
+              </div>
+              <div class="assistant-stack">
+                <select id="wsVaultSelect">
+                  <option value="">选择已保存账号凭据…</option>
+                </select>
+                <div class="inline-pair">
+                  <input id="wsVaultRawInput" type="text" autocomplete="off" spellcheck="false" placeholder="粘贴 账号----密码----2FA----取码链接">
+                  <button id="wsVaultParseBtn" class="btn btn-secondary btn-sm" style="flex-shrink:0;" type="button">解析</button>
+                </div>
+                <label class="inline-check">
+                  <input id="wsVaultAutoSave" type="checkbox" checked>
+                  <span>解析时同步保存到凭据库</span>
+                </label>
+                <div id="wsVaultLoadedBox" class="vault-loaded hidden">
+                  <div class="vault-email" id="wsVaultEmailDisplay"></div>
+                  <div class="btn-row">
+                    <button id="wsFillEmailBtn" class="btn btn-secondary btn-sm" style="flex:1;" type="button" disabled>填邮箱</button>
+                    <button id="wsFillPassBtn" class="btn btn-secondary btn-sm" style="flex:1;" type="button" disabled>填密码</button>
+                    <button id="wsSyncTotpBtn" class="btn btn-secondary btn-sm" style="flex:1;" type="button" disabled>同步2FA</button>
+                  </div>
+                  <div class="btn-row">
+                    <button id="wsFetchEmailCodeBtn" class="btn btn-primary btn-sm btn-inline" style="flex:1;justify-content:center;" type="button" disabled>提取邮箱验证码</button>
+                  </div>
+                  <div id="wsEmailCodeBox" class="email-code-box hidden">
+                    <span id="wsEmailCodeDisplay" class="email-code-val">------</span>
+                    <div class="btn-row">
+                      <button id="wsEmailCodeFillBtn" class="btn btn-primary btn-sm" type="button" disabled>填入</button>
+                      <button id="wsEmailCodeCopyBtn" class="btn btn-secondary btn-sm" type="button" disabled>复制</button>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <div class="assistant-card">
+              <div class="assistant-card-head">
                 <strong>快捷文本注入</strong>
                 <span class="muted" style="font-size:12px;">直达远程光标</span>
               </div>
               <form id="wsPasteForm" class="assistant-stack">
                 <input id="wsPasteInput" type="text" placeholder="输入邮箱 / 密码 / 邮箱验证码…">
                 <label class="inline-check">
-                  <input id="wsPasteEnter" type="checkbox">
+                  <input id="wsPasteEnter" type="checkbox" checked>
                   <span>注入后自动回车 (Enter)</span>
                 </label>
                 <button id="wsPasteBtn" type="submit" class="btn btn-secondary full-width" disabled>发送到浏览器</button>
@@ -282,8 +332,8 @@
             <label>
               <span>默认模拟系统指纹</span>
               <select id="cfgDefaultOs">
+                <option value="macos">macOS（推荐）</option>
                 <option value="windows">Windows</option>
-                <option value="macos">macOS</option>
               </select>
             </label>
             <label>
@@ -301,6 +351,28 @@
             <label>
               <span>指纹自检站点</span>
               <input id="cfgIdentityUrl" type="url">
+            </label>
+          </div>
+          <div class="settings-toggles">
+            <label class="inline-check">
+              <input id="cfgAutoIdentityCheck" type="checkbox" checked>
+              <span>新增干净登录后自动执行指纹自检</span>
+            </label>
+            <label class="inline-check">
+              <input id="cfgEnableWsOnNew" type="checkbox" checked>
+              <span>新增账号时统一开启 <code>"websockets": true</code></span>
+            </label>
+            <label class="inline-check">
+              <input id="cfgAutoProbe" type="checkbox" checked>
+              <span>代理池新增或导入后自动测活</span>
+            </label>
+            <label class="inline-check">
+              <input id="cfgPrewarmWorker" type="checkbox" checked>
+              <span>后台预热隔离显示与浏览器内核（加快启动速度）</span>
+            </label>
+            <label class="inline-check">
+              <input id="cfgAutoPrune" type="checkbox">
+              <span>自动清理 CPA 中已移除的本地隔离记录（慎用）</span>
             </label>
           </div>
           <div class="form-footer">

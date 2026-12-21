@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any
 
 from .config import apply_env_overrides, resolve_data_dir
-from .models import AccountRecord, AppConfig, PriorityGuardState, ProxyEntry, utc_now_iso
+from .models import AccountRecord, AppConfig, PriorityGuardState, ProxyEntry, SavedAccountCredential, utc_now_iso
 
 
 def ensure_dir(path: Path, mode: int = 0o700) -> Path:
@@ -70,6 +70,7 @@ class StateStore:
         self.config_path = self.data_dir / "config.json"
         self.proxies_path = self.data_dir / "proxies.json"
         self.priority_guard_path = self.data_dir / "priority_guard.json"
+        self.vault_path = self.data_dir / "account_vault.json"
         self._lock = asyncio.Lock()
         self._admin_token_generated_on_boot: str | None = None
         self._bootstrap_config()
@@ -292,3 +293,67 @@ class StateStore:
         async with self._lock:
             atomic_write_json(self.priority_guard_path, state.model_dump(mode="json"))
             return state
+
+    # ---- Account Credential Vault ----
+
+    def list_vault_entries(self) -> list[SavedAccountCredential]:
+        raw = read_json_if_exists(self.vault_path)
+        if not raw or not isinstance(raw, dict):
+            return []
+        items = raw.get("entries") or {}
+        if not isinstance(items, dict):
+            return []
+        result = [SavedAccountCredential.model_validate(v) for v in items.values()]
+        result.sort(key=lambda e: e.email.lower())
+        return result
+
+    def get_vault_entry(self, email: str) -> SavedAccountCredential | None:
+        key = (email or "").strip().lower()
+        if not key:
+            return None
+        raw = read_json_if_exists(self.vault_path)
+        if not raw or not isinstance(raw, dict):
+            return None
+        items = raw.get("entries") or {}
+        data = items.get(key)
+        return SavedAccountCredential.model_validate(data) if data else None
+
+    async def upsert_vault_entries(self, entries: list[SavedAccountCredential]) -> list[SavedAccountCredential]:
+        async with self._lock:
+            raw = read_json_if_exists(self.vault_path)
+            items: dict[str, Any] = {}
+            if isinstance(raw, dict) and isinstance(raw.get("entries"), dict):
+                items = dict(raw["entries"])
+            saved: list[SavedAccountCredential] = []
+            for entry in entries:
+                key = entry.email.strip().lower()
+                if not key:
+                    continue
+                norm = entry.model_copy(update={"email": entry.email.strip(), "updated_at": utc_now_iso()})
+                items[key] = norm.model_dump(mode="json")
+                saved.append(norm)
+            atomic_write_json(
+                self.vault_path,
+                {"schema_version": 1, "updated_at": utc_now_iso(), "entries": items},
+                mode=0o600,
+            )
+            return saved
+
+    async def delete_vault_entry(self, email: str) -> bool:
+        key = (email or "").strip().lower()
+        if not key:
+            return False
+        async with self._lock:
+            raw = read_json_if_exists(self.vault_path)
+            if not isinstance(raw, dict) or not isinstance(raw.get("entries"), dict):
+                return False
+            items = dict(raw["entries"])
+            if key not in items:
+                return False
+            del items[key]
+            atomic_write_json(
+                self.vault_path,
+                {"schema_version": 1, "updated_at": utc_now_iso(), "entries": items},
+                mode=0o600,
+            )
+            return True

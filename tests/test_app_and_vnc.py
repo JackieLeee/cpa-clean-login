@@ -36,6 +36,7 @@ class FakeCPAServer:
         ]
         self.patched_calls: list[dict[str, Any]] = []
         self.oauth_sessions: dict[str, dict[str, Any]] = {}
+        self._oauth_seq: int = 0
         self.log_lines: list[str] = []
         self.logs_disabled: bool = False
 
@@ -57,7 +58,7 @@ class FakeCPAServer:
                 self.patched_calls.append(body)
                 for c in self.credentials:
                     if c["name"] == body["name"]:
-                        for k in ("proxy_url", "priority", "weight"):
+                        for k in ("proxy_url", "priority", "weight", "websockets"):
                             if k in body:
                                 c[k] = body[k]
                 return httpx.Response(200, json={"status": "ok"})
@@ -75,7 +76,8 @@ class FakeCPAServer:
             if path == "/v8/management/oauth/auth-url" and request.method == "POST":
                 assert "proxy_url" not in request.url.params
                 body = json.loads(request.content.decode("utf-8"))
-                state = f"st-{len(self.oauth_sessions) + 1}"
+                self._oauth_seq += 1
+                state = f"st-{self._oauth_seq}"
                 self.oauth_sessions[state] = {
                     "proxy_url": body["proxy_url"],
                     "target_name": body.get("name"),
@@ -133,6 +135,7 @@ def test_admin_auth_and_proxy_cpa_sync_flow(
         cpa_client_factory=lambda base_url, key: CPAClient(base_url, key, transport=fake_cpa.transport()),
         identity_generator=identity_generator,
         worker_command=[python_exe, str(fake_worker_script)],
+        auto_probe_enabled=False,
     )
     app = create_app(store=tmp_store, session_manager=manager)
 
@@ -231,18 +234,32 @@ def test_admin_auth_and_proxy_cpa_sync_flow(
         assert cb_res.status_code == 200
         final_sess = cb_res.json()["session"]
         assert final_sess["status"] == "done"
+        assert final_sess["os_family"] == "macos"
         assert final_sess["result_cpa_name"] == "codex-newuser@example.com.json"
+        assert final_sess["auto_check_job_id"]
         new_key = final_sess["result_account_key"]
         assert tmp_store.get_identity(new_key) is not None
         assert tmp_store.profile_dir(new_key).exists()
+        # New account automatically enables websockets: true on CPA
+        new_cpa_cred = next(c for c in fake_cpa.credentials if c["name"] == "codex-newuser@example.com.json")
+        assert new_cpa_cred.get("websockets") is True
+
+        import time
+
+        # Wait for the automatically triggered identity check to finish before launching score job
+        for _ in range(40):
+            auto_st = client.get(f"/api/jobs/{final_sess['auto_check_job_id']}", headers=_headers()).json()["job"]
+            if auto_st["status"] != "running":
+                break
+            time.sleep(0.05)
+        assert auto_st["status"] == "done"
+        assert auto_st["result"]["status"] == "pass"
 
         # 7. Background score and identity check jobs are serialized and complete via mock worker
         score_job = client.post(f"/api/proxies/{px1_id}/score", headers=_headers()).json()["job"]
         # Concurrent background check while score is running is rejected with 409
         busy_resp = client.post(f"/api/accounts/{new_key}/identity-check", headers=_headers())
         assert busy_resp.status_code == 409
-
-        import time
 
         for _ in range(40):
             s_st = client.get(f"/api/jobs/{score_job['job_id']}", headers=_headers()).json()["job"]
@@ -319,6 +336,12 @@ def test_novnc_static_assets_and_index_served(tmp_store: StateStore) -> None:
         idx_resp = client.get("/")
         assert idx_resp.status_code == 200
         assert "/favicon.svg" in idx_resp.text
+        assert 'id="wsPasteEnter" type="checkbox" checked' in idx_resp.text
+        assert 'id="wsRotateFpBtn"' in idx_resp.text
+        assert 'id="scoreBatchBtn"' in idx_resp.text
+        assert 'id="pruneMissingBtn"' in idx_resp.text
+        assert 'id="wsVaultSelect"' in idx_resp.text
+        assert "macOS（推荐）" in idx_resp.text
         assert client.head("/").status_code == 200
 
         fav_resp = client.get("/favicon.svg")

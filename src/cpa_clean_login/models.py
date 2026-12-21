@@ -101,7 +101,7 @@ class AppConfig(BaseModel):
     listen_port: int = 8320
     display_width: int = 1280
     display_height: int = 820
-    default_os: OsFamily = "windows"
+    default_os: OsFamily = "macos"
     score_url: str = "https://ip.net.coffee/claude/"
     identity_check_url: str = "https://who.1ms.dog"
     score_timeout_sec: int = 90
@@ -109,6 +109,11 @@ class AppConfig(BaseModel):
     login_timeout_sec: int = 600
     probe_url: str = "https://ipwho.is/"
     openai_probe_url: str = "https://auth.openai.com/"
+    auto_prune_missing_accounts: bool = False
+    auto_identity_check_on_new: bool = True
+    auto_probe_on_add: bool = True
+    enable_websockets_on_new: bool = True
+    prewarm_browser_worker: bool = True
 
     @field_validator("cpa_base_url")
     @classmethod
@@ -134,6 +139,11 @@ class SettingsPublic(BaseModel):
     login_timeout_sec: int
     probe_url: str
     openai_probe_url: str
+    auto_prune_missing_accounts: bool = False
+    auto_identity_check_on_new: bool = True
+    auto_probe_on_add: bool = True
+    enable_websockets_on_new: bool = True
+    prewarm_browser_worker: bool = True
 
 
 class SettingsUpdateRequest(BaseModel):
@@ -151,6 +161,11 @@ class SettingsUpdateRequest(BaseModel):
     login_timeout_sec: int | None = Field(default=None, ge=60, le=1800)
     probe_url: str | None = None
     openai_probe_url: str | None = None
+    auto_prune_missing_accounts: bool | None = None
+    auto_identity_check_on_new: bool | None = None
+    auto_probe_on_add: bool | None = None
+    enable_websockets_on_new: bool | None = None
+    prewarm_browser_worker: bool | None = None
 
 
 class ProxyProbeResult(BaseModel):
@@ -271,16 +286,24 @@ class ProxyRangeImportRequest(BaseModel):
     username: str | None = None
     password: str | None = None
     label_prefix: str = "clash"
+    overwrite_labels: bool = False
 
 
 class ClashYamlImportRequest(BaseModel):
     yaml_text: str
     default_host: str = "127.0.0.1"
+    overwrite_labels: bool = False
 
 
 class LocalClashImportRequest(BaseModel):
     path: str | None = None
     default_host: str = "127.0.0.1"
+    overwrite_labels: bool = False
+
+
+class ProxyScoreBatchRequest(BaseModel):
+    proxy_ids: list[str] | None = None
+    only_unscored: bool = False
 
 
 class IdentityCheckResult(BaseModel):
@@ -306,7 +329,7 @@ class AccountRecord(BaseModel):
     email: str | None = None
     account_id: str | None = None
     proxy_id: str | None = None
-    os_family: OsFamily = "windows"
+    os_family: OsFamily = "macos"
     created_at: str = Field(default_factory=utc_now_iso)
     updated_at: str = Field(default_factory=utc_now_iso)
     last_login_at: str | None = None
@@ -355,6 +378,9 @@ class LoginSessionState(BaseModel):
     target_cpa_name: str | None = None
     oauth_state: str | None = None
     vnc_ws_token: str | None = None
+    os_family: OsFamily | None = None
+    identity_summary: dict[str, Any] | None = None
+    auto_check_job_id: str | None = None
     pages: list[dict[str, Any]] = Field(default_factory=list)
     error: str | None = None
     result_account_key: str | None = None
@@ -385,11 +411,16 @@ class LoginConflictResolveRequest(BaseModel):
     resolution: Literal["keep_existing", "replace_profile"]
 
 
+class LoginRotateFingerprintRequest(BaseModel):
+    os_family: OsFamily | None = None
+
+
 class BackgroundJobState(BaseModel):
     job_id: str
-    kind: Literal["score", "identity_check"]
+    kind: Literal["score", "score_batch", "identity_check"]
     target_id: str
-    status: Literal["running", "done", "error"]
+    status: Literal["running", "done", "error", "cancelled"]
+    progress: dict[str, Any] | None = None
     result: dict[str, Any] | None = None
     error: str | None = None
     created_at: str = Field(default_factory=utc_now_iso)
@@ -513,3 +544,35 @@ class PriorityGuardResetRequest(BaseModel):
     """Reset 529 counters and restore tier-0 routing for one or all credentials."""
 
     cpa_name: str | None = None
+
+
+class SavedAccountCredential(BaseModel):
+    """Stored login credentials mapped 1:1 to an account email (persisted with 0600 perms)."""
+
+    email: str
+    password: str = ""
+    totp_secret: str = ""
+    email_code_url: str = ""
+    note: str = ""
+    updated_at: str = Field(default_factory=utc_now_iso)
+
+
+class VaultParseRequest(BaseModel):
+    text: str = Field(min_length=1, max_length=65536)
+
+
+class VaultImportRequest(BaseModel):
+    text: str = Field(min_length=1, max_length=65536)
+
+
+class VaultUpsertRequest(BaseModel):
+    email: str = Field(min_length=3, max_length=320)
+    password: str = ""
+    totp_secret: str = ""
+    email_code_url: str = ""
+    note: str = ""
+
+
+class EmailCodeFetchRequest(BaseModel):
+    url: str = Field(min_length=8, max_length=4096)
+    proxy_id: str | None = None

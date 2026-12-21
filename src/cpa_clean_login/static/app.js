@@ -7,6 +7,9 @@ const state = {
   token: localStorage.getItem(TOKEN_STORAGE_KEY) || '',
   accounts: [],
   proxies: [],
+  vaultList: [],
+  activeVault: null,
+  lastEmailCode: '',
   settings: null,
   priorityGuard: null,
   activeSession: null,
@@ -15,14 +18,19 @@ const state = {
   zoomMode: 'fit',
   zoomPct: 100,
   connectedSessionId: null,
+  connectedVncToken: null,
+  watchedAutoJobs: new Set(),
   pollTimer: null,
   busy: {
     probeAll: false,
     probingIds: new Set(),
     scoringProxyId: null,
+    batchScoreJob: null,
     checkingAccountKey: null,
     testingCpa: false,
     pollingGuard: false,
+    rotatingWorkspaceFp: false,
+    fetchingEmailCode: false,
   },
   totp: {
     code: '',
@@ -152,6 +160,13 @@ async function loadAccounts() {
     banner.classList.add('hidden');
   }
 
+  const missingCount = stats.missing_in_cpa ?? state.accounts.filter((a) => a.missing_in_cpa).length;
+  const pruneBtn = $('pruneMissingBtn');
+  if (pruneBtn) {
+    pruneBtn.classList.toggle('hidden', missingCount <= 0);
+    pruneBtn.textContent = `清理已移除 (${missingCount})`;
+  }
+
   renderPriorityGuard();
   renderAccounts();
 }
@@ -262,7 +277,7 @@ function renderAccounts() {
       return `
         <tr>
           <td>
-            <div><strong>${escapeHtml(a.email || a.cpa_name)}</strong></div>
+            <div><strong>${escapeHtml(a.email || a.cpa_name)}</strong> ${a.has_vault ? '<span class="pill pill-info" title="凭据库已保存账号密码/2FA">已存凭据</span>' : ''} ${a.cpa_websockets === true ? '<span class="pill pill-ok" title="CPA 已开启 websockets: true">WS</span>' : ''}</div>
             <div class="muted" style="font-size:12px;">${escapeHtml(a.cpa_name)} ${a.plan_type ? `· ${escapeHtml(a.plan_type)}` : ''}</div>
           </td>
           <td>${cpaBadge}</td>
@@ -271,15 +286,19 @@ function renderAccounts() {
           <td>${fpHtml}</td>
           <td>
             <div class="btn-row">
-              <button class="btn btn-primary btn-sm" data-act="relogin" data-name="${escapeHtml(a.cpa_name)}">定向续登</button>
-              <button class="btn btn-secondary btn-sm" data-act="bind" data-name="${escapeHtml(a.cpa_name)}">${a.proxy_drift ? '同步/改绑代理' : '绑定代理'}</button>
-              <button class="btn btn-secondary btn-sm" data-act="routing" data-name="${escapeHtml(a.cpa_name)}">调权</button>
-              ${a.isolated ? `
-                <button class="btn btn-secondary btn-sm btn-inline" data-act="idcheck" data-key="${escapeHtml(a.account_key)}" ${state.busy.checkingAccountKey || state.busy.scoringProxyId ? 'disabled' : ''}>
-                  ${isChecking ? '<span class="spinner-sm"></span>自检中…' : '指纹自检'}
-                </button>
-                <button class="btn btn-danger btn-sm" data-act="rotate" data-key="${escapeHtml(a.account_key)}" ${isChecking ? 'disabled' : ''}>换指纹</button>
-              ` : ''}
+              ${a.missing_in_cpa && a.account_key ? `
+                <button class="btn btn-danger btn-sm" data-act="delete_local" data-key="${escapeHtml(a.account_key)}" data-name="${escapeHtml(a.cpa_name)}">删除本地记录</button>
+              ` : `
+                <button class="btn btn-primary btn-sm" data-act="relogin" data-name="${escapeHtml(a.cpa_name)}">定向续登</button>
+                <button class="btn btn-secondary btn-sm" data-act="bind" data-name="${escapeHtml(a.cpa_name)}">${a.proxy_drift ? '同步/改绑代理' : '绑定代理'}</button>
+                <button class="btn btn-secondary btn-sm" data-act="routing" data-name="${escapeHtml(a.cpa_name)}">调权</button>
+                ${a.isolated ? `
+                  <button class="btn btn-secondary btn-sm btn-inline" data-act="idcheck" data-key="${escapeHtml(a.account_key)}" ${state.busy.checkingAccountKey || state.busy.scoringProxyId || state.busy.batchScoreJob ? 'disabled' : ''}>
+                    ${isChecking ? '<span class="spinner-sm"></span>自检中…' : '指纹自检'}
+                  </button>
+                  <button class="btn btn-danger btn-sm" data-act="rotate" data-key="${escapeHtml(a.account_key)}" ${isChecking ? 'disabled' : ''}>换指纹</button>
+                ` : ''}
+              `}
             </div>
           </td>
         </tr>`;
@@ -295,10 +314,22 @@ async function handleAccountAction(act, cpaName, accountKey) {
   if (act === 'relogin') {
     const acct = state.accounts.find((a) => a.cpa_name === cpaName);
     if (!acct) return;
+    if (acct.has_vault && acct.email) {
+      loadVaultEntryIntoWorkspace(acct.email).catch(() => {});
+    }
     if (acct.proxy_id) {
       await startLoginFlow({ mode: 'relogin', cpa_name: cpaName, proxy_id: acct.proxy_id });
     } else {
       openBindOrLoginModal('relogin', acct);
+    }
+  } else if (act === 'delete_local') {
+    if (!confirm(`确认删除已从 CPA 移除的本地隔离记录 ${cpaName}（包含旧指纹和 Profile）？`)) return;
+    try {
+      await api(`/api/accounts/${encodeURIComponent(accountKey)}`, { method: 'DELETE' });
+      showToast(`已删除本地记录 ${cpaName}`);
+      await Promise.all([loadAccounts(), loadProxies()]);
+    } catch (err) {
+      showToast(err.message, true);
     }
   } else if (act === 'bind') {
     const acct = state.accounts.find((a) => a.cpa_name === cpaName);
@@ -571,6 +602,7 @@ function openBindModal(acct) {
 function openBindOrLoginModal(mode, acct = null) {
   const title = mode === 'relogin' ? `定向续登 — ${acct.cpa_name}` : '新增 Codex 干净登录';
   const defaultProxy = acct?.proxy_id || (state.proxies.find((p) => (p.bound_accounts || []).length === 0)?.id || '');
+  const defaultOs = acct?.identity?.os || state.settings?.default_os || 'macos';
   const emptyProxyBanner = !state.proxies.length
     ? `<div class="alert alert-warn" style="margin-bottom:4px;">
         <span>尚未导入 Clash 代理端口，请先一键识别本机 Clash 配置或导入端口段。</span>
@@ -586,8 +618,8 @@ function openBindOrLoginModal(mode, acct = null) {
       </label>
       <label><span>模拟浏览器系统指纹</span>
         <select id="loginOsSelect">
-          <option value="windows">Windows（推荐）</option>
-          <option value="macos">macOS</option>
+          <option value="macos" ${defaultOs === 'macos' ? 'selected' : ''}>macOS（推荐）</option>
+          <option value="windows" ${defaultOs === 'windows' ? 'selected' : ''}>Windows</option>
         </select>
       </label>
       <label style="display:flex;align-items:center;gap:8px;">
@@ -645,12 +677,27 @@ function renderProxies() {
     return;
   }
 
-  const anyBgBusy = Boolean(state.busy.scoringProxyId || state.busy.checkingAccountKey);
+  const anyBgBusy = Boolean(state.busy.scoringProxyId || state.busy.batchScoreJob || state.busy.checkingAccountKey);
+  const batchBar = $('proxyBatchScoreBar');
+  if (batchBar) {
+    const bj = state.busy.batchScoreJob;
+    if (bj && bj.status === 'running') {
+      const pr = bj.progress || {};
+      batchBar.classList.remove('hidden');
+      $('proxyBatchScoreText').textContent =
+        `批量测纯净度中：已完成 ${pr.completed ?? 0} / ${pr.total ?? 0}（成功 ${pr.succeeded ?? 0}，失败 ${pr.failed ?? 0}）` +
+        (pr.current_label ? ` · 当前：${pr.current_label}` : '');
+    } else {
+      batchBar.classList.add('hidden');
+    }
+  }
 
   tbody.innerHTML = state.proxies
     .map((p) => {
       const isProbing = state.busy.probeAll || state.busy.probingIds.has(p.id);
-      const isScoring = state.busy.scoringProxyId === p.id;
+      const isScoring =
+        state.busy.scoringProxyId === p.id ||
+        Boolean(state.busy.batchScoreJob?.progress?.current_proxy_id === p.id);
       const probe = p.last_probe;
       const probeHtml = isProbing
         ? '<span class="pill pill-info btn-inline"><span class="spinner-sm"></span>测活中…</span>'
@@ -788,6 +835,10 @@ function openRangeImportModal() {
         <label><span>用户名（无鉴权留空）</span><input id="riUser"></label>
         <label><span>密码（无鉴权留空）</span><input id="riPass" type="password"></label>
       </div>
+      <label class="inline-check" style="margin-top:8px;">
+        <input id="riOverwriteLabels" type="checkbox" checked>
+        <span>端口已存在时，使用本次名称覆盖已有名称</span>
+      </label>
       <div class="btn-row" style="justify-content:flex-end;margin-top:12px;">
         <button type="button" class="btn btn-secondary" id="riCancel">取消</button>
         <button type="submit" class="btn btn-primary">批量生成</button>
@@ -808,11 +859,16 @@ function openRangeImportModal() {
               label_prefix: root.querySelector('#riPrefix').value,
               username: root.querySelector('#riUser').value || null,
               password: root.querySelector('#riPass').value || null,
+              overwrite_labels: root.querySelector('#riOverwriteLabels').checked,
             },
           });
           closeModal();
-          showToast(`导入完成：新增 ${res.added_count} 条，跳过重复 ${res.skipped_count} 条`);
+          showToast(
+            `导入完成：新增 ${res.added_count} 条，更新名称 ${res.updated_count || 0} 条，跳过 ${res.skipped_count} 条` +
+              (res.auto_probe_started ? '（已自动后台测活）' : '')
+          );
           await loadProxies();
+          if (res.auto_probe_started) watchAutoProbe(res.added_ids || []);
         } catch (err) {
           showToast(err.message, true);
         }
@@ -831,6 +887,10 @@ function openYamlImportModal() {
       <label><span>粘贴 Clash 配置 YAML（包含 listeners: 列表）</span>
         <textarea id="yiText" placeholder="listeners:&#10;  - name: us-1&#10;    type: mixed&#10;    port: 7890&#10;    proxy: US-Node-01" required></textarea>
       </label>
+      <label class="inline-check" style="margin-top:8px;">
+        <input id="yiOverwriteLabels" type="checkbox" checked>
+        <span>端口已存在时，使用配置中的名称覆盖已有名称</span>
+      </label>
       <div class="btn-row" style="justify-content:flex-end;margin-top:12px;">
         <button type="button" class="btn btn-secondary" id="yiCancel">取消</button>
         <button type="submit" class="btn btn-primary">解析并导入</button>
@@ -846,11 +906,16 @@ function openYamlImportModal() {
             body: {
               default_host: root.querySelector('#yiHost').value,
               yaml_text: root.querySelector('#yiText').value,
+              overwrite_labels: root.querySelector('#yiOverwriteLabels').checked,
             },
           });
           closeModal();
-          showToast(`YAML 导入完成：新增 ${res.added_count} 条，跳过 ${res.skipped_count} 条`);
+          showToast(
+            `YAML 导入完成：新增 ${res.added_count} 条，更新名称 ${res.updated_count || 0} 条，跳过 ${res.skipped_count} 条` +
+              (res.auto_probe_started ? '（已自动后台测活）' : '')
+          );
           await loadProxies();
+          if (res.auto_probe_started) watchAutoProbe(res.added_ids || []);
         } catch (err) {
           showToast(err.message, true);
         }
@@ -907,6 +972,10 @@ async function openDiscoverClashModal() {
           <label><span>默认监听 Host（当 listen 为 0.0.0.0 或 :: 时替换）</span>
             <input id="dcHost" value="127.0.0.1" required>
           </label>
+          <label class="inline-check" style="margin-top:8px;">
+            <input id="dcOverwriteLabels" type="checkbox" checked>
+            <span>端口已存在时，使用配置中的名称覆盖已有名称</span>
+          </label>
           <div class="btn-row" style="justify-content:flex-end;margin-top:12px;">
             <button type="button" class="btn btn-secondary" id="dcCancel">取消</button>
             <button type="submit" class="btn btn-primary" id="dcSubmit">读取并导入全部端口</button>
@@ -925,14 +994,19 @@ async function openDiscoverClashModal() {
         e.preventDefault();
         const pathVal = root.querySelector('#dcPath').value.trim() || null;
         const defaultHost = root.querySelector('#dcHost').value.trim() || '127.0.0.1';
+        const overwriteLabels = root.querySelector('#dcOverwriteLabels').checked;
         try {
           const res = await api('/api/proxies/import-local-clash', {
             method: 'POST',
-            body: { path: pathVal, default_host: defaultHost },
+            body: { path: pathVal, default_host: defaultHost, overwrite_labels: overwriteLabels },
           });
           closeModal();
-          showToast(`已从 ${res.config_path} 导入：新增 ${res.added_count} 条，跳过重复 ${res.skipped_count} 条`);
+          showToast(
+            `已从 ${res.config_path} 导入：新增 ${res.added_count} 条，更新名称 ${res.updated_count || 0} 条，跳过 ${res.skipped_count} 条` +
+              (res.auto_probe_started ? '（已自动后台测活）' : '')
+          );
           await Promise.all([loadProxies(), loadAccounts()]);
+          if (res.auto_probe_started) watchAutoProbe(res.added_ids || []);
         } catch (err) {
           showToast(err.message, true);
         }
@@ -982,15 +1056,270 @@ function openProxyEditModal(proxy = null) {
             const res = await api(`/api/proxies/${encodeURIComponent(proxy.id)}`, { method: 'PUT', body });
             const synced = res.cpa_sync?.synced?.length || 0;
             showToast(synced ? `代理已更新，并已自动同步给 ${synced} 个 CPA 账号` : '代理已更新');
+            closeModal();
+            await Promise.all([loadProxies(), loadAccounts()]);
           } else {
-            await api('/api/proxies', { method: 'POST', body });
-            showToast('代理已添加');
+            const res = await api('/api/proxies', { method: 'POST', body });
+            showToast('代理已添加' + (res.auto_probe_started ? '，已自动后台测活…' : ''));
+            closeModal();
+            await Promise.all([loadProxies(), loadAccounts()]);
+            if (res.auto_probe_started && res.proxy?.id) watchAutoProbe([res.proxy.id]);
           }
-          closeModal();
-          await Promise.all([loadProxies(), loadAccounts()]);
         } catch (err) {
           showToast(err.message, true);
         }
+      });
+    }
+  );
+}
+
+function watchAutoProbe(ids) {
+  if (!ids || !ids.length) return;
+  ids.forEach((id) => state.busy.probingIds.add(id));
+  renderProxies();
+  let attempts = 0;
+  const timer = setInterval(async () => {
+    attempts += 1;
+    await loadProxies().catch(() => {});
+    const pending = ids.filter((id) => {
+      const p = state.proxies.find((x) => x.id === id);
+      return p && !p.last_probe;
+    });
+    if (!pending.length || attempts >= 10) {
+      ids.forEach((id) => state.busy.probingIds.delete(id));
+      renderProxies();
+      clearInterval(timer);
+    }
+  }, 1500);
+}
+
+function openBatchScoreModal() {
+  const total = state.proxies.length;
+  if (!total) {
+    showToast('代理池为空，请先导入 Clash 端口', true);
+    return;
+  }
+  const unscored = state.proxies.filter(
+    (p) => !(p.last_score && p.last_score.status === 'done' && p.last_score.score != null)
+  ).length;
+  openModal(
+    '批量 IP 纯净度评分',
+    `<div class="muted" style="font-size:13px;">
+      当前共 <strong>${total}</strong> 个代理端口，其中 <strong>${unscored}</strong> 个尚未评分。
+      因使用无头浏览器逐个访问评分站点，将串行执行并实时更新表格进度。
+    </div>
+    <div class="btn-row" style="justify-content:flex-end;margin-top:12px;">
+      <button type="button" class="btn btn-secondary" id="bsCancel">取消</button>
+      <button type="button" class="btn btn-secondary" id="bsAll">全量重测 (${total})</button>
+      <button type="button" class="btn btn-primary" id="bsUnscored" ${unscored === 0 ? 'disabled' : ''}>仅测未评分 (${unscored})</button>
+    </div>`,
+    (root) => {
+      root.querySelector('#bsCancel').addEventListener('click', closeModal);
+      const startBatch = async (onlyUnscored) => {
+        closeModal();
+        try {
+          const res = await api('/api/proxies/score-batch', {
+            method: 'POST',
+            body: { only_unscored: onlyUnscored },
+          });
+          state.busy.batchScoreJob = res.job;
+          renderProxies();
+          renderAccounts();
+          showToast('已启动批量 IP 纯净度评分，表格将实时更新进度…');
+          await watchBatchScoreJob(res.job.job_id);
+        } catch (err) {
+          showToast(err.message, true);
+        }
+      };
+      root.querySelector('#bsAll').addEventListener('click', () => startBatch(false));
+      root.querySelector('#bsUnscored').addEventListener('click', () => startBatch(true));
+    }
+  );
+}
+
+async function watchBatchScoreJob(jobId) {
+  let prevCompleted = -1;
+  while (true) {
+    await new Promise((r) => setTimeout(r, 1500));
+    try {
+      const res = await api(`/api/jobs/${encodeURIComponent(jobId)}`);
+      const job = res.job;
+      state.busy.batchScoreJob = job;
+      const doneCnt = job.progress?.completed ?? 0;
+      if (doneCnt !== prevCompleted) {
+        prevCompleted = doneCnt;
+        await loadProxies();
+      } else {
+        renderProxies();
+      }
+      if (job.status !== 'running') {
+        const r = job.result || {};
+        state.busy.batchScoreJob = null;
+        await loadProxies();
+        renderAccounts();
+        if (job.status === 'cancelled') {
+          showToast(`批量测分已停止（已完成 ${r.completed ?? 0} 个）`);
+        } else {
+          showToast(`批量纯净度评分完成：成功 ${r.succeeded ?? 0}，失败 ${r.failed ?? 0}`);
+        }
+        return;
+      }
+    } catch (err) {
+      state.busy.batchScoreJob = null;
+      renderProxies();
+      renderAccounts();
+      showToast(err.message, true);
+      return;
+    }
+  }
+}
+
+// ---- Account Credential Vault (aaa----bbb----ccc----ddd) ----
+async function loadVaultList() {
+  try {
+    const res = await api('/api/vault');
+    state.vaultList = res.entries || [];
+  } catch {
+    state.vaultList = [];
+  }
+  renderVaultSelect();
+}
+
+function renderVaultSelect() {
+  const sel = $('wsVaultSelect');
+  if (!sel) return;
+  const curEmail = state.activeVault?.email || '';
+  const opts = state.vaultList.map((e) => {
+    const flags = [
+      e.has_password ? '密' : '',
+      e.has_totp ? '2FA' : '',
+      e.has_email_code_url ? '码' : '',
+    ].filter(Boolean).join('/');
+    return `<option value="${escapeHtml(e.email)}" ${e.email.toLowerCase() === curEmail.toLowerCase() ? 'selected' : ''}>${escapeHtml(e.email)}${flags ? ` [${flags}]` : ''}</option>`;
+  });
+  sel.innerHTML = `<option value="">选择已保存账号凭据（${state.vaultList.length}）…</option>${opts.join('')}`;
+  renderActiveVaultBox();
+}
+
+function renderActiveVaultBox() {
+  const box = $('wsVaultLoadedBox');
+  if (!box) return;
+  const v = state.activeVault;
+  if (!v) {
+    box.classList.add('hidden');
+    return;
+  }
+  box.classList.remove('hidden');
+  $('wsVaultEmailDisplay').textContent = v.email;
+  const canInteract = isSessionInteractive(state.activeSession);
+  $('wsFillEmailBtn').disabled = !(canInteract && v.email);
+  $('wsFillPassBtn').disabled = !(canInteract && v.password);
+  $('wsSyncTotpBtn').disabled = !v.totp_secret;
+  $('wsFetchEmailCodeBtn').disabled = !v.email_code_url || state.busy.fetchingEmailCode;
+  $('wsFetchEmailCodeBtn').innerHTML = state.busy.fetchingEmailCode
+    ? '<span class="spinner-sm"></span> 提取中…'
+    : '提取邮箱验证码';
+
+  const codeBox = $('wsEmailCodeBox');
+  if (state.lastEmailCode) {
+    codeBox.classList.remove('hidden');
+    $('wsEmailCodeDisplay').textContent = state.lastEmailCode;
+    $('wsEmailCodeFillBtn').disabled = !canInteract;
+    $('wsEmailCodeCopyBtn').disabled = false;
+  } else {
+    codeBox.classList.add('hidden');
+  }
+}
+
+async function loadVaultEntryIntoWorkspace(email, { syncTotp = true } = {}) {
+  if (!email) {
+    state.activeVault = null;
+    state.lastEmailCode = '';
+    renderActiveVaultBox();
+    return;
+  }
+  const res = await api(`/api/vault/${encodeURIComponent(email)}`);
+  state.activeVault = res.entry;
+  state.lastEmailCode = '';
+  renderVaultSelect();
+  if (syncTotp && res.entry?.totp_secret) {
+    $('totpSecretInput').value = res.entry.totp_secret;
+    refreshTotpCode();
+  }
+}
+
+function openVaultManagerModal() {
+  const rows = state.vaultList.length
+    ? state.vaultList
+        .map(
+          (e) => `
+        <div class="event-item" style="display:flex;justify-content:space-between;align-items:center;gap:8px;">
+          <div style="min-width:0;">
+            <div style="font-weight:600;word-break:break-all;">${escapeHtml(e.email)}</div>
+            <div class="muted" style="font-size:11px;">
+              ${e.has_password ? '密码✓' : '无密码'} · ${e.has_totp ? '2FA✓' : '无2FA'} · ${e.has_email_code_url ? '取码链接✓' : '无取码链接'}
+            </div>
+          </div>
+          <div class="btn-row" style="flex-shrink:0;">
+            <button type="button" class="btn btn-secondary btn-sm" data-vact="use" data-email="${escapeHtml(e.email)}">载入工作台</button>
+            <button type="button" class="btn btn-danger btn-sm" data-vact="del" data-email="${escapeHtml(e.email)}">删除</button>
+          </div>
+        </div>`
+        )
+        .join('')
+    : '<div class="muted" style="font-size:12px;">凭据库为空，可在上方批量导入。</div>';
+
+  openModal(
+    '账号凭据库（邮箱 / 密码 / 2FA / 取码链接）',
+    `<form id="vaultImportForm">
+      <label><span>批量粘贴（每行一条：<code>账号----密码----2FA密钥----邮箱验证码链接</code>，本机 0600 权限存储）</span>
+        <textarea id="viText" placeholder="user@icloud.com----pass-123----JBSWY3DPEHPK3PXP----https://mail.example.com/code?email=user@icloud.com" required></textarea>
+      </label>
+      <div class="btn-row" style="justify-content:flex-end;margin-top:10px;">
+        <button type="button" class="btn btn-secondary" id="viCancel">关闭</button>
+        <button type="submit" class="btn btn-primary">解析并保存</button>
+      </div>
+    </form>
+    <div style="border-top:1px solid var(--border);padding-top:10px;margin-top:6px;">
+      <strong style="font-size:13px;">已保存账号（${state.vaultList.length}）</strong>
+      <div class="events-list">${rows}</div>
+    </div>`,
+    (root) => {
+      root.querySelector('#viCancel').addEventListener('click', closeModal);
+      root.querySelector('#vaultImportForm').addEventListener('submit', async (e) => {
+        e.preventDefault();
+        try {
+          const res = await api('/api/vault/import', {
+            method: 'POST',
+            body: { text: root.querySelector('#viText').value },
+          });
+          const errNote = res.errors?.length ? `（跳过 ${res.errors.length} 行格式异常）` : '';
+          showToast(`成功保存 ${res.imported_count} 条账号凭据${errNote}`);
+          await Promise.all([loadVaultList(), loadAccounts()]);
+          openVaultManagerModal();
+        } catch (err) {
+          showToast(err.message, true);
+        }
+      });
+      root.querySelectorAll('button[data-vact]').forEach((btn) => {
+        btn.addEventListener('click', async () => {
+          const email = btn.dataset.email;
+          if (btn.dataset.vact === 'use') {
+            await loadVaultEntryIntoWorkspace(email);
+            closeModal();
+            switchTab('workspace');
+            showToast(`已载入 ${email} 的凭据到工作台`);
+          } else if (btn.dataset.vact === 'del') {
+            if (!confirm(`确认删除已保存凭据 ${email}？`)) return;
+            await api(`/api/vault/${encodeURIComponent(email)}`, { method: 'DELETE' });
+            if (state.activeVault?.email?.toLowerCase() === email.toLowerCase()) {
+              state.activeVault = null;
+              state.lastEmailCode = '';
+            }
+            await Promise.all([loadVaultList(), loadAccounts()]);
+            openVaultManagerModal();
+          }
+        });
       });
     }
   );
@@ -1100,11 +1429,18 @@ function disconnectVnc() {
     state.rfb = null;
   }
   state.connectedSessionId = null;
+  state.connectedVncToken = null;
 }
 
 function connectVnc(session) {
   if (!session || !session.vnc_ws_token) return;
-  if (state.connectedSessionId === session.session_id && state.rfb) return;
+  if (
+    state.connectedSessionId === session.session_id &&
+    state.connectedVncToken === session.vnc_ws_token &&
+    state.rfb
+  ) {
+    return;
+  }
   disconnectVnc();
 
   const viewport = $('vncViewport');
@@ -1129,11 +1465,13 @@ function connectVnc(session) {
       setOverlayMessage(ev.detail?.clean ? 'noVNC 连接已断开，点击右上角「重连」恢复' : 'noVNC 连接中断，可点击「重连」恢复');
     }
     state.connectedSessionId = null;
+    state.connectedVncToken = null;
     state.rfb = null;
   });
 
   state.rfb = rfb;
   state.connectedSessionId = session.session_id;
+  state.connectedVncToken = session.vnc_ws_token;
   applyVncZoom();
 }
 
@@ -1147,6 +1485,15 @@ function updateSidebarControls() {
   if ($('wsCallbackBtn')) $('wsCallbackBtn').disabled = !canInteract;
   if ($('totpFillBtn')) $('totpFillBtn').disabled = !(canInteract && state.totp.code);
   if ($('totpCopyBtn')) $('totpCopyBtn').disabled = !state.totp.code;
+  if ($('wsRotateFpBtn')) {
+    const canRotate = Boolean(
+      state.activeSession &&
+      ['starting', 'awaiting_login', 'error'].includes(state.activeSession.status) &&
+      !state.busy.rotatingWorkspaceFp
+    );
+    $('wsRotateFpBtn').disabled = !canRotate;
+  }
+  renderActiveVaultBox();
 }
 
 function formatTotpDisplay(code) {
@@ -1305,7 +1652,9 @@ function renderWorkspace() {
   badge.className = `pill ${cls}`;
 
   const proxyObj = state.proxies.find((p) => p.id === s.proxy_id);
-  $('wsSessionMeta').textContent = `模式：${s.mode === 'relogin' ? `定向续登 (${s.target_cpa_name})` : '新增干净登录'} · 出口：${proxyObj ? proxyObj.label : s.proxy_id}`;
+  const osLabel = s.os_family ? ` · ${s.os_family}` : '';
+  const gpuLabel = s.identity_summary?.webgl_renderer ? ` · ${s.identity_summary.webgl_renderer.slice(0, 28)}` : '';
+  $('wsSessionMeta').textContent = `模式：${s.mode === 'relogin' ? `定向续登 (${s.target_cpa_name})` : '新增干净登录'} · 出口：${proxyObj ? proxyObj.label : s.proxy_id}${osLabel}${gpuLabel}`;
 
   const conflictBox = $('wsConflictBox');
   if (s.status === 'conflict') {
@@ -1347,6 +1696,26 @@ function renderWorkspace() {
   }
 }
 
+async function watchAutoIdentityCheck(session) {
+  if (!session || !session.auto_check_job_id) return;
+  if (state.watchedAutoJobs.has(session.auto_check_job_id)) return;
+  state.watchedAutoJobs.add(session.auto_check_job_id);
+  const jobId = session.auto_check_job_id;
+  state.busy.checkingAccountKey = session.result_account_key || null;
+  renderAccounts();
+  showToast('登录成功！已自动启动指纹自检，请稍候…');
+  try {
+    const doneJob = await pollJobUntilDone(jobId);
+    const r = doneJob.result || {};
+    showToast(`自动指纹自检完成：${r.status || 'done'}（WebRTC 泄漏：${r.webrtc_leak ? '是' : '否'}）`, r.status === 'fail');
+  } catch (err) {
+    showToast(`自动指纹自检异常：${err.message}`, true);
+  } finally {
+    state.busy.checkingAccountKey = null;
+    await loadAccounts();
+  }
+}
+
 function startSessionPolling() {
   clearInterval(state.pollTimer);
   state.pollTimer = setInterval(async () => {
@@ -1363,6 +1732,9 @@ function startSessionPolling() {
         showToast(`登录完成！已归档账号 ${res.session.result_cpa_name || ''}`);
         await Promise.all([loadAccounts(), loadProxies()]);
         clearInterval(state.pollTimer);
+        if (res.session.auto_check_job_id) {
+          watchAutoIdentityCheck(res.session);
+        }
       } else if (['error', 'cancelled'].includes(res.session.status)) {
         clearInterval(state.pollTimer);
       }
@@ -1386,8 +1758,10 @@ async function loadHealthAndSettings() {
   state.settings = settings;
 
   const env = health.environment || {};
+  const pw = health.prewarm || {};
   const cards = [
     { name: 'CLIProxyAPI v8', ok: health.cpa?.ok, info: health.cpa?.ok ? `已连接 (${health.cpa.server_id || 'ok'})` : health.cpa?.error || '未连接' },
+    { name: '浏览器预热池', ok: pw.enabled ? pw.ready : false, info: !pw.enabled ? '未启用' : pw.ready ? '已就绪（点击登录秒开显示）' : pw.warming ? '正在预热 Xvfb 与内核…' : '待预热' },
     { name: 'Xvfb 虚拟显示', ok: env.xvfb?.ok, info: env.xvfb?.path || '未安装（Ubuntu 运行 install-ubuntu.sh）' },
     { name: 'x11vnc', ok: env.x11vnc?.ok, info: env.x11vnc?.path || '未安装' },
     { name: 'openbox 窗口管理', ok: env.openbox?.ok, info: env.openbox?.path || '可选（建议安装以支持弹窗）' },
@@ -1414,16 +1788,21 @@ async function loadHealthAndSettings() {
   $('cfgCpaKey').placeholder = settings.cpa_management_key_set
     ? `已配置 (${settings.cpa_management_key_masked})，留空不修改`
     : '请输入 CPA Management Key';
-  $('cfgDefaultOs').value = settings.default_os || 'windows';
+  $('cfgDefaultOs').value = settings.default_os || 'macos';
   $('cfgWidth').value = settings.display_width || 1280;
   $('cfgHeight').value = settings.display_height || 820;
   $('cfgScoreUrl').value = settings.score_url || '';
   $('cfgIdentityUrl').value = settings.identity_check_url || '';
+  if ($('cfgAutoIdentityCheck')) $('cfgAutoIdentityCheck').checked = settings.auto_identity_check_on_new !== false;
+  if ($('cfgEnableWsOnNew')) $('cfgEnableWsOnNew').checked = settings.enable_websockets_on_new !== false;
+  if ($('cfgAutoProbe')) $('cfgAutoProbe').checked = settings.auto_probe_on_add !== false;
+  if ($('cfgPrewarmWorker')) $('cfgPrewarmWorker').checked = settings.prewarm_browser_worker !== false;
+  if ($('cfgAutoPrune')) $('cfgAutoPrune').checked = Boolean(settings.auto_prune_missing_accounts);
 }
 
 async function bootstrapApp() {
   showAppShell();
-  await Promise.all([loadProxies(), loadAccounts(), loadHealthAndSettings()]);
+  await Promise.all([loadProxies(), loadAccounts(), loadVaultList(), loadHealthAndSettings()]);
   const activeRes = await api('/api/login/active');
   if (activeRes.session) {
     state.activeSession = activeRes.session;
@@ -1475,9 +1854,112 @@ function bindEvents() {
     if (e.target === $('modalBackdrop')) closeModal();
   });
 
+  $('pruneMissingBtn').addEventListener('click', async () => {
+    if (!confirm('确认一键清理所有已在 CPA 中移除的本地隔离记录（含旧指纹和 Profile）？')) return;
+    try {
+      const res = await api('/api/accounts/prune-missing', { method: 'POST' });
+      showToast(`已清理 ${res.deleted_count} 条已移除账号的本地记录`);
+      await Promise.all([loadAccounts(), loadProxies()]);
+    } catch (err) {
+      showToast(err.message, true);
+    }
+  });
+  $('openVaultModalBtn').addEventListener('click', openVaultManagerModal);
+  $('wsOpenVaultBtn').addEventListener('click', openVaultManagerModal);
   $('refreshAccountsBtn').addEventListener('click', () => loadAccounts().then(() => showToast('账号列表已刷新')));
   $('openNewLoginBtn').addEventListener('click', () => openBindOrLoginModal('new'));
   $('workspaceStartBtn').addEventListener('click', () => openBindOrLoginModal('new'));
+
+  $('wsVaultSelect').addEventListener('change', (e) => {
+    loadVaultEntryIntoWorkspace(e.target.value).catch((err) => showToast(err.message, true));
+  });
+
+  $('wsVaultParseBtn').addEventListener('click', async () => {
+    const raw = $('wsVaultRawInput').value.trim();
+    if (!raw) return;
+    try {
+      const parsed = await api('/api/vault/parse', { method: 'POST', body: { text: raw } });
+      if (!parsed.entries?.length) {
+        const msg = parsed.errors?.[0]?.error || '未解析到有效凭据';
+        showToast(msg, true);
+        return;
+      }
+      const entry = parsed.entries[0];
+      state.activeVault = entry;
+      state.lastEmailCode = '';
+      if (entry.totp_secret) {
+        $('totpSecretInput').value = entry.totp_secret;
+        refreshTotpCode();
+      }
+      if ($('wsVaultAutoSave').checked) {
+        await api('/api/vault/import', { method: 'POST', body: { text: raw } });
+        await Promise.all([loadVaultList(), loadAccounts()]);
+      } else {
+        renderActiveVaultBox();
+      }
+      $('wsVaultRawInput').value = '';
+      showToast(`已解析 ${entry.email}${$('wsVaultAutoSave').checked ? ' 并保存到凭据库' : ''}`);
+    } catch (err) {
+      showToast(err.message, true);
+    }
+  });
+
+  const sendVaultText = async (text, label) => {
+    if (!state.activeSession || !text) return;
+    const pressEnter = $('wsPasteEnter').checked;
+    try {
+      await api(`/api/login/${encodeURIComponent(state.activeSession.session_id)}/paste`, {
+        method: 'POST',
+        body: { text, press_enter: pressEnter },
+      });
+      showToast(`已填入${label}${pressEnter ? '并回车' : ''}`);
+    } catch (err) {
+      showToast(err.message, true);
+    }
+  };
+  $('wsFillEmailBtn').addEventListener('click', () => sendVaultText(state.activeVault?.email, '邮箱'));
+  $('wsFillPassBtn').addEventListener('click', () => sendVaultText(state.activeVault?.password, '密码'));
+  $('wsSyncTotpBtn').addEventListener('click', () => {
+    if (!state.activeVault?.totp_secret) return;
+    $('totpSecretInput').value = state.activeVault.totp_secret;
+    refreshTotpCode();
+    showToast('已同步 2FA 密钥到下方计算器');
+  });
+  $('wsFetchEmailCodeBtn').addEventListener('click', async () => {
+    const url = state.activeVault?.email_code_url;
+    if (!url || state.busy.fetchingEmailCode) return;
+    state.busy.fetchingEmailCode = true;
+    renderActiveVaultBox();
+    try {
+      const res = await api('/api/vault/fetch-email-code', {
+        method: 'POST',
+        body: { url, proxy_id: state.activeSession?.proxy_id || null },
+      });
+      if (res.ok && res.code) {
+        state.lastEmailCode = res.code;
+        showToast(`提取成功：${res.code}（字段 ${res.matched_field || 'auto'}）`);
+      } else {
+        state.lastEmailCode = '';
+        showToast('接口返回成功但未找到验证码字段', true);
+      }
+    } catch (err) {
+      state.lastEmailCode = '';
+      showToast(err.message, true);
+    } finally {
+      state.busy.fetchingEmailCode = false;
+      renderActiveVaultBox();
+    }
+  });
+  $('wsEmailCodeFillBtn').addEventListener('click', () => sendVaultText(state.lastEmailCode, '邮箱验证码'));
+  $('wsEmailCodeCopyBtn').addEventListener('click', async () => {
+    if (!state.lastEmailCode) return;
+    try {
+      await copyTextWithFallback(state.lastEmailCode);
+      showToast(`已复制邮箱验证码：${state.lastEmailCode}`);
+    } catch (err) {
+      showToast(err.message, true);
+    }
+  });
 
   $('guardEnabledToggle').addEventListener('change', async (e) => {
     const enabled = e.target.checked;
@@ -1546,6 +2028,17 @@ function bindEvents() {
       await loadProxies();
     }
   });
+  $('scoreBatchBtn').addEventListener('click', openBatchScoreModal);
+  $('stopBatchScoreBtn').addEventListener('click', async () => {
+    const job = state.busy.batchScoreJob;
+    if (!job) return;
+    try {
+      await api(`/api/jobs/${encodeURIComponent(job.job_id)}/cancel`, { method: 'POST' });
+      showToast('正在停止批量纯净度评分…');
+    } catch (err) {
+      showToast(err.message, true);
+    }
+  });
   $('discoverClashBtn').addEventListener('click', openDiscoverClashModal);
   $('openRangeImportBtn').addEventListener('click', openRangeImportModal);
   $('openYamlImportBtn').addEventListener('click', openYamlImportModal);
@@ -1579,6 +2072,59 @@ function bindEvents() {
     } else if (stage.requestFullscreen) {
       stage.requestFullscreen().catch((e) => showToast(`全屏失败: ${e.message}`, true));
     }
+  });
+
+  $('wsRotateFpBtn').addEventListener('click', () => {
+    if (!state.activeSession) return;
+    const s = state.activeSession;
+    const curOs = s.os_family || state.settings?.default_os || 'macos';
+    openModal(
+      '更换指纹并重启隔离浏览器',
+      `<form id="wsRotateFpForm">
+        <div class="muted" style="font-size:13px;">
+          若当前指纹无法通过 Cloudflare 验证循环，可在此立即生成全新指纹并重启浏览器（保持同一 Clash 出口不变）。
+          ${s.mode === 'relogin' ? '<br><strong>提示：定向续登模式会清空该账号旧 Profile。</strong>' : ''}
+        </div>
+        <label style="margin-top:8px;"><span>新指纹系统类型</span>
+          <select id="wsRotateOsSelect">
+            <option value="macos" ${curOs === 'macos' ? 'selected' : ''}>macOS（推荐）</option>
+            <option value="windows" ${curOs === 'windows' ? 'selected' : ''}>Windows</option>
+          </select>
+        </label>
+        <div class="btn-row" style="justify-content:flex-end;margin-top:12px;">
+          <button type="button" class="btn btn-secondary" id="wsRotateCancel">取消</button>
+          <button type="submit" class="btn btn-primary">立即换指纹重开</button>
+        </div>
+      </form>`,
+      (root) => {
+        root.querySelector('#wsRotateCancel').addEventListener('click', closeModal);
+        root.querySelector('#wsRotateFpForm').addEventListener('submit', async (e) => {
+          e.preventDefault();
+          const targetOs = root.querySelector('#wsRotateOsSelect').value;
+          closeModal();
+          state.busy.rotatingWorkspaceFp = true;
+          updateSidebarControls();
+          disconnectVnc();
+          setOverlayLoading('正在更换新指纹并重启隔离浏览器…', 2);
+          try {
+            const res = await api(
+              `/api/login/${encodeURIComponent(s.session_id)}/rotate-fingerprint`,
+              { method: 'POST', body: { os_family: targetOs } }
+            );
+            state.activeSession = res.session;
+            showToast(`已切换为全新 ${targetOs} 指纹并重启浏览器`);
+            renderWorkspace();
+            startSessionPolling();
+          } catch (err) {
+            setOverlayMessage(`换指纹失败：${err.message}`);
+            showToast(err.message, true);
+          } finally {
+            state.busy.rotatingWorkspaceFp = false;
+            updateSidebarControls();
+          }
+        });
+      }
+    );
   });
 
   $('wsReconnectBtn').addEventListener('click', () => {
@@ -1671,6 +2217,7 @@ function bindEvents() {
       state.activeSession = res.session;
       renderWorkspace();
       await Promise.all([loadAccounts(), loadProxies()]);
+      if (res.session.auto_check_job_id) watchAutoIdentityCheck(res.session);
     } catch (err) {
       showToast(err.message, true);
     }
@@ -1698,6 +2245,7 @@ function bindEvents() {
     renderWorkspace();
     await Promise.all([loadAccounts(), loadProxies()]);
     showToast('已替换为本次新指纹与 Profile');
+    if (res.session.auto_check_job_id) watchAutoIdentityCheck(res.session);
   });
 
   $('refreshHealthBtn').addEventListener('click', () => loadHealthAndSettings().then(() => showToast('环境状态已刷新')));
@@ -1732,6 +2280,11 @@ function bindEvents() {
           display_height: Number($('cfgHeight').value),
           score_url: $('cfgScoreUrl').value.trim(),
           identity_check_url: $('cfgIdentityUrl').value.trim(),
+          auto_identity_check_on_new: $('cfgAutoIdentityCheck').checked,
+          enable_websockets_on_new: $('cfgEnableWsOnNew').checked,
+          auto_probe_on_add: $('cfgAutoProbe').checked,
+          prewarm_browser_worker: $('cfgPrewarmWorker').checked,
+          auto_prune_missing_accounts: $('cfgAutoPrune').checked,
         },
       });
       showToast('设置已保存');

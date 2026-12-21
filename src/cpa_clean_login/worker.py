@@ -219,9 +219,14 @@ def detect_browser_window_geometry(
     return last_geom
 
 
-def _run_login_mode(payload: dict[str, Any], stop_event: threading.Event, cmd_queue: list[dict[str, Any]], cmd_lock: threading.Lock) -> None:
-    display_num = find_free_display()
-    display_str = f":{display_num}"
+def _run_login_mode(
+    payload: dict[str, Any],
+    stop_event: threading.Event,
+    cmd_queue: list[dict[str, Any]],
+    cmd_lock: threading.Lock,
+    *,
+    prewarmed: dict[str, Any] | None = None,
+) -> None:
     width = int(payload.get("display_width", 1280))
     height = int(payload.get("display_height", 820))
     xvfb_w = max(width, 1920)
@@ -240,27 +245,39 @@ def _run_login_mode(payload: dict[str, Any], stop_event: threading.Event, cmd_qu
     openbox_rc: Path | None = None
 
     try:
-        xvfb_proc = subprocess.Popen(
-            [xvfb_bin, display_str, "-screen", "0", f"{xvfb_w}x{xvfb_h}x24", "-nolisten", "tcp", "-ac"],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        )
-        wait_for_x_socket(display_num)
-
-        child_env = dict(os.environ)
-        child_env["DISPLAY"] = display_str
-
-        if openbox_bin:
-            openbox_rc = write_openbox_maximize_rc()
-            openbox_proc = subprocess.Popen(
-                [openbox_bin, "--config-file", str(openbox_rc)],
-                env=child_env,
+        if prewarmed is not None:
+            display_num = int(prewarmed["display_num"])
+            display_str = str(prewarmed["display_str"])
+            xvfb_proc = prewarmed.get("xvfb_proc")
+            openbox_proc = prewarmed.get("openbox_proc")
+            openbox_rc = prewarmed.get("openbox_rc")
+            camou_cls, launch_options_fn = prewarmed["camou_cls"], prewarmed["launch_options_fn"]
+        else:
+            display_num = find_free_display()
+            display_str = f":{display_num}"
+            xvfb_proc = subprocess.Popen(
+                [xvfb_bin, display_str, "-screen", "0", f"{xvfb_w}x{xvfb_h}x24", "-nolisten", "tcp", "-ac"],
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
             )
-            time.sleep(0.25)
+            wait_for_x_socket(display_num)
 
-        camou_cls, launch_options_fn, _ = import_camou_sync_api()
+            child_env = dict(os.environ)
+            child_env["DISPLAY"] = display_str
+
+            if openbox_bin:
+                openbox_rc = write_openbox_maximize_rc()
+                openbox_proc = subprocess.Popen(
+                    [openbox_bin, "--config-file", str(openbox_rc)],
+                    env=child_env,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+                time.sleep(0.25)
+
+            camou_cls, launch_options_fn, _ = import_camou_sync_api()
+        child_env = dict(os.environ)
+        child_env["DISPLAY"] = display_str
         user_data_dir = Path(payload["user_data_dir"])
         user_data_dir.mkdir(parents=True, exist_ok=True)
 
@@ -603,13 +620,105 @@ def _run_identity_check_mode(payload: dict[str, Any], stop_event: threading.Even
         shutil.rmtree(temp_dir, ignore_errors=True)
 
 
+def _run_standby_mode(
+    payload: dict[str, Any],
+    stop_event: threading.Event,
+    cmd_queue: list[dict[str, Any]],
+    cmd_lock: threading.Lock,
+    launch_box: list[dict[str, Any]],
+    launch_event: threading.Event,
+) -> None:
+    """Pre-warm Python/Camoucat/fpgen imports and an idle Xvfb+openbox display.
+
+    No browser instance or profile is launched until `launch_login` arrives,
+    guaranteeing zero cross-account fingerprint or cookie leakage.
+    """
+    width = int(payload.get("display_width", 1280))
+    height = int(payload.get("display_height", 820))
+    xvfb_w = max(width, 1920)
+    xvfb_h = max(height, 1200)
+
+    xvfb_bin = shutil.which("Xvfb")
+    openbox_bin = shutil.which("openbox")
+    xvfb_proc: subprocess.Popen[bytes] | None = None
+    openbox_proc: subprocess.Popen[bytes] | None = None
+    openbox_rc: Path | None = None
+    display_num: int | None = None
+    display_str = ""
+    handed_off = False
+
+    try:
+        if xvfb_bin:
+            display_num = find_free_display()
+            display_str = f":{display_num}"
+            xvfb_proc = subprocess.Popen(
+                [xvfb_bin, display_str, "-screen", "0", f"{xvfb_w}x{xvfb_h}x24", "-nolisten", "tcp", "-ac"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            wait_for_x_socket(display_num)
+
+            child_env = dict(os.environ)
+            child_env["DISPLAY"] = display_str
+            if openbox_bin:
+                openbox_rc = write_openbox_maximize_rc()
+                openbox_proc = subprocess.Popen(
+                    [openbox_bin, "--config-file", str(openbox_rc)],
+                    env=child_env,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+
+        camou_cls, launch_options_fn, _ = import_camou_sync_api()
+        emit_event("standby_ready", display=display_str)
+
+        while not stop_event.is_set() and not launch_event.is_set():
+            launch_event.wait(timeout=0.2)
+
+        if stop_event.is_set() or not launch_box:
+            return
+
+        launch_payload = launch_box.pop(0)
+        if display_num is not None and xvfb_proc is not None and xvfb_proc.poll() is None:
+            handed_off = True
+            _run_login_mode(
+                launch_payload,
+                stop_event,
+                cmd_queue,
+                cmd_lock,
+                prewarmed={
+                    "display_num": display_num,
+                    "display_str": display_str,
+                    "xvfb_proc": xvfb_proc,
+                    "openbox_proc": openbox_proc,
+                    "openbox_rc": openbox_rc,
+                    "camou_cls": camou_cls,
+                    "launch_options_fn": launch_options_fn,
+                },
+            )
+        else:
+            _run_login_mode(launch_payload, stop_event, cmd_queue, cmd_lock)
+    finally:
+        if not handed_off:
+            terminate_process(openbox_proc)
+            terminate_process(xvfb_proc)
+            if openbox_rc is not None:
+                try:
+                    openbox_rc.unlink(missing_ok=True)
+                except OSError:
+                    pass
+
+
 def main() -> int:
     stop_event = threading.Event()
+    launch_event = threading.Event()
+    launch_box: list[dict[str, Any]] = []
     cmd_queue: list[dict[str, Any]] = []
     cmd_lock = threading.Lock()
 
     def _on_signal(_signum: int, _frame: Any) -> None:
         stop_event.set()
+        launch_event.set()
 
     signal.signal(signal.SIGTERM, _on_signal)
     signal.signal(signal.SIGINT, _on_signal)
@@ -634,22 +743,30 @@ def main() -> int:
                     continue
                 try:
                     cmd = json.loads(stripped)
+                    if cmd.get("cmd") == "launch_login":
+                        launch_box.append(cmd)
+                        launch_event.set()
+                        continue
                     with cmd_lock:
                         cmd_queue.append(cmd)
                     if cmd.get("cmd") == "close":
                         stop_event.set()
+                        launch_event.set()
                         return
                 except Exception:
                     continue
         finally:
             stop_event.set()
+            launch_event.set()
 
     reader_thread = threading.Thread(target=stdin_reader, daemon=True)
     reader_thread.start()
 
     mode = payload.get("mode")
     try:
-        if mode == "login":
+        if mode == "standby":
+            _run_standby_mode(payload, stop_event, cmd_queue, cmd_lock, launch_box, launch_event)
+        elif mode == "login":
             _run_login_mode(payload, stop_event, cmd_queue, cmd_lock)
         elif mode == "score":
             _run_score_mode(payload, stop_event)

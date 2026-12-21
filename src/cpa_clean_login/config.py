@@ -72,6 +72,11 @@ def to_public_settings(cfg: AppConfig) -> SettingsPublic:
         login_timeout_sec=cfg.login_timeout_sec,
         probe_url=cfg.probe_url,
         openai_probe_url=cfg.openai_probe_url,
+        auto_prune_missing_accounts=cfg.auto_prune_missing_accounts,
+        auto_identity_check_on_new=cfg.auto_identity_check_on_new,
+        auto_probe_on_add=cfg.auto_probe_on_add,
+        enable_websockets_on_new=cfg.enable_websockets_on_new,
+        prewarm_browser_worker=cfg.prewarm_browser_worker,
     )
 
 

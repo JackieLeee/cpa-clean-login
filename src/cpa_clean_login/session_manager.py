@@ -28,7 +28,7 @@ from .models import (
     utc_now_iso,
 )
 from .priority_guard import PriorityGuardService
-from .proxies import compute_proxy_occupancy, normalize_proxy_url_key
+from .proxies import compute_proxy_occupancy, normalize_proxy_url_key, probe_proxies_batch
 from .storage import StateStore, make_account_key
 
 
@@ -48,7 +48,7 @@ class ActiveLoginRuntime:
     vnc_port: int | None = None
     proxy_url: str = ""
     before_snapshot: list[dict[str, Any]] = field(default_factory=list)
-    os_family: OsFamily = "windows"
+    os_family: OsFamily = "macos"
     reader_task: asyncio.Task[None] | None = None
     timeout_task: asyncio.Task[None] | None = None
     ready_event: asyncio.Event = field(default_factory=asyncio.Event)
@@ -66,6 +66,8 @@ class SessionManager:
         identity_generator: Callable[..., dict[str, Any]] | None = None,
         worker_command: list[str] | None = None,
         priority_guard: PriorityGuardService | None = None,
+        enable_prewarm: bool | None = None,
+        auto_probe_enabled: bool = True,
     ) -> None:
         self.store = store
         self._cpa_client_factory = cpa_client_factory or (
@@ -73,13 +75,21 @@ class SessionManager:
         )
         self._identity_generator = identity_generator or generate_pinned_identity
         self._worker_command = worker_command or [sys.executable, "-m", "cpa_clean_login.worker"]
+        self._enable_prewarm = (worker_command is None) if enable_prewarm is None else enable_prewarm
+        self._auto_probe_enabled = auto_probe_enabled
         self._login_lock = asyncio.Lock()
         self._bg_lock = asyncio.Lock()
         self._bg_active = False
         self._sessions: dict[str, ActiveLoginRuntime] = {}
         self._active_session_id: str | None = None
         self._jobs: dict[str, BackgroundJobState] = {}
+        self._cancelled_jobs: set[str] = set()
         self._bg_processes: set[asyncio.subprocess.Process] = set()
+        self._auto_probe_tasks: set[asyncio.Task[Any]] = set()
+        self._standby_proc: asyncio.subprocess.Process | None = None
+        self._standby_ready: bool = False
+        self._standby_task: asyncio.Task[None] | None = None
+        self._shutting_down: bool = False
         self.priority_guard = priority_guard or PriorityGuardService(store, self.get_cpa_client)
 
     def get_cpa_client(self) -> CPAClient:
@@ -125,8 +135,152 @@ class SessionManager:
         except Exception:
             pass
 
+    def start_prewarm(self) -> None:
+        """Kick off a background standby worker so login browsers open faster."""
+        if self._shutting_down or not self._enable_prewarm:
+            return
+        if not self.store.get_config().prewarm_browser_worker:
+            return
+        if self._standby_proc is not None and self._standby_proc.returncode is None:
+            return
+        if self._standby_task is not None and not self._standby_task.done():
+            return
+        self._standby_task = asyncio.create_task(self._prewarm_worker_task())
+
+    async def _prewarm_worker_task(self) -> None:
+        cfg = self.store.get_config()
+        if self._shutting_down or not cfg.prewarm_browser_worker:
+            return
+        proc: asyncio.subprocess.Process | None = None
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                *self._worker_command,
+                stdin=asyncio.subprocess.PIPE,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+                start_new_session=True,
+            )
+            assert proc.stdin is not None and proc.stdout is not None
+            self._standby_proc = proc
+            self._standby_ready = False
+            standby_payload = {
+                "mode": "standby",
+                "display_width": cfg.display_width,
+                "display_height": cfg.display_height,
+            }
+            proc.stdin.write((json.dumps(standby_payload) + "\n").encode("utf-8"))
+            await proc.stdin.drain()
+
+            deadline = asyncio.get_running_loop().time() + 30.0
+            while not self._shutting_down:
+                remaining = deadline - asyncio.get_running_loop().time()
+                if remaining <= 0:
+                    raise TimeoutError("Standby worker prewarm timed out")
+                line_bytes = await asyncio.wait_for(proc.stdout.readline(), timeout=remaining)
+                if not line_bytes:
+                    break
+                text = line_bytes.decode("utf-8", errors="replace").strip()
+                if not text:
+                    continue
+                try:
+                    ev = json.loads(text)
+                except json.JSONDecodeError:
+                    continue
+                if ev.get("event") == "standby_ready":
+                    self._standby_ready = True
+                    return
+                if ev.get("event") == "error":
+                    break
+            await self._kill_process_group(proc)
+            if self._standby_proc is proc:
+                self._standby_proc = None
+                self._standby_ready = False
+        except asyncio.CancelledError:
+            if proc is not None:
+                await self._kill_process_group(proc)
+            if self._standby_proc is proc:
+                self._standby_proc = None
+                self._standby_ready = False
+            raise
+        except Exception:
+            if proc is not None:
+                await self._kill_process_group(proc)
+            if self._standby_proc is proc:
+                self._standby_proc = None
+                self._standby_ready = False
+
+    async def _spawn_login_worker(self, launch_payload: dict[str, Any]) -> asyncio.subprocess.Process:
+        """Reuse a pre-warmed standby worker if ready; otherwise spawn cold."""
+        if self._standby_ready and self._standby_proc is not None and self._standby_proc.returncode is None:
+            proc = self._standby_proc
+            self._standby_proc = None
+            self._standby_ready = False
+            try:
+                assert proc.stdin is not None
+                cmd = {"cmd": "launch_login", **launch_payload}
+                proc.stdin.write((json.dumps(cmd) + "\n").encode("utf-8"))
+                await proc.stdin.drain()
+                # Prepare next standby worker in the background
+                self.start_prewarm()
+                return proc
+            except Exception:
+                await self._kill_process_group(proc)
+
+        proc = await asyncio.create_subprocess_exec(
+            *self._worker_command,
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+            start_new_session=True,
+        )
+        assert proc.stdin is not None
+        proc.stdin.write((json.dumps(launch_payload) + "\n").encode("utf-8"))
+        await proc.stdin.drain()
+        return proc
+
+    def get_prewarm_status(self) -> dict[str, Any]:
+        return {
+            "enabled": bool(self._enable_prewarm and self.store.get_config().prewarm_browser_worker),
+            "ready": bool(self._standby_ready and self._standby_proc is not None and self._standby_proc.returncode is None),
+            "warming": bool(self._standby_task is not None and not self._standby_task.done()),
+        }
+
+    def schedule_auto_probe(self, proxy_ids: list[str]) -> bool:
+        """Schedule background HTTP probing for newly added/imported proxies."""
+        if self._shutting_down or not self._auto_probe_enabled or not proxy_ids:
+            return False
+        if not self.store.get_config().auto_probe_on_add:
+            return False
+
+        async def _runner() -> None:
+            try:
+                await probe_proxies_batch(self.store, proxy_ids=proxy_ids)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                pass
+
+        task = asyncio.create_task(_runner())
+        self._auto_probe_tasks.add(task)
+        task.add_done_callback(self._auto_probe_tasks.discard)
+        return True
+
     async def shutdown(self) -> None:
         """Terminate all active worker processes and cancel pending OAuth sessions."""
+        self._shutting_down = True
+        if self._standby_task is not None:
+            self._standby_task.cancel()
+            try:
+                await self._standby_task
+            except (asyncio.CancelledError, Exception):
+                pass
+            self._standby_task = None
+        if self._standby_proc is not None:
+            await self._kill_process_group(self._standby_proc)
+            self._standby_proc = None
+            self._standby_ready = False
+        for task in list(self._auto_probe_tasks):
+            task.cancel()
         for sid in list(self._sessions.keys()):
             rt = self._sessions[sid]
             if rt.timeout_task:
@@ -145,13 +299,49 @@ class SessionManager:
 
     # ---- Accounts & CPA Sync ----
 
+    def _active_login_target_cpa_name(self) -> str | None:
+        active = self.get_active_login_state()
+        if active and active.status in (
+            "starting",
+            "awaiting_login",
+            "callback_captured",
+            "exchanging",
+            "reconciling",
+            "conflict",
+        ):
+            return active.target_cpa_name
+        return None
+
+    async def prune_missing_accounts(self) -> dict[str, Any]:
+        """Delete local isolation records whose cpa_name no longer exists in live CPA."""
+        cpa_creds = await self.get_cpa_client().list_codex_credentials(include_proxy_url=False)
+        live_names = {c["name"] for c in cpa_creds if c.get("name")}
+        protected = self._active_login_target_cpa_name()
+        deleted_keys: list[str] = []
+        deleted_names: list[str] = []
+        for rec in self.store.list_accounts():
+            if rec.cpa_name in live_names:
+                continue
+            if protected and rec.cpa_name == protected:
+                continue
+            if await self.store.delete_account(rec.account_key):
+                deleted_keys.append(rec.account_key)
+                deleted_names.append(rec.cpa_name)
+        return {
+            "deleted_count": len(deleted_keys),
+            "deleted_keys": deleted_keys,
+            "deleted_cpa_names": deleted_names,
+        }
+
     async def list_merged_accounts(self) -> dict[str, Any]:
         """Merge live CPA Codex credentials with local Clean Login bindings."""
+        cfg = self.store.get_config()
         proxies = self.store.list_proxies()
         proxy_by_id = {p.id: p for p in proxies}
         proxy_by_url_key = {normalize_proxy_url_key(p.build_url(redact=False)): p for p in proxies}
         local_accounts = self.store.list_accounts()
         local_by_cpa = {a.cpa_name: a for a in local_accounts}
+        vault_emails = {e.email.strip().lower() for e in self.store.list_vault_entries()}
 
         cpa_error: str | None = None
         cpa_creds: list[dict[str, Any]] = []
@@ -163,6 +353,8 @@ class SessionManager:
         guard_metrics = self.priority_guard.get_account_metrics_map()
         merged: list[dict[str, Any]] = []
         seen_cpa_names: set[str] = set()
+        protected_name = self._active_login_target_cpa_name()
+        auto_pruned_count = 0
 
         for cred in cpa_creds:
             cpa_name = cred["name"]
@@ -186,18 +378,21 @@ class SessionManager:
             if rec is not None:
                 identity_summary = summarize_identity(self.store.get_identity(rec.account_key))
             gm = guard_metrics.get(cpa_name, {})
+            email_val = cred.get("email") or (rec.email if rec else None)
 
             merged.append(
                 {
                     "cpa_name": cpa_name,
                     "auth_index": cred.get("auth_index"),
-                    "email": cred.get("email") or (rec.email if rec else None),
+                    "email": email_val,
+                    "has_vault": bool(email_val and email_val.strip().lower() in vault_emails),
                     "account_id": cred.get("account_id") or (rec.account_id if rec else None),
                     "plan_type": cred.get("plan_type"),
                     "cpa_status": cred.get("status"),
                     "cpa_status_message": cred.get("status_message"),
                     "cpa_priority": cred.get("priority") if cred.get("priority") is not None else 0,
                     "cpa_weight": cred.get("weight") if cred.get("weight") is not None else 1,
+                    "cpa_websockets": cred.get("websockets"),
                     "hits_529_window": gm.get("hits_window", 0),
                     "hits_529_24h": gm.get("hits_24h", 0),
                     "last_529_at": gm.get("last_hit_at"),
@@ -223,6 +418,10 @@ class SessionManager:
         for rec in local_accounts:
             if rec.cpa_name in seen_cpa_names:
                 continue
+            if not cpa_error and cfg.auto_prune_missing_accounts and rec.cpa_name != protected_name:
+                if await self.store.delete_account(rec.account_key):
+                    auto_pruned_count += 1
+                    continue
             bound_proxy = proxy_by_id.get(rec.proxy_id) if rec.proxy_id else None
             gm = guard_metrics.get(rec.cpa_name, {})
             merged.append(
@@ -230,12 +429,14 @@ class SessionManager:
                     "cpa_name": rec.cpa_name,
                     "auth_index": None,
                     "email": rec.email,
+                    "has_vault": bool(rec.email and rec.email.strip().lower() in vault_emails),
                     "account_id": rec.account_id,
                     "plan_type": None,
                     "cpa_status": "missing_in_cpa" if not cpa_error else "unknown",
                     "cpa_status_message": None,
                     "cpa_priority": 0,
                     "cpa_weight": 1,
+                    "cpa_websockets": None,
                     "hits_529_window": gm.get("hits_window", 0),
                     "hits_529_24h": gm.get("hits_24h", 0),
                     "last_529_at": gm.get("last_hit_at"),
@@ -267,6 +468,8 @@ class SessionManager:
                 "drift": sum(1 for a in merged if a["proxy_drift"]),
                 "requires_sign_in": sum(1 for a in merged if a["requires_sign_in"]),
                 "degraded_529": sum(1 for a in merged if a["hits_529_window"] > 0),
+                "missing_in_cpa": sum(1 for a in merged if a["missing_in_cpa"]),
+                "auto_pruned": auto_pruned_count,
             },
         }
 
@@ -534,6 +737,8 @@ class SessionManager:
                 target_cpa_name=cpa_name if mode == "relogin" else None,
                 oauth_state=oauth_res["state"],
                 vnc_ws_token=ws_token,
+                os_family=target_os,
+                identity_summary=summarize_identity(identity),
             )
             rt = ActiveLoginRuntime(
                 state=state,
@@ -555,17 +760,8 @@ class SessionManager:
             }
 
             try:
-                proc = await asyncio.create_subprocess_exec(
-                    *self._worker_command,
-                    stdin=asyncio.subprocess.PIPE,
-                    stdout=asyncio.subprocess.PIPE,
-                    stderr=asyncio.subprocess.PIPE,
-                    start_new_session=True,
-                )
+                proc = await self._spawn_login_worker(launch_payload)
                 rt.process = proc
-                assert proc.stdin is not None
-                proc.stdin.write((json.dumps(launch_payload) + "\n").encode("utf-8"))
-                await proc.stdin.drain()
 
                 rt.reader_task = asyncio.create_task(self._read_login_worker_events(session_id))
                 await asyncio.wait_for(rt.ready_event.wait(), timeout=45.0)
@@ -579,6 +775,122 @@ class SessionManager:
                 if isinstance(exc, SessionError):
                     raise
                 raise SessionError(redact_proxy_secrets(str(exc), [proxy]), status_code=502, code="worker_launch_failed") from exc
+
+    async def rotate_active_login_fingerprint(
+        self,
+        session_id: str,
+        *,
+        os_family: OsFamily | None = None,
+    ) -> LoginSessionState:
+        """Rotate fingerprint directly inside an active login workspace and restart browser."""
+        async with self._login_lock:
+            rt = self._sessions.get(session_id)
+            if not rt:
+                raise SessionError(f"Session {session_id} not found", status_code=404)
+            if rt.state.status not in ("starting", "awaiting_login", "error"):
+                raise SessionError(
+                    f"Cannot rotate fingerprint in session state {rt.state.status!r}",
+                    status_code=409,
+                    code="invalid_session_state",
+                )
+
+            cfg = self.store.get_config()
+            proxy = self.store.get_proxy(rt.state.proxy_id)
+            if not proxy:
+                raise SessionError(f"Proxy {rt.state.proxy_id} not found", status_code=404, code="proxy_not_found")
+
+            # Tear down old browser & pending OAuth state
+            if rt.timeout_task:
+                rt.timeout_task.cancel()
+                rt.timeout_task = None
+            if rt.reader_task:
+                rt.reader_task.cancel()
+                rt.reader_task = None
+            await self._kill_process_group(rt.process)
+            rt.process = None
+
+            cpa = self.get_cpa_client()
+            if rt.state.oauth_state:
+                try:
+                    await cpa.cancel_oauth_session(rt.state.oauth_state)
+                except Exception:
+                    pass
+
+            target_os: OsFamily = os_family or rt.os_family or cfg.default_os
+            new_identity = self._identity_generator(
+                os_family=target_os,
+                window=(cfg.display_width, cfg.display_height),
+            )
+
+            if rt.state.mode == "relogin" and rt.state.target_cpa_name:
+                target_rec = self.store.find_account_by_cpa_name(rt.state.target_cpa_name)
+                if target_rec is not None:
+                    await self.store.rotate_identity_and_wipe_profile(target_rec.account_key, new_identity)
+                    await self.store.save_account(
+                        target_rec.model_copy(
+                            update={
+                                "os_family": target_os,
+                                "last_identity_check": None,
+                                "updated_at": utc_now_iso(),
+                            }
+                        )
+                    )
+                    user_data_dir = self.store.profile_dir(target_rec.account_key)
+                else:
+                    sdir = await self.store.prepare_staging(session_id, new_identity)
+                    user_data_dir = sdir / "profile"
+            else:
+                sdir = await self.store.prepare_staging(session_id, new_identity)
+                user_data_dir = sdir / "profile"
+
+            try:
+                oauth_res = await cpa.start_codex_oauth(
+                    proxy_url=rt.proxy_url,
+                    target_name=rt.state.target_cpa_name if rt.state.mode == "relogin" else None,
+                )
+            except CPAClientError as exc:
+                rt.state.status = "error"
+                rt.state.error = redact_proxy_secrets(str(exc), [proxy])
+                rt.state.updated_at = utc_now_iso()
+                return rt.state
+
+            rt.os_family = target_os
+            rt.vnc_port = None
+            rt.ready_event = asyncio.Event()
+            rt.state.status = "starting"
+            rt.state.oauth_state = oauth_res["state"]
+            rt.state.vnc_ws_token = secrets.token_urlsafe(32)
+            rt.state.os_family = target_os
+            rt.state.identity_summary = summarize_identity(new_identity)
+            rt.state.pages = []
+            rt.state.error = None
+            rt.state.updated_at = utc_now_iso()
+
+            launch_payload = {
+                "mode": "login",
+                "auth_url": oauth_res["url"],
+                "proxy_url": rt.proxy_url,
+                "user_data_dir": str(user_data_dir),
+                "identity": new_identity,
+                "display_width": cfg.display_width,
+                "display_height": cfg.display_height,
+            }
+            try:
+                proc = await self._spawn_login_worker(launch_payload)
+                rt.process = proc
+                rt.reader_task = asyncio.create_task(self._read_login_worker_events(session_id))
+                await asyncio.wait_for(rt.ready_event.wait(), timeout=45.0)
+                if rt.state.status == "error":
+                    return rt.state
+                rt.timeout_task = asyncio.create_task(self._session_timeout_watchdog(session_id, cfg.login_timeout_sec))
+                return rt.state
+            except Exception as exc:
+                await self._kill_process_group(rt.process)
+                rt.process = None
+                rt.state.status = "error"
+                rt.state.error = redact_proxy_secrets(str(exc), [proxy])
+                rt.state.updated_at = utc_now_iso()
+                return rt.state
 
     async def _cleanup_failed_session(self, session_id: str) -> None:
         rt = self._sessions.get(session_id)
@@ -797,9 +1109,20 @@ class SessionManager:
                         last_login_at=now,
                     )
                     await self.store.promote_staging(session_id, rec, overwrite=False)
-                    # Belt-and-suspenders proxy sync
+                    # Belt-and-suspenders proxy sync + auto-enable websockets on new account
+                    cfg = self.store.get_config()
+                    patch_fields: dict[str, Any] = {}
                     if normalize_proxy_url_key(matched.get("proxy_url")) != normalize_proxy_url_key(rt.proxy_url):
-                        await cpa.patch_credential_proxy(cpa_name, rt.proxy_url)
+                        patch_fields["proxy_url"] = rt.proxy_url
+                    if cfg.enable_websockets_on_new:
+                        patch_fields["websockets"] = True
+                    if patch_fields:
+                        try:
+                            await cpa.patch_credential_fields(cpa_name, patch_fields)
+                        except Exception:
+                            # Keep proxy consistency strict if proxy_url needed patching
+                            if "proxy_url" in patch_fields:
+                                await cpa.patch_credential_proxy(cpa_name, rt.proxy_url)
 
                     rt.state.result_account_key = account_key
                     rt.state.result_cpa_name = cpa_name
@@ -809,6 +1132,10 @@ class SessionManager:
                 if rt.timeout_task:
                     rt.timeout_task.cancel()
                 await self._kill_process_group(rt.process)
+                if rt.state.mode == "new" and rt.state.status == "done" and rt.state.result_account_key:
+                    rt.state.auto_check_job_id = await self._maybe_trigger_auto_identity_check(
+                        rt.state.result_account_key
+                    )
                 return rt.state
             except Exception as exc:
                 rt.state.status = "error"
@@ -864,6 +1191,7 @@ class SessionManager:
             rt.state.result_cpa_name = updated.cpa_name
             rt.state.status = "done"
             rt.state.updated_at = now
+            rt.state.auto_check_job_id = await self._maybe_trigger_auto_identity_check(updated.account_key)
             return rt.state
 
         raise SessionError(f"Unsupported resolution: {resolution}", status_code=400)
@@ -894,8 +1222,67 @@ class SessionManager:
 
     # ---- Headless Background Browser Jobs (Score & Identity Check) ----
 
+    async def _maybe_trigger_auto_identity_check(self, account_key: str) -> str | None:
+        if not self.store.get_config().auto_identity_check_on_new:
+            return None
+        if self._bg_active or self._bg_lock.locked():
+            return None
+        try:
+            job = await self.start_identity_check_job(account_key)
+            return job.job_id
+        except Exception:
+            return None
+
     def get_job(self, job_id: str) -> BackgroundJobState | None:
         return self._jobs.get(job_id)
+
+    async def cancel_job(self, job_id: str) -> BackgroundJobState:
+        job = self._jobs.get(job_id)
+        if not job:
+            raise SessionError(f"Job {job_id} not found", status_code=404, code="job_not_found")
+        self._cancelled_jobs.add(job_id)
+        if job.status == "running":
+            job.status = "cancelled"
+            job.updated_at = utc_now_iso()
+            for proc in list(self._bg_processes):
+                await self._kill_process_group(proc)
+        return job
+
+    async def _score_single_proxy(self, proxy_id: str) -> ProxyScoreResult:
+        proxy = self.store.get_proxy(proxy_id)
+        if not proxy:
+            return ProxyScoreResult(status="error", error_code="proxy_deleted", error_message="Proxy deleted")
+        cfg = self.store.get_config()
+        try:
+            identity = self._identity_generator(
+                os_family=cfg.default_os,
+                window=(cfg.display_width, cfg.display_height),
+            )
+            payload = {
+                "mode": "score",
+                "proxy_url": proxy.build_url(redact=False),
+                "identity": identity,
+                "score_url": cfg.score_url,
+                "timeout_sec": cfg.score_timeout_sec,
+            }
+            ev = await self._run_oneshot_worker(payload, timeout=float(cfg.score_timeout_sec + 30))
+            score_res = ProxyScoreResult(
+                status=ev.get("status") if ev.get("status") in ("done", "timeout", "error") else "error",
+                score=ev.get("score"),
+                label=ev.get("label"),
+                exit_ip=ev.get("exit_ip"),
+                claude_ip=ev.get("claude_ip"),
+                raw_summary=ev.get("raw_summary"),
+                error_code=ev.get("error_code"),
+                error_message=ev.get("error_message"),
+            )
+        except Exception as exc:
+            err_msg = redact_proxy_secrets(str(exc), [proxy])
+            score_res = ProxyScoreResult(status="error", error_code="worker_error", error_message=err_msg)
+        latest_proxy = self.store.get_proxy(proxy_id)
+        if latest_proxy:
+            await self.store.upsert_proxy(latest_proxy.model_copy(update={"last_score": score_res}))
+        return score_res
 
     async def start_proxy_score_job(self, proxy_id: str) -> BackgroundJobState:
         proxy = self.store.get_proxy(proxy_id)
@@ -915,51 +1302,122 @@ class SessionManager:
         job = self._jobs[job_id]
         try:
             async with self._bg_lock:
-                proxy = self.store.get_proxy(proxy_id)
-                if not proxy:
+                score_res = await self._score_single_proxy(proxy_id)
+                if job_id in self._cancelled_jobs:
+                    job.status = "cancelled"
+                elif score_res.error_code == "worker_error":
                     job.status = "error"
-                    job.error = "Proxy deleted"
-                    job.updated_at = utc_now_iso()
-                    return
-                cfg = self.store.get_config()
-                try:
-                    identity = self._identity_generator(
-                        os_family=cfg.default_os,
-                        window=(cfg.display_width, cfg.display_height),
-                    )
-                    payload = {
-                        "mode": "score",
-                        "proxy_url": proxy.build_url(redact=False),
-                        "identity": identity,
-                        "score_url": cfg.score_url,
-                        "timeout_sec": cfg.score_timeout_sec,
-                    }
-                    ev = await self._run_oneshot_worker(payload, timeout=float(cfg.score_timeout_sec + 30))
-                    score_res = ProxyScoreResult(
-                        status=ev.get("status") if ev.get("status") in ("done", "timeout", "error") else "error",
-                        score=ev.get("score"),
-                        label=ev.get("label"),
-                        exit_ip=ev.get("exit_ip"),
-                        claude_ip=ev.get("claude_ip"),
-                        raw_summary=ev.get("raw_summary"),
-                        error_code=ev.get("error_code"),
-                        error_message=ev.get("error_message"),
-                    )
-                    latest_proxy = self.store.get_proxy(proxy_id)
-                    if latest_proxy:
-                        await self.store.upsert_proxy(latest_proxy.model_copy(update={"last_score": score_res}))
+                    job.error = score_res.error_message
+                else:
                     job.status = "done"
                     job.result = score_res.model_dump(mode="json")
-                except Exception as exc:
-                    err_msg = redact_proxy_secrets(str(exc), [proxy])
-                    score_res = ProxyScoreResult(status="error", error_code="worker_error", error_message=err_msg)
-                    latest_proxy = self.store.get_proxy(proxy_id)
-                    if latest_proxy:
-                        await self.store.upsert_proxy(latest_proxy.model_copy(update={"last_score": score_res}))
-                    job.status = "error"
-                    job.error = err_msg
                 job.updated_at = utc_now_iso()
         finally:
+            self._cancelled_jobs.discard(job_id)
+            self._bg_active = False
+
+    async def start_batch_proxy_score_job(
+        self,
+        *,
+        proxy_ids: list[str] | None = None,
+        only_unscored: bool = False,
+    ) -> BackgroundJobState:
+        all_proxies = self.store.list_proxies()
+        target_set = set(proxy_ids) if proxy_ids else None
+        targets = [p for p in all_proxies if target_set is None or p.id in target_set]
+        if only_unscored:
+            targets = [
+                p
+                for p in targets
+                if not (p.last_score and p.last_score.status == "done" and p.last_score.score is not None)
+            ]
+        if not targets:
+            raise SessionError("没有需要测纯净度的代理端口", status_code=400, code="no_proxies_to_score")
+        if self._bg_active or self._bg_lock.locked():
+            raise SessionError("Another background browser check is already running", status_code=409, code="bg_busy")
+
+        self._bg_active = True
+        job_id = f"job_{secrets.token_hex(6)}"
+        job = BackgroundJobState(
+            job_id=job_id,
+            kind="score_batch",
+            target_id="batch",
+            status="running",
+            progress={
+                "total": len(targets),
+                "completed": 0,
+                "succeeded": 0,
+                "failed": 0,
+                "current_proxy_id": targets[0].id,
+                "current_label": targets[0].label,
+            },
+        )
+        self._jobs[job_id] = job
+        asyncio.create_task(self._run_batch_proxy_score_task(job_id, [p.id for p in targets]))
+        return job
+
+    async def _run_batch_proxy_score_task(self, job_id: str, proxy_ids: list[str]) -> None:
+        job = self._jobs[job_id]
+        items: list[dict[str, Any]] = []
+        succeeded = 0
+        failed = 0
+        total = len(proxy_ids)
+        try:
+            async with self._bg_lock:
+                for idx, pid in enumerate(proxy_ids):
+                    if job_id in self._cancelled_jobs:
+                        job.status = "cancelled"
+                        break
+                    p_obj = self.store.get_proxy(pid)
+                    label = p_obj.label if p_obj else pid
+                    job.progress = {
+                        "total": total,
+                        "completed": idx,
+                        "succeeded": succeeded,
+                        "failed": failed,
+                        "current_proxy_id": pid,
+                        "current_label": label,
+                    }
+                    job.updated_at = utc_now_iso()
+                    res = await self._score_single_proxy(pid)
+                    if job_id in self._cancelled_jobs:
+                        job.status = "cancelled"
+                        break
+                    if res.status == "done" and res.score is not None:
+                        succeeded += 1
+                    else:
+                        failed += 1
+                    items.append(
+                        {
+                            "proxy_id": pid,
+                            "label": label,
+                            "status": res.status,
+                            "score": res.score,
+                            "error_message": res.error_message,
+                        }
+                    )
+                    job.progress = {
+                        "total": total,
+                        "completed": idx + 1,
+                        "succeeded": succeeded,
+                        "failed": failed,
+                        "current_proxy_id": pid if idx + 1 < total else None,
+                        "current_label": label if idx + 1 < total else None,
+                    }
+                    job.updated_at = utc_now_iso()
+                else:
+                    job.status = "done"
+
+                job.result = {
+                    "total": total,
+                    "completed": succeeded + failed,
+                    "succeeded": succeeded,
+                    "failed": failed,
+                    "items": items,
+                }
+                job.updated_at = utc_now_iso()
+        finally:
+            self._cancelled_jobs.discard(job_id)
             self._bg_active = False
 
     async def start_identity_check_job(self, account_key: str) -> BackgroundJobState:

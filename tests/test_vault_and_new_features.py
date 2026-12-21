@@ -1,0 +1,291 @@
+"""Tests for vault parsing/email-code extraction, overwrite_labels, batch scoring, pruning, rotate, and prewarm."""
+
+from __future__ import annotations
+
+import json
+import os
+import stat
+import time
+from pathlib import Path
+from typing import Any
+
+import httpx
+import pytest
+from fastapi.testclient import TestClient
+
+from cpa_clean_login.app import create_app
+from cpa_clean_login.cpa_client import CPAClient
+from cpa_clean_login.credentials_vault import (
+    extract_verification_code_from_response,
+    fetch_email_verification_code,
+    parse_credential_batch,
+    parse_credential_line,
+)
+from cpa_clean_login.models import (
+    AccountRecord,
+    AppConfig,
+    ClashYamlImportRequest,
+    ProxyRangeImportRequest,
+    SettingsUpdateRequest,
+)
+from cpa_clean_login.proxies import import_clash_yaml, import_port_range
+from cpa_clean_login.session_manager import SessionManager
+from cpa_clean_login.storage import StateStore, make_account_key
+from test_app_and_vnc import FakeCPAServer, _headers
+
+
+def test_default_os_is_macos(tmp_store: StateStore) -> None:
+    assert AppConfig().default_os == "macos"
+    app = create_app(store=tmp_store)
+    with TestClient(app) as client:
+        s = client.get("/api/settings", headers=_headers()).json()
+        assert s["default_os"] == "macos"
+        assert s["auto_identity_check_on_new"] is True
+        assert s["enable_websockets_on_new"] is True
+        assert s["auto_probe_on_add"] is True
+        assert s["prewarm_browser_worker"] is True
+
+
+def test_parse_credential_line_and_single_hyphens() -> None:
+    line = "my-user@icloud.com----pa-ss-word-1----JBSWY3DPEHPK3PXP----https://mail-api.example.com/get-code?u=my-user"
+    rec = parse_credential_line(line)
+    assert rec.email == "my-user@icloud.com"
+    assert rec.password == "pa-ss-word-1"
+    assert rec.totp_secret == "JBSWY3DPEHPK3PXP"
+    assert rec.email_code_url == "https://mail-api.example.com/get-code?u=my-user"
+
+    batch = parse_credential_batch(f"\n{line}\nbad-line-only\n")
+    assert len(batch["entries"]) == 1
+    assert len(batch["errors"]) == 1
+
+
+@pytest.mark.asyncio
+async def test_extract_and_fetch_email_verification_code() -> None:
+    code, field = extract_verification_code_from_response(json_data={"ok": True, "data": {"code": "482910"}})
+    assert code == "482910"
+    assert field == "data.code"
+
+    code2, field2 = extract_verification_code_from_response(
+        json_data={"subject": "Your OpenAI verification code is 739104"}
+    )
+    assert code2 == "739104"
+    assert field2 == "subject"
+
+    transport = httpx.MockTransport(
+        lambda _req: httpx.Response(200, json={"code": "551234", "msg": "ok"})
+    )
+    res = await fetch_email_verification_code(
+        "https://mail.example.com/code",
+        transport=transport,
+        allow_private_for_tests=True,
+    )
+    assert res["ok"] is True
+    assert res["code"] == "551234"
+    assert res["matched_field"] == "code"
+
+
+def test_vault_endpoints_and_permissions(tmp_store: StateStore) -> None:
+    app = create_app(store=tmp_store)
+    with TestClient(app) as client:
+        line = "alice-1@icloud.com----sec-ret----JBSWY3DPEHPK3PXP----https://mail.example.com/api"
+        imp = client.post("/api/vault/import", headers=_headers(), json={"text": line})
+        assert imp.status_code == 200
+        assert imp.json()["imported_count"] == 1
+
+        # Vault file must be 0600
+        mode = stat.S_IMODE(os.stat(tmp_store.vault_path).st_mode)
+        assert mode == 0o600
+
+        # List endpoint masks raw password/totp_secret
+        lst = client.get("/api/vault", headers=_headers()).json()["entries"]
+        assert len(lst) == 1
+        assert "sec-ret" not in json.dumps(lst)
+        assert lst[0]["has_password"] is True
+        assert lst[0]["has_totp"] is True
+
+        # Single fetch returns full record for active login filling
+        full = client.get("/api/vault/alice-1@icloud.com", headers=_headers()).json()["entry"]
+        assert full["password"] == "sec-ret"
+        assert full["totp_secret"] == "JBSWY3DPEHPK3PXP"
+
+        assert client.delete("/api/vault/alice-1@icloud.com", headers=_headers()).status_code == 200
+        assert client.get("/api/vault", headers=_headers()).json()["entries"] == []
+
+
+@pytest.mark.asyncio
+async def test_proxy_import_overwrite_labels(tmp_store: StateStore) -> None:
+    r1 = await import_port_range(
+        tmp_store,
+        ProxyRangeImportRequest(host="127.0.0.1", start_port=10001, count=1, label_prefix="old"),
+    )
+    assert r1["added_count"] == 1
+    assert tmp_store.list_proxies()[0].label == "old-10001"
+
+    # Without overwrite_labels -> skipped
+    r2 = await import_clash_yaml(
+        tmp_store,
+        ClashYamlImportRequest(
+            yaml_text="listeners:\n  - name: us-node\n    type: mixed\n    port: 10001\n    proxy: US-01\n",
+            overwrite_labels=False,
+        ),
+    )
+    assert r2["skipped_count"] == 1
+    assert tmp_store.list_proxies()[0].label == "old-10001"
+
+    # With overwrite_labels=True -> label updated!
+    r3 = await import_clash_yaml(
+        tmp_store,
+        ClashYamlImportRequest(
+            yaml_text="listeners:\n  - name: us-node\n    type: mixed\n    port: 10001\n    proxy: US-01\n",
+            overwrite_labels=True,
+        ),
+    )
+    assert r3["updated_count"] == 1
+    assert tmp_store.list_proxies()[0].label == "us-node (US-01)"
+
+
+def test_workspace_rotate_batch_score_and_prune_missing(
+    tmp_store: StateStore,
+    fake_worker_script: Path,
+    python_exe: str,
+    identity_generator: Any,
+) -> None:
+    fake_cpa = FakeCPAServer()
+    manager = SessionManager(
+        tmp_store,
+        cpa_client_factory=lambda base_url, key: CPAClient(base_url, key, transport=fake_cpa.transport()),
+        identity_generator=identity_generator,
+        worker_command=[python_exe, str(fake_worker_script)],
+        auto_probe_enabled=False,
+    )
+    app = create_app(store=tmp_store, session_manager=manager)
+
+    with TestClient(app) as client:
+        # Add 2 proxies
+        p1 = client.post(
+            "/api/proxies",
+            headers=_headers(),
+            json={"label": "p1", "protocol": "http", "host": "127.0.0.1", "port": 10011},
+        ).json()["proxy"]
+        p2 = client.post(
+            "/api/proxies",
+            headers=_headers(),
+            json={"label": "p2", "protocol": "http", "host": "127.0.0.1", "port": 10012},
+        ).json()["proxy"]
+
+        # 1. Batch score all 2 proxies
+        bj = client.post("/api/proxies/score-batch", headers=_headers(), json={"only_unscored": False}).json()["job"]
+        assert bj["kind"] == "score_batch"
+        for _ in range(60):
+            st = client.get(f"/api/jobs/{bj['job_id']}", headers=_headers()).json()["job"]
+            if st["status"] != "running":
+                break
+            time.sleep(0.05)
+        assert st["status"] == "done"
+        assert st["result"]["succeeded"] == 2
+
+        # only_unscored now returns 400 (no unscored left)
+        empty_batch = client.post("/api/proxies/score-batch", headers=_headers(), json={"only_unscored": True})
+        assert empty_batch.status_code == 400
+
+        # 2. Start login, rotate fingerprint directly in workspace -> new token, new OS
+        sess = client.post(
+            "/api/login/start",
+            headers=_headers(),
+            json={"mode": "new", "proxy_id": p1["id"], "os_family": "macos"},
+        ).json()["session"]
+        old_tok = sess["vnc_ws_token"]
+        old_state = sess["oauth_state"]
+
+        rot = client.post(
+            f"/api/login/{sess['session_id']}/rotate-fingerprint",
+            headers=_headers(),
+            json={"os_family": "windows"},
+        )
+        assert rot.status_code == 200
+        rot_sess = rot.json()["session"]
+        assert rot_sess["status"] == "awaiting_login"
+        assert rot_sess["os_family"] == "windows"
+        assert rot_sess["vnc_ws_token"] != old_tok
+        assert rot_sess["oauth_state"] != old_state
+
+        client.post(f"/api/login/{sess['session_id']}/cancel", headers=_headers())
+
+        # 3. Prune missing accounts (manual & auto)
+        stale_key = make_account_key("codex", "gone@example.com")
+        stale_rec = AccountRecord(
+            account_key=stale_key,
+            cpa_name="codex-gone@example.com.json",
+            email="gone@example.com",
+        )
+        import asyncio
+
+        asyncio.run(tmp_store.save_account(stale_rec))
+        accts_before = client.get("/api/accounts", headers=_headers()).json()
+        assert accts_before["stats"]["missing_in_cpa"] == 1
+
+        pruned = client.post("/api/accounts/prune-missing", headers=_headers()).json()
+        assert pruned["deleted_count"] == 1
+        assert tmp_store.get_account(stale_key) is None
+
+        # Auto-prune removes missing accounts on GET /api/accounts when enabled
+        asyncio.run(tmp_store.save_account(stale_rec))
+        client.put("/api/settings", headers=_headers(), json={"auto_prune_missing_accounts": True})
+        accts_after = client.get("/api/accounts", headers=_headers()).json()
+        assert accts_after["stats"]["auto_pruned"] == 1
+        assert accts_after["stats"]["missing_in_cpa"] == 0
+        assert tmp_store.get_account(stale_key) is None
+
+
+def test_standby_worker_prewarm_and_handoff(tmp_store: StateStore, tmp_path: Path, python_exe: str, identity_generator: Any) -> None:
+    """Verify SessionManager reuses a pre-warmed standby worker via launch_login."""
+    standby_script = tmp_path / "standby_worker.py"
+    standby_script.write_text(
+        """import json, socket, sys
+first = json.loads(sys.stdin.readline())
+if first.get("mode") == "standby":
+    sys.stdout.write(json.dumps({"event": "standby_ready", "display": ":199"}) + "\\n")
+    sys.stdout.flush()
+    cmd = json.loads(sys.stdin.readline())
+    assert cmd["cmd"] == "launch_login"
+    s = socket.socket()
+    s.bind(("127.0.0.1", 0))
+    s.listen(1)
+    sys.stdout.write(json.dumps({"event": "ready", "vnc_port": s.getsockname()[1]}) + "\\n")
+    sys.stdout.flush()
+    for line in sys.stdin:
+        if json.loads(line).get("cmd") == "close":
+            break
+    s.close()
+""",
+        encoding="utf-8",
+    )
+    fake_cpa = FakeCPAServer()
+    manager = SessionManager(
+        tmp_store,
+        cpa_client_factory=lambda base_url, key: CPAClient(base_url, key, transport=fake_cpa.transport()),
+        identity_generator=identity_generator,
+        worker_command=[python_exe, str(standby_script)],
+        enable_prewarm=True,
+        auto_probe_enabled=False,
+    )
+    app = create_app(store=tmp_store, session_manager=manager)
+    with TestClient(app) as client:
+        for _ in range(40):
+            if manager.get_prewarm_status()["ready"]:
+                break
+            time.sleep(0.05)
+        assert manager.get_prewarm_status()["ready"] is True
+
+        px = client.post(
+            "/api/proxies",
+            headers=_headers(),
+            json={"label": "pw-1", "protocol": "http", "host": "127.0.0.1", "port": 10020},
+        ).json()["proxy"]
+        sess = client.post(
+            "/api/login/start",
+            headers=_headers(),
+            json={"mode": "new", "proxy_id": px["id"]},
+        ).json()["session"]
+        assert sess["status"] == "awaiting_login"
+        client.post(f"/api/login/{sess['session_id']}/cancel", headers=_headers())

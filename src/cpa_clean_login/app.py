@@ -14,24 +14,36 @@ from fastapi.staticfiles import StaticFiles
 
 from .config import merge_settings_update, to_public_settings
 from .cpa_client import CPAClientError
+from .credentials_vault import (
+    fetch_email_verification_code,
+    parse_credential_batch,
+    summarize_vault_entry,
+)
 from .models import (
     AccountBindRequest,
     AccountRoutingUpdateRequest,
     ClashYamlImportRequest,
+    EmailCodeFetchRequest,
     LocalClashImportRequest,
     LoginCallbackRequest,
     LoginConflictResolveRequest,
     LoginFocusRequest,
     LoginPasteRequest,
+    LoginRotateFingerprintRequest,
     LoginStartRequest,
     PriorityGuardPolicyUpdate,
     PriorityGuardResetRequest,
     ProxyCreateRequest,
     ProxyRangeImportRequest,
+    ProxyScoreBatchRequest,
     ProxyUpdateRequest,
     RotateFingerprintRequest,
+    SavedAccountCredential,
     SettingsUpdateRequest,
     TotpRequest,
+    VaultImportRequest,
+    VaultParseRequest,
+    VaultUpsertRequest,
 )
 from .proxies import (
     compute_proxy_occupancy,
@@ -71,6 +83,7 @@ def create_app(
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
         manager.priority_guard.start()
+        manager.start_prewarm()
         try:
             yield
         finally:
@@ -127,6 +140,7 @@ def create_app(
             "data_dir": str(state_store.data_dir),
             "cpa": cpa_status,
             "environment": env,
+            "prewarm": manager.get_prewarm_status(),
             "active_login": manager.get_active_login_state(),
         }
 
@@ -172,21 +186,26 @@ def create_app(
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         await state_store.upsert_proxy(entry)
-        return {"proxy": entry.to_public().model_dump(mode="json")}
+        started = manager.schedule_auto_probe([entry.id])
+        return {"proxy": entry.to_public().model_dump(mode="json"), "auto_probe_started": started}
 
     @app.post("/api/proxies/import-range", dependencies=[Depends(require_admin)])
     async def api_import_range(body: ProxyRangeImportRequest) -> dict[str, Any]:
         try:
-            return await import_port_range(state_store, body)
+            res = await import_port_range(state_store, body)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+        res["auto_probe_started"] = manager.schedule_auto_probe(res.get("added_ids") or [])
+        return res
 
     @app.post("/api/proxies/import-clash", dependencies=[Depends(require_admin)])
     async def api_import_clash(body: ClashYamlImportRequest) -> dict[str, Any]:
         try:
-            return await import_clash_yaml(state_store, body)
+            res = await import_clash_yaml(state_store, body)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+        res["auto_probe_started"] = manager.schedule_auto_probe(res.get("added_ids") or [])
+        return res
 
     @app.get("/api/proxies/discover-clash", dependencies=[Depends(require_admin)])
     async def api_discover_clash() -> dict[str, Any]:
@@ -195,9 +214,11 @@ def create_app(
     @app.post("/api/proxies/import-local-clash", dependencies=[Depends(require_admin)])
     async def api_import_local_clash(body: LocalClashImportRequest) -> dict[str, Any]:
         try:
-            return await import_local_clash_file(state_store, body)
+            res = await import_local_clash_file(state_store, body)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+        res["auto_probe_started"] = manager.schedule_auto_probe(res.get("added_ids") or [])
+        return res
 
     @app.put("/api/proxies/{proxy_id}", dependencies=[Depends(require_admin)])
     async def api_update_proxy(proxy_id: str, body: ProxyUpdateRequest) -> dict[str, Any]:
@@ -236,6 +257,15 @@ def create_app(
         updated = await probe_proxies_batch(state_store, proxy_ids=proxy_ids)
         return {"probed_count": len(updated)}
 
+    @app.post("/api/proxies/score-batch", dependencies=[Depends(require_admin)])
+    async def api_score_proxies_batch(body: ProxyScoreBatchRequest | None = None) -> dict[str, Any]:
+        req = body or ProxyScoreBatchRequest()
+        job = await manager.start_batch_proxy_score_job(
+            proxy_ids=req.proxy_ids,
+            only_unscored=req.only_unscored,
+        )
+        return {"job": job.model_dump(mode="json")}
+
     @app.post("/api/proxies/{proxy_id}/score", dependencies=[Depends(require_admin)])
     async def api_score_proxy(proxy_id: str) -> dict[str, Any]:
         job = await manager.start_proxy_score_job(proxy_id)
@@ -248,11 +278,20 @@ def create_app(
             raise HTTPException(status_code=404, detail="Job not found")
         return {"job": job.model_dump(mode="json")}
 
+    @app.post("/api/jobs/{job_id}/cancel", dependencies=[Depends(require_admin)])
+    async def api_cancel_job(job_id: str) -> dict[str, Any]:
+        job = await manager.cancel_job(job_id)
+        return {"job": job.model_dump(mode="json")}
+
     # ---- Accounts ----
 
     @app.get("/api/accounts", dependencies=[Depends(require_admin)])
     async def api_list_accounts() -> dict[str, Any]:
         return await manager.list_merged_accounts()
+
+    @app.post("/api/accounts/prune-missing", dependencies=[Depends(require_admin)])
+    async def api_prune_missing_accounts() -> dict[str, Any]:
+        return await manager.prune_missing_accounts()
 
     @app.post("/api/accounts/{cpa_name}/bind", dependencies=[Depends(require_admin)])
     async def api_bind_account(cpa_name: str, body: AccountBindRequest) -> dict[str, Any]:
@@ -357,10 +396,90 @@ def create_app(
         state = await manager.resolve_conflict(session_id, body.resolution)
         return {"session": state.model_dump(mode="json")}
 
+    @app.post("/api/login/{session_id}/rotate-fingerprint", dependencies=[Depends(require_admin)])
+    async def api_login_rotate_fingerprint(
+        session_id: str,
+        body: LoginRotateFingerprintRequest | None = None,
+    ) -> dict[str, Any]:
+        state = await manager.rotate_active_login_fingerprint(
+            session_id,
+            os_family=body.os_family if body else None,
+        )
+        return {"session": state.model_dump(mode="json")}
+
     @app.post("/api/login/{session_id}/cancel", dependencies=[Depends(require_admin)])
     async def api_login_cancel(session_id: str) -> dict[str, Any]:
         state = await manager.cancel_login(session_id)
         return {"session": state.model_dump(mode="json")}
+
+    # ---- Account Credential Vault (aaa----bbb----ccc----ddd) ----
+
+    @app.get("/api/vault", dependencies=[Depends(require_admin)])
+    async def api_list_vault() -> dict[str, Any]:
+        entries = state_store.list_vault_entries()
+        return {"entries": [summarize_vault_entry(e) for e in entries]}
+
+    @app.get("/api/vault/{email}", dependencies=[Depends(require_admin)])
+    async def api_get_vault_entry(email: str) -> dict[str, Any]:
+        entry = state_store.get_vault_entry(email)
+        if not entry:
+            raise HTTPException(status_code=404, detail="Vault entry not found")
+        return {"entry": entry.model_dump(mode="json")}
+
+    @app.post("/api/vault/parse", dependencies=[Depends(require_admin)])
+    async def api_parse_vault(body: VaultParseRequest) -> dict[str, Any]:
+        parsed = parse_credential_batch(body.text)
+        return {
+            "entries": [e.model_dump(mode="json") for e in parsed["entries"]],
+            "errors": parsed["errors"],
+        }
+
+    @app.post("/api/vault/import", dependencies=[Depends(require_admin)])
+    async def api_import_vault(body: VaultImportRequest) -> dict[str, Any]:
+        parsed = parse_credential_batch(body.text)
+        if not parsed["entries"]:
+            err_msg = parsed["errors"][0]["error"] if parsed["errors"] else "未解析到有效凭据"
+            raise HTTPException(status_code=400, detail=err_msg)
+        saved = await state_store.upsert_vault_entries(parsed["entries"])
+        return {
+            "imported_count": len(saved),
+            "emails": [e.email for e in saved],
+            "errors": parsed["errors"],
+        }
+
+    @app.put("/api/vault/{email}", dependencies=[Depends(require_admin)])
+    async def api_upsert_vault_entry(email: str, body: VaultUpsertRequest) -> dict[str, Any]:
+        target_email = (body.email or email).strip()
+        entry = SavedAccountCredential(
+            email=target_email,
+            password=body.password,
+            totp_secret=body.totp_secret.strip(),
+            email_code_url=body.email_code_url.strip(),
+            note=body.note.strip(),
+        )
+        saved = await state_store.upsert_vault_entries([entry])
+        return {"entry": saved[0].model_dump(mode="json")}
+
+    @app.delete("/api/vault/{email}", dependencies=[Depends(require_admin)])
+    async def api_delete_vault_entry(email: str) -> dict[str, Any]:
+        deleted = await state_store.delete_vault_entry(email)
+        if not deleted:
+            raise HTTPException(status_code=404, detail="Vault entry not found")
+        return {"deleted": True}
+
+    @app.post("/api/vault/fetch-email-code", dependencies=[Depends(require_admin)])
+    async def api_fetch_email_code(body: EmailCodeFetchRequest) -> dict[str, Any]:
+        proxy_url: str | None = None
+        if body.proxy_id:
+            px = state_store.get_proxy(body.proxy_id)
+            if px:
+                proxy_url = px.build_url(redact=False)
+        try:
+            return await fetch_email_verification_code(body.url, proxy_url=proxy_url)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail=f"提取验证码失败: {exc}") from exc
 
     # ---- WebSocket VNC RFB Bridge ----
 

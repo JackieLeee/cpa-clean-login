@@ -82,6 +82,7 @@ def _normalize_credential_item(item: dict[str, Any]) -> dict[str, Any]:
         "proxy_url": proxy_url,
         "priority": _parse_optional_int(item.get("priority")),
         "weight": _parse_optional_int(item.get("weight")),
+        "websockets": item.get("websockets") if isinstance(item.get("websockets"), bool) else None,
         "disabled": bool(item.get("disabled", False)),
         "unavailable": bool(item.get("unavailable", False)),
         "status": item.get("status"),
@@ -180,6 +181,7 @@ class CPAClient:
                         entry.get("proxy_url") is not None
                         and entry.get("priority") is not None
                         and entry.get("weight") is not None
+                        and entry.get("websockets") is not None
                     ) or not entry.get("name"):
                         return
                     if not entry["name"].lower().endswith(".json"):
@@ -203,6 +205,8 @@ class CPAClient:
                                         entry["priority"] = _parse_optional_int(file_json.get("priority"))
                                     if entry.get("weight") is None:
                                         entry["weight"] = _parse_optional_int(file_json.get("weight"))
+                                    if entry.get("websockets") is None and isinstance(file_json.get("websockets"), bool):
+                                        entry["websockets"] = file_json["websockets"]
                         except Exception:
                             # Best-effort hydration; keep credential visible even if download fails
                             pass
@@ -292,6 +296,10 @@ class CPAClient:
         """Sync proxy_url onto an existing CPA credential via PATCH /v8/management/credentials/fields."""
         clean_proxy = _validate_proxy_url_nonempty(proxy_url)
         return await self.patch_credential_fields(name, {"proxy_url": clean_proxy})
+
+    async def patch_credential_websockets(self, name: str, enabled: bool = True) -> dict[str, Any]:
+        """Enable or disable per-credential websockets transport flag on CPA."""
+        return await self.patch_credential_fields(name, {"websockets": bool(enabled)})
 
     async def patch_credential_routing(
         self,

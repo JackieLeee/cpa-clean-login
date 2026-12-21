@@ -99,23 +99,32 @@ async def import_port_range(store: StateStore, req: ProxyRangeImportRequest) -> 
     validate_proxy_parts(req.protocol, req.host, req.start_port, req.username, req.password)
 
     existing = store.list_proxies()
-    seen = {_proxy_dedup_key(p.protocol, p.host, p.port) for p in existing}
+    index_by_key = {_proxy_dedup_key(p.protocol, p.host, p.port): idx for idx, p in enumerate(existing)}
 
     added: list[ProxyEntry] = []
+    updated_labels = 0
     skipped = 0
+    dirty = False
     prefix = req.label_prefix.strip() or "clash"
     now = utc_now_iso()
 
     for idx in range(req.count):
         port = req.start_port + idx
+        label = f"{prefix}-{port}"
         key = _proxy_dedup_key(req.protocol, req.host, port)
-        if key in seen:
-            skipped += 1
+        if key in index_by_key:
+            cur_idx = index_by_key[key]
+            cur = existing[cur_idx]
+            if req.overwrite_labels and label != cur.label:
+                existing[cur_idx] = cur.model_copy(update={"label": label, "updated_at": now})
+                updated_labels += 1
+                dirty = True
+            else:
+                skipped += 1
             continue
-        seen.add(key)
         entry = ProxyEntry(
             id=f"px_{secrets.token_hex(6)}",
-            label=f"{prefix}-{port}",
+            label=label,
             protocol=req.protocol,
             host=req.host.strip(),
             port=port,
@@ -125,14 +134,17 @@ async def import_port_range(store: StateStore, req: ProxyRangeImportRequest) -> 
             created_at=now,
             updated_at=now,
         )
+        index_by_key[key] = len(existing)
         added.append(entry)
         existing.append(entry)
+        dirty = True
 
-    if added:
+    if dirty:
         await store.save_proxies(existing)
 
     return {
         "added_count": len(added),
+        "updated_count": updated_labels,
         "skipped_count": skipped,
         "added_ids": [p.id for p in added],
     }
@@ -222,9 +234,11 @@ async def import_clash_yaml(store: StateStore, req: ClashYamlImportRequest) -> d
         raise ValueError("No supported listeners (mixed/http/socks) found in Clash YAML")
 
     existing = store.list_proxies()
-    seen = {_proxy_dedup_key(p.protocol, p.host, p.port) for p in existing}
+    index_by_key = {_proxy_dedup_key(p.protocol, p.host, p.port): idx for idx, p in enumerate(existing)}
     added: list[ProxyEntry] = []
+    updated_labels = 0
     skipped = 0
+    dirty = False
     now = utc_now_iso()
 
     for item in candidates:
@@ -232,10 +246,16 @@ async def import_clash_yaml(store: StateStore, req: ClashYamlImportRequest) -> d
             item["protocol"], item["host"], item["port"], item["username"], item["password"]
         )
         key = _proxy_dedup_key(proto, host, port)
-        if key in seen:
-            skipped += 1
+        if key in index_by_key:
+            cur_idx = index_by_key[key]
+            cur = existing[cur_idx]
+            if req.overwrite_labels and item["label"] != cur.label:
+                existing[cur_idx] = cur.model_copy(update={"label": item["label"], "updated_at": now})
+                updated_labels += 1
+                dirty = True
+            else:
+                skipped += 1
             continue
-        seen.add(key)
         entry = ProxyEntry(
             id=f"px_{secrets.token_hex(6)}",
             label=item["label"],
@@ -248,14 +268,17 @@ async def import_clash_yaml(store: StateStore, req: ClashYamlImportRequest) -> d
             created_at=now,
             updated_at=now,
         )
+        index_by_key[key] = len(existing)
         added.append(entry)
         existing.append(entry)
+        dirty = True
 
-    if added:
+    if dirty:
         await store.save_proxies(existing)
 
     return {
         "added_count": len(added),
+        "updated_count": updated_labels,
         "skipped_count": skipped,
         "added_ids": [p.id for p in added],
     }
@@ -443,6 +466,7 @@ async def import_local_clash_file(
         ClashYamlImportRequest(
             yaml_text=yaml_text,
             default_host=req.default_host.strip() or "127.0.0.1",
+            overwrite_labels=req.overwrite_labels,
         ),
     )
     return {**res, "config_path": str(chosen)}
