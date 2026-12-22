@@ -5,6 +5,7 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from typing import Any, Literal
 from urllib.parse import quote
+import uuid
 
 from pydantic import BaseModel, Field, field_validator
 
@@ -784,6 +785,61 @@ class HealthProbeUpdate(BaseModel):
     exclude_patterns: list[str] | None = None
 
 
+class ModelRoutingRule(BaseModel):
+    """Per-model exposure cap, selection priority, gates, and isolation rule."""
+
+    id: str = ""
+    model: str = "gpt-6.3-astra"
+    enabled: bool = True
+    exposure_mode: Literal["all", "percent", "count"] = "percent"
+    exposure_percent: int = Field(default=30, ge=1, le=100)
+    exposure_count: int = Field(default=5, ge=1, le=1000)
+    min_accounts: int = Field(default=1, ge=0, le=1000)
+    selection_strategy: Literal[
+        "balanced_health", "cleanest_proxy", "oldest_first", "most_quota", "plan_tier"
+    ] = "balanced_health"
+    isolation_mode: Literal["shared_spillover", "dedicated_exclusive"] = "shared_spillover"
+    exclusive_block_models: list[str] = Field(default_factory=list)
+    require_audio_ok: bool = True
+    require_candy_ok: bool = False
+    min_account_age_days: int = Field(default=0, ge=0, le=3650)
+    max_weekly_used_pct: int = Field(default=100, ge=10, le=100)
+    max_five_hour_used_pct: int = Field(default=100, ge=10, le=100)
+    min_proxy_cleanliness: int = Field(default=0, ge=0, le=100)
+    tier_priority: int | None = Field(default=None, ge=-1000, le=100000)
+    tier_weight: int | None = Field(default=None, ge=0, le=1000000)
+
+    @field_validator("id", mode="before")
+    @classmethod
+    def ensure_id(cls, value: Any) -> str:
+        text = str(value or "").strip()
+        return text if text else f"mr_{uuid.uuid4().hex[:8]}"
+
+    @field_validator("model")
+    @classmethod
+    def normalize_model(cls, value: str) -> str:
+        return (value or "").strip() or "gpt-6.3-astra"
+
+    @field_validator("exclusive_block_models")
+    @classmethod
+    def normalize_block_models(cls, value: list[str]) -> list[str]:
+        return _normalize_str_list(value)
+
+
+class ModelRoutingConfig(BaseModel):
+    """Global config for fine-grained per-model routing rules."""
+
+    enabled: bool = False
+    sticky_hysteresis_bonus: float = Field(default=15.0, ge=0.0, le=100.0)
+    rules: list[ModelRoutingRule] = Field(default_factory=list)
+
+
+class ModelRoutingUpdate(BaseModel):
+    enabled: bool | None = None
+    sticky_hysteresis_bonus: float | None = Field(default=None, ge=0.0, le=100.0)
+    rules: list[ModelRoutingRule] | None = None
+
+
 class ProtectionPolicy(BaseModel):
     """Unified anti-ban protection and scheduling policy."""
 
@@ -793,6 +849,7 @@ class ProtectionPolicy(BaseModel):
     overload_529: Overload529Config = Field(default_factory=Overload529Config)
     cooldown: CooldownConfig = Field(default_factory=CooldownConfig)
     health_probe: HealthProbeConfig = Field(default_factory=HealthProbeConfig)
+    model_routing: ModelRoutingConfig = Field(default_factory=ModelRoutingConfig)
     notifications: NotificationConfig = Field(default_factory=NotificationConfig)
 
 
@@ -803,6 +860,7 @@ class ProtectionPolicyUpdate(BaseModel):
     overload_529: Overload529Update | None = None
     cooldown: CooldownUpdate | None = None
     health_probe: HealthProbeUpdate | None = None
+    model_routing: ModelRoutingUpdate | None = None
     notifications: NotificationConfigUpdate | None = None
 
 
@@ -873,6 +931,7 @@ class ProtectionState(BaseModel):
     last_health_summary: str | None = None
     last_error: str | None = None
     accounts: dict[str, ProtectionAccountRecord] = Field(default_factory=dict)
+    model_rule_memberships: dict[str, list[str]] = Field(default_factory=dict)
     recent_events: list[ProtectionEvent] = Field(default_factory=list)
 
 

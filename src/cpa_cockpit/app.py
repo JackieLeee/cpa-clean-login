@@ -70,6 +70,7 @@ from .proxies import (
     probe_proxies_batch,
     update_proxy_entry,
 )
+from .model_routing import build_model_routing_template
 from .proxy_scoring import score_all_proxies, sync_proxy_account_ledger
 from .session_manager import SessionError, SessionManager
 from .storage import StateStore
@@ -440,6 +441,50 @@ def create_app(
     @app.put("/api/protection/policy", dependencies=[Depends(require_admin)])
     async def api_update_protection_policy(body: ProtectionPolicyUpdate) -> dict[str, Any]:
         return await manager.protection.update_policy(body)
+
+    @app.post("/api/protection/simulate", dependencies=[Depends(require_admin)])
+    async def api_protection_simulate(body: ProtectionPolicyUpdate | None = None) -> dict[str, Any]:
+        cpa_creds: list[dict[str, Any]] = []
+        try:
+            cpa_creds = await manager.get_cached_codex_credentials(include_proxy_url=True)
+        except Exception:
+            cpa_creds = []
+        local_accounts = state_store.list_accounts()
+        local_created_map = {a.cpa_name: a.created_at for a in local_accounts}
+        proxy_scores = manager.build_proxy_score_map(cpa_creds, local_accounts=local_accounts)
+        return await manager.protection.simulate_policy(
+            body,
+            creds=cpa_creds if cpa_creds else None,
+            proxy_scores=proxy_scores,
+            local_created_map=local_created_map,
+        )
+
+    @app.post("/api/protection/model-routing/apply", dependencies=[Depends(require_admin)])
+    async def api_protection_model_routing_apply() -> dict[str, Any]:
+        cpa_creds = await manager.get_cached_codex_credentials(include_proxy_url=True)
+        local_accounts = state_store.list_accounts()
+        local_created_map = {a.cpa_name: a.created_at for a in local_accounts}
+        proxy_scores = manager.build_proxy_score_map(cpa_creds, local_accounts=local_accounts)
+        res = await manager.protection.reconcile_model_routing(
+            creds=cpa_creds,
+            proxy_scores=proxy_scores,
+            local_created_map=local_created_map,
+        )
+        manager.invalidate_cpa_cache()
+        return res
+
+    @app.get("/api/protection/model-routing/template/{template_name}", dependencies=[Depends(require_admin)])
+    async def api_protection_model_routing_template(template_name: str) -> dict[str, Any]:
+        models: list[str] | None = None
+        try:
+            models = await manager.get_cpa_client().list_codex_models()
+        except Exception:
+            models = None
+        try:
+            tpl = build_model_routing_template(template_name, available_models=models)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return tpl.model_dump(mode="json")
 
     @app.post("/api/protection/preset/{preset_name}", dependencies=[Depends(require_admin)])
     async def api_apply_protection_preset(preset_name: str) -> dict[str, Any]:

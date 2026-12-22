@@ -1,12 +1,22 @@
 // Protection Control Center v2 ES Module
 // Manages unified /api/protection/* views: 4-defense audit + optional CPA config.yaml writer,
 // 3 decoupled schedulers (quota / 529 / deep health), quarantine queue, presets, flat policy form,
-// dynamic 529 tier editor, and filterable event timeline.
+// per-model routing rules, live sandbox diff preview, complex SVG flowchart, and event timeline.
+
+import { FLOW_SCENARIOS, LANE_META, renderFlowchartSvg } from './flowchart.js';
 
 export function createProtectionController(ctx) {
-  const { $, api, escapeHtml, showToast, openModal, closeModal, onReloadAccounts, onSwitchTab } = ctx;
+  const {
+    $, api, escapeHtml, showToast, openModal, closeModal,
+    onReloadAccounts, onSwitchTab, getCodexModels, getAccountsMeta,
+  } = ctx;
   let wfSimTimer = null;
-  let wfSimRound = 0;
+  let wfActiveScenario = null;
+  let sandboxMode = 'draft';
+  let sandboxCollapsed = false;
+  let simTimer = null;
+  let lastSimResult = null;
+  let draftModelRules = [];
 
   let subTab = 'overview';
   let eventCategory = 'all';
@@ -144,7 +154,11 @@ export function createProtectionController(ctx) {
     document.querySelectorAll('#tab-protection .prot-subpanel').forEach((panel) => {
       panel.classList.toggle('hidden', panel.dataset.psubpanel !== name);
     });
-    if (name === 'policy' && !dirty) hydratePolicyForm();
+    if (name === 'policy') {
+      if (!dirty) hydratePolicyForm();
+      renderSandbox();
+      scheduleSimulate(60);
+    }
     if (name === 'events') renderEvents();
   }
 
@@ -336,153 +350,141 @@ export function createProtectionController(ctx) {
     );
   }
 
+  function deriveFallbackFlow(snap) {
+    const c = snap?.counts || {};
+    const accts = Object.values(snap?.accounts || {});
+    let warn5h = 0;
+    for (const a of accts) {
+      if (a.protection_label === '5h 预警分流') warn5h += 1;
+    }
+    const flagship = Math.max(0, (c.healthy || 0) - warn5h);
+    const offline = (c.disabled || 0) + (c.requires_sign_in || 0);
+    const fallback = (snap?.policy?.health_probe?.degrade_action || 'model_isolate') === 'model_isolate'
+      ? (c.health_degraded || 0)
+      : 0;
+    const cd = (c.cooldown || 0) + ((snap?.policy?.health_probe?.degrade_action === 'full_isolate') ? (c.health_degraded || 0) : 0);
+    return {
+      lane_counts: {
+        total: accts.length,
+        flagship,
+        standard: 0,
+        fallback,
+        warning_5h: warn5h,
+        overload_529: c.overload_529 || 0,
+        quota_brake: c.quota_brake || 0,
+        cooldown: cd,
+        offline,
+      },
+      lane_accounts: {},
+      primary_rule: null,
+    };
+  }
+
+  function openLaneAccountsModal(nodeKey, flow) {
+    if (nodeKey === 'entry' || nodeKey === 'auth' || nodeKey === 'gate' || nodeKey === 'triage') {
+      if (nodeKey === 'gate' || nodeKey === 'triage') setSubTab('policy');
+      else if (onSwitchTab) onSwitchTab('accounts');
+      return;
+    }
+    if (nodeKey === 'working') {
+      if (onSwitchTab) onSwitchTab('accounts');
+      return;
+    }
+    const laneNames = flow?.lane_accounts?.[nodeKey] || [];
+    const meta = LANE_META[nodeKey] || { label: nodeKey };
+    if (!laneNames.length) {
+      showToast(`「${meta.label}」当前暂无账号`);
+      return;
+    }
+    openModal(
+      `${meta.label}（${laneNames.length} 个账号）`,
+      `<div style="max-height:360px;overflow:auto;display:flex;flex-direction:column;gap:6px;">
+        ${laneNames.map((n) => `<div class="migration-row"><strong class="cell-ellipsis">${escapeHtml(n)}</strong></div>`).join('')}
+      </div>`
+    );
+  }
+
   function renderWorkflowStage() {
     const stage = $('protWorkflowStage');
     const snap = localState.snapshot;
     if (!stage || !snap) return;
-    const pol = snap.policy || {};
-    const qg = pol.quota_guard || {};
-    const hp = pol.health_probe || {};
-    const counts = snap.counts || {};
-    const accts = Object.values(snap.accounts || {});
-    const total = accts.length;
-    const modelName = hp.model || 'gpt-6.3-astra';
-    const isModelIso = (hp.degrade_action || 'model_isolate') === 'model_isolate';
-
-    let fiveHourYield = 0;
-    let modelIsolated = 0;
-    for (const a of accts) {
-      if (a.protection_label === '5h 预警分流') fiveHourYield += 1;
-      if ((a.isolated_models || []).length > 0) modelIsolated += 1;
-    }
-    const healthyFull = Math.max(0, (counts.healthy || 0) - fiveHourYield);
-    const overloadCnt = counts.overload_529 || 0;
-    const quarantineCnt = (counts.cooldown || 0) + (counts.quota_brake || 0);
-    const healthBadCnt = counts.health_degraded || 0;
-
-    const arrowSvg = (idx) => `<div class="wf-connector" data-wf-edge="${idx}">
-      <svg viewBox="0 0 34 24" aria-hidden="true">
-        <line x1="2" y1="12" x2="26" y2="12" class="wf-flow-line" data-wf-line="${idx}"></line>
-        <polyline points="21,7 28,12 21,17" fill="none" stroke="var(--accent)" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" opacity="0.85"></polyline>
-      </svg>
-    </div>`;
+    const meta = typeof getAccountsMeta === 'function' ? (getAccountsMeta() || {}) : {};
+    const activeFlow = meta.routingFlow || deriveFallbackFlow(snap);
+    const workingSummary = meta.liveWorkSummary || { working_accounts: 0, active_sessions: 0 };
 
     stage.innerHTML = `
-      <div class="wf-header">
+      <div class="wf-header" style="flex-wrap:wrap;gap:8px;">
         <div class="wf-title">
-          <span>智能风控与分流实时流水线</span>
+          <span>全链路智能风控与模型分流流程图</span>
           <span class="wf-live-pill"><span class="ar-dot"></span>LIVE</span>
         </div>
-        <div class="btn-row">
-          <button type="button" class="btn btn-secondary btn-sm" id="protWfSimBtn">▶ 模拟请求流转</button>
+        <div class="fc-sim-toolbar" id="protFcSimToolbar">
+          <span class="muted" style="font-size:11.5px;">演练场景：</span>
+          ${FLOW_SCENARIOS.map((sc) => `<button type="button" class="btn btn-secondary btn-sm fc-sim-btn ${wfActiveScenario === sc.id ? 'active' : ''}" data-sc-id="${sc.id}">▶ ${escapeHtml(sc.label)}</button>`).join('')}
         </div>
       </div>
-      <div class="wf-canvas">
-        <button type="button" class="wf-node wf-cyan" data-wf-step="0" data-wf-jump="accounts">
-          <div class="wf-node-head"><span class="wf-icon">🚪</span><span class="wf-count">${total}</span></div>
-          <div class="wf-node-title">1. CPA 网关入口</div>
-          <div class="wf-node-desc">会话粘性锁定 · 防跨号连坐</div>
-        </button>
-        ${arrowSvg(0)}
-        <button type="button" class="wf-node wf-warn" data-wf-step="1" data-wf-jump="policy">
-          <div class="wf-node-head"><span class="wf-icon">🛡️</span><span class="wf-count">${fiveHourYield + overloadCnt}</span></div>
-          <div class="wf-node-title">2. 5h / 529 闸门</div>
-          <div class="wf-node-desc">5h ${qg.five_hour_warn_pct ?? 65}%→${qg.five_hour_limit_pct ?? 80}% · 活跃增量探测</div>
-        </button>
-        ${arrowSvg(1)}
-        <button type="button" class="wf-node wf-cyan" data-wf-step="2" data-wf-jump="policy">
-          <div class="wf-node-head"><span class="wf-icon">🩺</span><span class="wf-count">${healthBadCnt}</span></div>
-          <div class="wf-node-title">3. 音频/糖果分诊</div>
-          <div class="wf-node-desc">探测 <code>${escapeHtml(modelName)}</code></div>
-        </button>
-        ${arrowSvg(2)}
-        <button type="button" class="wf-node wf-ok" data-wf-step="3" data-wf-jump="accounts">
-          <div class="wf-node-head"><span class="wf-icon">🔀</span><span class="wf-count">${healthyFull}${modelIsolated ? ` / ${modelIsolated}分流` : ''}</span></div>
-          <div class="wf-node-title">4. 模型分流器</div>
-          <div class="wf-node-desc">${isModelIso ? `异常仅屏蔽旗舰，其余模型继续服务` : '异常整号摘流（P:0 W:0）'}</div>
-        </button>
-        ${arrowSvg(3)}
-        <button type="button" class="wf-node wf-purple" data-wf-step="4" data-wf-jump="quarantine">
-          <div class="wf-node-head"><span class="wf-icon">🌙</span><span class="wf-count">${quarantineCnt}</span></div>
-          <div class="wf-node-title">5. 静置恢复池</div>
-          <div class="wf-node-desc">触顶/过载休眠，到期自动回归</div>
-        </button>
-      </div>
+      <div id="protFcCanvasHost"></div>
       <div id="protWfSimBar" class="wf-sim-bar">
-        <span>💡 点击任意节点快速跳转，或点右上角 <strong>「模拟请求流转」</strong> 观看请求如何避开异常与耗尽账号。</span>
+        <span>💡 点击任意节点可查看对应分池账号或跳转策略配置；点击上方演练按钮观看请求沿分支路径实时流转。</span>
       </div>`;
 
-    stage.querySelectorAll('.wf-node[data-wf-jump]').forEach((node) => {
-      node.addEventListener('click', () => {
-        const target = node.dataset.wfJump;
-        if (target === 'policy') setSubTab('policy');
-        else if (target === 'accounts' && onSwitchTab) onSwitchTab('accounts');
-        else if (target === 'quarantine') {
-          document.getElementById('protQuarantineBody')?.scrollIntoView({ behavior: 'smooth', block: 'center' });
-        }
-      });
+    const host = stage.querySelector('#protFcCanvasHost');
+    renderFlowchartSvg(host, {
+      flow: activeFlow,
+      policy: snap.policy || {},
+      workingSummary,
+      uid: 'overview',
+      onNodeClick: (key) => openLaneAccountsModal(key, activeFlow),
     });
 
-    stage.querySelector('#protWfSimBtn')?.addEventListener('click', () => runWorkflowSimulation(modelName, isModelIso));
+    stage.querySelectorAll('.fc-sim-btn[data-sc-id]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const sc = FLOW_SCENARIOS.find((x) => x.id === btn.dataset.scId);
+        if (sc) runWorkflowSimulation(sc);
+      });
+    });
   }
 
-  function runWorkflowSimulation(modelName, isModelIso) {
+  function runWorkflowSimulation(scenario) {
     const stage = $('protWorkflowStage');
     const bar = $('protWfSimBar');
-    if (!stage || !bar) return;
+    if (!stage || !bar || !scenario) return;
     if (wfSimTimer) {
       clearInterval(wfSimTimer);
       wfSimTimer = null;
     }
-    const isFallbackScenario = wfSimRound % 2 === 1;
-    wfSimRound += 1;
-
-    const steps = isFallbackScenario
-      ? [
-          { node: 0, edge: -1, text: `📥 收到新请求（模型 ${modelName}），正在按会话粘性挑选账号…` },
-          { node: 1, edge: 0, text: `🛡️ 账号 A 的 5h 已用 72% 触发预警分流（自动降权），新会话平滑转向空闲账号 B！` },
-          { node: 2, edge: 1, text: `🩺 发现账号 B 对 ${modelName} 音频探针拒收…` },
-          {
-            node: 3,
-            edge: 2,
-            text: isModelIso
-              ? `🔀 模型分流生效：账号 B 仅屏蔽 ${modelName}（仍可跑 gpt-5.4 / codex），本次请求自动路由至健康旗舰账号 C ✓`
-              : `🔀 整号摘流生效：账号 B 已切 P:0 W:0，请求切换至健康账号 C ✓`,
-          },
-          { node: 4, edge: 3, text: `🌙 模拟完成：满额/多次 529 账号留在静置池养号，窗口重置后自动满血回归！` },
-        ]
-      : [
-          { node: 0, edge: -1, text: `📥 收到新 Codex 会话请求，CPA 网关绑定粘性账号，严防跨号连坐…` },
-          { node: 1, edge: 0, text: `🛡️ 5h / 周额度余量充裕，近窗口 529 = 0，绿灯放行！` },
-          { node: 2, edge: 1, text: `🩺 音频探针 + 糖果推理全部通过，状态满血！` },
-          { node: 3, edge: 2, text: `🔀 直达旗舰通道（P:100 W:10），高速响应并持续复用会话缓存 ✓` },
-        ];
+    wfActiveScenario = scenario.id;
+    stage.querySelectorAll('.fc-sim-btn').forEach((b) => {
+      b.classList.toggle('active', b.dataset.scId === scenario.id);
+    });
 
     const clearHighlights = () => {
-      stage.querySelectorAll('.wf-node').forEach((n) => n.classList.remove('wf-active-sim'));
-      stage.querySelectorAll('.wf-flow-line').forEach((l) => l.classList.remove('active-sim'));
+      stage.querySelectorAll('.fc-node').forEach((n) => n.classList.remove('fc-node-active-sim'));
+      stage.querySelectorAll('[data-fc-edge]').forEach((l) => l.classList.remove('fc-edge-sim'));
     };
 
     let idx = 0;
     const tick = () => {
       clearHighlights();
-      if (idx >= steps.length) {
+      if (idx >= scenario.steps.length) {
         clearInterval(wfSimTimer);
         wfSimTimer = null;
+        wfActiveScenario = null;
         bar.classList.remove('running');
+        stage.querySelectorAll('.fc-sim-btn').forEach((b) => b.classList.remove('active'));
         return;
       }
-      const cur = steps[idx];
-      stage.querySelector(`.wf-node[data-wf-step="${cur.node}"]`)?.classList.add('wf-active-sim');
-      if (cur.edge >= 0) {
-        stage.querySelector(`.wf-flow-line[data-wf-line="${cur.edge}"]`)?.classList.add('active-sim');
+      const cur = scenario.steps[idx];
+      stage.querySelector(`.fc-node[data-fc-node="${cur.node}"]`)?.classList.add('fc-node-active-sim');
+      if (cur.edge) {
+        stage.querySelector(`[data-fc-edge="${cur.edge}"]`)?.classList.add('fc-edge-sim');
       }
       bar.classList.add('running');
       bar.textContent = cur.text;
       idx += 1;
     };
     tick();
-    wfSimTimer = setInterval(tick, 1450);
+    wfSimTimer = setInterval(tick, 1400);
   }
 
   function renderOverview() {
@@ -676,6 +678,353 @@ export function createProtectionController(ctx) {
   function setDirty(flag) {
     dirty = flag;
     $('protPolicySaveBar')?.classList.toggle('hidden', !dirty);
+    const db = $('protSandboxDirtyBadge');
+    if (db) {
+      db.className = dirty ? 'pill pill-warn pill-xs' : 'pill pill-muted pill-xs';
+      db.textContent = dirty ? '草案未保存（实时预演中）' : '与生效态一致';
+    }
+    if (dirty) scheduleSimulate(250);
+  }
+
+  function getAvailableModels() {
+    const list = typeof getCodexModels === 'function' ? getCodexModels() : [];
+    return Array.isArray(list) && list.length
+      ? list
+      : ['gpt-6.3-astra', 'gpt-5.4', 'gpt-5.3-codex', 'gpt-5.1-codex-mini'];
+  }
+
+  function renderModelRules() {
+    const host = $('protMrRulesList');
+    const badge = $('protMrStatusBadge');
+    const mrOn = Boolean($('ppMrEnabled')?.checked);
+    if (badge) {
+      const enabledCnt = draftModelRules.filter((r) => r.enabled).length;
+      badge.className = mrOn && enabledCnt > 0 ? 'pill pill-ok pill-xs' : 'pill pill-muted pill-xs';
+      badge.textContent = mrOn ? `已开启 · ${enabledCnt} 条规则` : '未启用';
+    }
+    if (!host) return;
+    const models = getAvailableModels();
+    if (!draftModelRules.length) {
+      host.innerHTML = '<div class="muted" style="font-size:12.5px;padding:10px 4px;">暂无模型分流规则。可点击上方「一键场景模板」快速生成并在沙盒中对比效果，或点「+ 添加模型规则」。</div>';
+      return;
+    }
+
+    host.innerHTML = draftModelRules.map((r, idx) => {
+      const modelOpts = [...new Set([r.model, ...models])].filter(Boolean)
+        .map((m) => `<option value="${escapeHtml(m)}" ${m === r.model ? 'selected' : ''}>${escapeHtml(m)}</option>`).join('');
+      const blockChoices = models.filter((m) => m !== r.model);
+      const selectedBlocks = new Set(r.exclusive_block_models || []);
+      return `
+        <div class="mr-rule-card" data-mri="${idx}">
+          <div class="mr-rule-head">
+            <div class="btn-row" style="gap:8px;align-items:center;">
+              <input type="checkbox" data-mrk="enabled" data-mri="${idx}" ${r.enabled ? 'checked' : ''} style="width:auto;" title="启用此规则">
+              <strong style="font-size:12.5px;">规则 #${idx + 1} · ${escapeHtml(r.model || '未选模型')}</strong>
+              <span class="pill pill-info pill-xs">${r.isolation_mode === 'dedicated_exclusive' ? '专号双向隔离' : '阶梯共享'}</span>
+            </div>
+            <div class="btn-row" style="gap:4px;">
+              <button type="button" class="btn btn-ghost btn-sm" data-mrmove="up" data-mri="${idx}" ${idx === 0 ? 'disabled' : ''}>↑</button>
+              <button type="button" class="btn btn-ghost btn-sm" data-mrmove="down" data-mri="${idx}" ${idx === draftModelRules.length - 1 ? 'disabled' : ''}>↓</button>
+              <button type="button" class="btn btn-ghost btn-sm" data-mrdel="${idx}" style="color:var(--danger);">删除</button>
+            </div>
+          </div>
+          <div class="mr-rule-grid">
+            <label><span>目标模型</span>
+              <select data-mrk="model" data-mri="${idx}">${modelOpts}</select>
+            </label>
+            <label><span>开放规模模式</span>
+              <select data-mrk="exposure_mode" data-mri="${idx}">
+                <option value="percent" ${r.exposure_mode === 'percent' ? 'selected' : ''}>按比例 (%)</option>
+                <option value="count" ${r.exposure_mode === 'count' ? 'selected' : ''}>按固定数量</option>
+                <option value="all" ${r.exposure_mode === 'all' ? 'selected' : ''}>全量开放 (100%)</option>
+              </select>
+            </label>
+            ${r.exposure_mode === 'percent' ? `
+              <label><span>开放比例 (%)</span><input type="number" min="1" max="100" data-mrk="exposure_percent" data-mri="${idx}" value="${r.exposure_percent ?? 30}"></label>
+            ` : r.exposure_mode === 'count' ? `
+              <label><span>固定账号数</span><input type="number" min="1" max="1000" data-mrk="exposure_count" data-mri="${idx}" value="${r.exposure_count ?? 5}"></label>
+            ` : `
+              <label><span>开放比例</span><input type="text" value="100%（达标全开放）" disabled></label>
+            `}
+            <label><span>保底最少账号</span><input type="number" min="0" max="1000" data-mrk="min_accounts" data-mri="${idx}" value="${r.min_accounts ?? 1}"></label>
+            <label><span>选号排序优先级</span>
+              <select data-mrk="selection_strategy" data-mri="${idx}">
+                <option value="balanced_health" ${r.selection_strategy === 'balanced_health' ? 'selected' : ''}>综合健康优先</option>
+                <option value="cleanest_proxy" ${r.selection_strategy === 'cleanest_proxy' ? 'selected' : ''}>最干净节点优先</option>
+                <option value="oldest_first" ${r.selection_strategy === 'oldest_first' ? 'selected' : ''}>老号优先</option>
+                <option value="most_quota" ${r.selection_strategy === 'most_quota' ? 'selected' : ''}>余量最多优先</option>
+                <option value="plan_tier" ${r.selection_strategy === 'plan_tier' ? 'selected' : ''}>套餐优先 (Pro/Team)</option>
+              </select>
+            </label>
+            <label><span>隔离拓扑模式</span>
+              <select data-mrk="isolation_mode" data-mri="${idx}">
+                <option value="shared_spillover" ${r.isolation_mode === 'shared_spillover' ? 'selected' : ''}>阶梯共享（单向隔离）</option>
+                <option value="dedicated_exclusive" ${r.isolation_mode === 'dedicated_exclusive' ? 'selected' : ''}>专号专用（双向隔离）</option>
+              </select>
+            </label>
+            <label><span>入选 Priority（留空沿用）</span><input type="number" min="-1000" max="100000" data-mrk="tier_priority" data-mri="${idx}" value="${r.tier_priority ?? ''}"></label>
+            <label><span>入选 Weight（留空沿用）</span><input type="number" min="0" max="1000000" data-mrk="tier_weight" data-mri="${idx}" value="${r.tier_weight ?? ''}"></label>
+          </div>
+          ${r.isolation_mode === 'dedicated_exclusive' ? `
+            <div class="mr-block-models">
+              <span class="muted">专号入选后自动屏蔽的低阶模型：</span>
+              ${blockChoices.map((bm) => `
+                <label class="inline-check" style="margin:0;">
+                  <input type="checkbox" data-mrblock="${escapeHtml(bm)}" data-mri="${idx}" ${selectedBlocks.has(bm) ? 'checked' : ''}>
+                  <span>${escapeHtml(bm)}</span>
+                </label>`).join('')}
+            </div>` : ''}
+          <details class="adv-accordion" style="margin-top:8px;">
+            <summary>准入门槛（音频 / 糖果 / 账龄 / 额度 / 节点纯净度）</summary>
+            <div class="mr-rule-grid" style="margin-top:8px;">
+              <label class="inline-check" style="flex-direction:row;align-items:center;"><input type="checkbox" data-mrk="require_audio_ok" data-mri="${idx}" ${r.require_audio_ok ? 'checked' : ''}><span>要求音频通过</span></label>
+              <label class="inline-check" style="flex-direction:row;align-items:center;"><input type="checkbox" data-mrk="require_candy_ok" data-mri="${idx}" ${r.require_candy_ok ? 'checked' : ''}><span>要求糖果通过</span></label>
+              <label><span>最低账龄 (天)</span><input type="number" min="0" max="3650" data-mrk="min_account_age_days" data-mri="${idx}" value="${r.min_account_age_days ?? 0}"></label>
+              <label><span>最低节点纯净分</span><input type="number" min="0" max="100" data-mrk="min_proxy_cleanliness" data-mri="${idx}" value="${r.min_proxy_cleanliness ?? 0}"></label>
+              <label><span>周额度已用上限 (%)</span><input type="number" min="10" max="100" data-mrk="max_weekly_used_pct" data-mri="${idx}" value="${r.max_weekly_used_pct ?? 100}"></label>
+              <label><span>5h 额度已用上限 (%)</span><input type="number" min="10" max="100" data-mrk="max_five_hour_used_pct" data-mri="${idx}" value="${r.max_five_hour_used_pct ?? 100}"></label>
+            </div>
+          </details>
+        </div>`;
+    }).join('');
+
+    host.querySelectorAll('[data-mrk]').forEach((el) => {
+      const evName = el.type === 'checkbox' || el.tagName === 'SELECT' ? 'change' : 'input';
+      el.addEventListener(evName, () => {
+        const i = Number(el.dataset.mri);
+        const k = el.dataset.mrk;
+        const rule = draftModelRules[i];
+        if (!rule) return;
+        if (el.type === 'checkbox') {
+          rule[k] = el.checked;
+        } else if (['tier_priority', 'tier_weight'].includes(k)) {
+          rule[k] = el.value.trim() === '' ? null : Number(el.value);
+        } else if (['exposure_percent', 'exposure_count', 'min_accounts', 'min_account_age_days', 'min_proxy_cleanliness', 'max_weekly_used_pct', 'max_five_hour_used_pct'].includes(k)) {
+          rule[k] = Number(el.value);
+        } else {
+          rule[k] = el.value;
+        }
+        if (['exposure_mode', 'isolation_mode', 'model', 'enabled'].includes(k)) {
+          renderModelRules();
+        }
+        setDirty(true);
+      });
+    });
+
+    host.querySelectorAll('[data-mrblock]').forEach((cb) => {
+      cb.addEventListener('change', () => {
+        const i = Number(cb.dataset.mri);
+        const m = cb.dataset.mrblock;
+        const rule = draftModelRules[i];
+        if (!rule) return;
+        const set = new Set(rule.exclusive_block_models || []);
+        if (cb.checked) set.add(m);
+        else set.delete(m);
+        rule.exclusive_block_models = Array.from(set);
+        setDirty(true);
+      });
+    });
+
+    host.querySelectorAll('[data-mrmove]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const i = Number(btn.dataset.mri);
+        const dir = btn.dataset.mrmove === 'up' ? -1 : 1;
+        const j = i + dir;
+        if (j < 0 || j >= draftModelRules.length) return;
+        const tmp = draftModelRules[i];
+        draftModelRules[i] = draftModelRules[j];
+        draftModelRules[j] = tmp;
+        renderModelRules();
+        setDirty(true);
+      });
+    });
+
+    host.querySelectorAll('[data-mrdel]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        draftModelRules.splice(Number(btn.dataset.mrdel), 1);
+        renderModelRules();
+        setDirty(true);
+      });
+    });
+  }
+
+  function buildPolicyPayload({ includeSecrets = false } = {}) {
+    const payload = {
+      preset: 'custom',
+      quota_guard: {
+        enabled: Boolean($('ppQuotaEnabled')?.checked),
+        interval_minutes: Number($('ppQuotaInterval')?.value || 5),
+        active_only_background: Boolean($('ppQuotaActiveOnly')?.checked),
+        new_account_days: Number($('ppNewDays')?.value || 14),
+        new_account_weekly_limit_pct: Number($('ppNewWeekly')?.value || 80),
+        old_account_weekly_limit_pct: Number($('ppOldWeekly')?.value || 95),
+        five_hour_warn_pct: Number($('ppFiveHourWarn')?.value ?? 65),
+        five_hour_limit_pct: Number($('ppFiveHour')?.value || 80),
+        five_hour_warn_priority: Number($('ppFiveHourWarnPrio')?.value ?? 50),
+        five_hour_warn_weight: Number($('ppFiveHourWarnWeight')?.value ?? 3),
+      },
+      overload_529: {
+        enabled: Boolean($('pp529Enabled')?.checked),
+        poll_interval_sec: Number($('pp529Poll')?.value || 15),
+        window_minutes: Number($('pp529Window')?.value || 60),
+        dedup_seconds: Number($('pp529Dedup')?.value || 10),
+        cooldown_on_hits: Number($('pp529CooldownHits')?.value ?? 4),
+        tiers: draftTiers.map((t) => ({
+          min_hits: Number(t.min_hits),
+          priority: Number(t.priority),
+          weight: Number(t.weight),
+        })),
+      },
+      cooldown: {
+        enabled: Boolean($('ppCooldownEnabled')?.checked),
+        hours: Number($('ppCooldownHours')?.value || 48),
+        skip_probes_in_cooldown: Boolean($('ppCooldownSkip')?.checked),
+      },
+      routing: {
+        adjust_priority: Boolean($('ppAdjustPrio')?.checked),
+        sync_weight: Boolean($('ppSyncWeight')?.checked),
+        normal_priority: Number($('ppNormPrio')?.value ?? 100),
+        normal_weight: Number($('ppNormWeight')?.value ?? 10),
+        degraded_priority: Number($('ppDegPrio')?.value ?? 0),
+        degraded_weight: Number($('ppDegWeight')?.value ?? 0),
+        clear_affinity_on_degrade: Boolean($('ppClearAffinity')?.checked),
+      },
+      health_probe: {
+        enabled: Boolean($('ppHealthEnabled')?.checked),
+        interval_minutes: Number($('ppHealthInterval')?.value || 180),
+        model: $('ppHealthModel')?.value.trim() || 'gpt-6.3-astra',
+        degrade_action: $('ppDegradeAction')?.value || 'model_isolate',
+        degrade_fallback_priority: Number($('ppDegradeFallbackPrio')?.value ?? 80),
+        degrade_fallback_weight: Number($('ppDegradeFallbackWeight')?.value ?? 6),
+        effort: $('ppHealthEffort')?.value || 'low',
+        enable_audio_probe: Boolean($('ppHealthAudio')?.checked),
+        enable_candy_eval: Boolean($('ppHealthCandy')?.checked),
+        skip_free: Boolean($('ppHealthSkipFree')?.checked),
+        audio_probe_concurrency: Number($('ppHealthConc')?.value || 3),
+        candy_recovery_delay_sec: Number($('ppHealthDelay')?.value ?? 240),
+        include_patterns: parseLines($('ppHealthInclude')?.value),
+        exclude_patterns: parseLines($('ppHealthExclude')?.value),
+      },
+      model_routing: {
+        enabled: Boolean($('ppMrEnabled')?.checked),
+        sticky_hysteresis_bonus: Number($('ppMrHysteresis')?.value ?? 15),
+        rules: draftModelRules.map((r) => ({ ...r })),
+      },
+    };
+    if (includeSecrets) {
+      payload.notifications = {
+        ntfy_server: $('ppNtfyServer')?.value.trim() || 'https://ntfy.sh',
+        ntfy_topic: $('ppNtfyTopic')?.value.trim() || '',
+        ntfy_username: $('ppNtfyUser')?.value.trim() || '',
+        ntfy_password: $('ppNtfyPass')?.value || undefined,
+        bark_url: $('ppBarkUrl')?.value.trim() || undefined,
+      };
+    }
+    return payload;
+  }
+
+  function scheduleSimulate(delayMs = 250) {
+    if (subTab !== 'policy') return;
+    clearTimeout(simTimer);
+    simTimer = setTimeout(() => runSimulate(), delayMs);
+  }
+
+  async function runSimulate() {
+    const loadEl = $('protSandboxLoading');
+    if (loadEl) loadEl.textContent = '演练计算中…';
+    try {
+      const payload = buildPolicyPayload({ includeSecrets: false });
+      const res = await api('/api/protection/simulate', { method: 'POST', body: payload });
+      lastSimResult = res;
+      renderSandbox();
+    } catch (err) {
+      if (loadEl) loadEl.textContent = `预览失败: ${err.message}`;
+    } finally {
+      if (loadEl && !loadEl.textContent.startsWith('预览失败')) loadEl.textContent = '';
+    }
+  }
+
+  function renderSandbox() {
+    const body = $('protSandboxBody');
+    const canvases = $('protSandboxCanvases');
+    const beforePane = $('protSandboxBeforePane');
+    const afterLabel = $('protSandboxAfterLabel');
+    const beforeSvg = $('protSandboxBeforeSvg');
+    const afterSvg = $('protSandboxAfterSvg');
+    const strip = $('protSandboxDiffStrip');
+    const migWrap = $('protSandboxMigrationsWrap');
+    const migSum = $('protSandboxMigrationsSummary');
+    const migBody = $('protSandboxMigrationsBody');
+    if (!body || !canvases) return;
+
+    body.classList.toggle('hidden', sandboxCollapsed);
+    if ($('protSandboxToggleBtn')) $('protSandboxToggleBtn').textContent = sandboxCollapsed ? '展开' : '收起';
+    document.querySelectorAll('#protSandboxModeSwitch .seg-btn').forEach((b) => {
+      b.classList.toggle('active', b.dataset.smode === sandboxMode);
+    });
+    const isCompare = sandboxMode === 'compare';
+    canvases.classList.toggle('mode-compare', isCompare);
+    beforePane?.classList.toggle('hidden', !isCompare);
+    if (afterLabel) afterLabel.textContent = dirty ? '草案预览（未保存）' : '当前生效预览';
+
+    const meta = typeof getAccountsMeta === 'function' ? (getAccountsMeta() || {}) : {};
+    const workingSummary = meta.liveWorkSummary || { working_accounts: 0, active_sessions: 0 };
+    const snap = localState.snapshot;
+    const beforeFlow = lastSimResult?.before || meta.routingFlow || deriveFallbackFlow(snap);
+    const afterFlow = lastSimResult?.after || beforeFlow;
+    const afterPolicy = lastSimResult?.draft_policy || buildPolicyPayload({ includeSecrets: false });
+
+    if (isCompare && beforeSvg) {
+      renderFlowchartSvg(beforeSvg, {
+        flow: beforeFlow,
+        policy: snap?.policy || {},
+        workingSummary,
+        uid: 'sb_before',
+        compact: true,
+        onNodeClick: (key) => openLaneAccountsModal(key, beforeFlow),
+      });
+    }
+    if (afterSvg) {
+      renderFlowchartSvg(afterSvg, {
+        flow: afterFlow,
+        policy: afterPolicy,
+        workingSummary,
+        uid: 'sb_after',
+        compact: isCompare,
+        onNodeClick: (key) => openLaneAccountsModal(key, afterFlow),
+      });
+    }
+
+    if (strip) {
+      const deltas = lastSimResult?.deltas || {};
+      const order = ['flagship', 'standard', 'fallback', 'warning_5h', 'overload_529', 'quota_brake', 'cooldown', 'offline'];
+      const chips = order.map((lane) => {
+        const d = deltas[lane];
+        const lbl = LANE_META[lane]?.label || lane;
+        if (!d) {
+          const cnt = afterFlow?.lane_counts?.[lane] ?? 0;
+          return `<span class="diff-chip">${escapeHtml(lbl)} <strong>${cnt}</strong></span>`;
+        }
+        const cls = d.delta > 0 ? 'up' : d.delta < 0 ? 'down' : '';
+        const diffTxt = d.delta === 0 ? `${d.after}` : `${d.before}→${d.after} (${d.delta > 0 ? '+' : ''}${d.delta})`;
+        return `<span class="diff-chip ${cls}">${escapeHtml(lbl)} <strong>${diffTxt}</strong></span>`;
+      });
+      strip.innerHTML = chips.join('');
+    }
+
+    const migrations = lastSimResult?.migrations || [];
+    if (migWrap && migSum && migBody) {
+      migWrap.classList.toggle('hidden', migrations.length === 0);
+      migSum.textContent = `查看受影响账号迁移明细（${migrations.length} 个账号将发生分池/权重/屏蔽变更）`;
+      migBody.innerHTML = migrations.slice(0, 60).map((m) => `
+        <div class="migration-row">
+          <strong class="cell-ellipsis" style="max-width:240px;">${escapeHtml(m.email || m.cpa_name)}</strong>
+          <span class="pill pill-muted pill-xs">${escapeHtml(m.from_lane_label)}</span>
+          <span class="muted">→</span>
+          <span class="pill pill-info pill-xs">${escapeHtml(m.to_lane_label)}</span>
+          <span class="muted" style="font-size:11.5px;">${escapeHtml(m.reason || '')}</span>
+        </div>`).join('');
+    }
   }
 
   function renderTierRows() {
@@ -783,7 +1132,17 @@ export function createProtectionController(ctx) {
     setVal('ppBarkUrl', '');
     if ($('ppBarkUrl')) $('ppBarkUrl').placeholder = nf.bark_url_set ? '已配置 Bark URL（留空保持不变）' : 'Bark URL（可选，如 https://api.day.app/KEY）';
 
+    const mr = pol.model_routing || {};
+    setChk('ppMrEnabled', mr.enabled);
+    setVal('ppMrHysteresis', mr.sticky_hysteresis_bonus ?? 15);
+    draftModelRules = (mr.rules || []).map((r) => ({
+      ...r,
+      exclusive_block_models: Array.isArray(r.exclusive_block_models) ? [...r.exclusive_block_models] : [],
+    }));
+    renderModelRules();
+
     setDirty(false);
+    if (subTab === 'policy') scheduleSimulate(40);
   }
 
   function parseLines(text) {
@@ -796,73 +1155,11 @@ export function createProtectionController(ctx) {
     const btn = $('protPolicySaveBtn');
     if (btn) { btn.disabled = true; btn.innerHTML = '<span class="spinner-sm"></span> 保存中…'; }
     try {
-      const payload = {
-        preset: 'custom',
-        quota_guard: {
-          enabled: $('ppQuotaEnabled').checked,
-          interval_minutes: Number($('ppQuotaInterval').value),
-          active_only_background: $('ppQuotaActiveOnly').checked,
-          new_account_days: Number($('ppNewDays').value),
-          new_account_weekly_limit_pct: Number($('ppNewWeekly').value),
-          old_account_weekly_limit_pct: Number($('ppOldWeekly').value),
-          five_hour_warn_pct: Number($('ppFiveHourWarn').value),
-          five_hour_limit_pct: Number($('ppFiveHour').value),
-          five_hour_warn_priority: Number($('ppFiveHourWarnPrio').value),
-          five_hour_warn_weight: Number($('ppFiveHourWarnWeight').value),
-        },
-        overload_529: {
-          enabled: $('pp529Enabled').checked,
-          poll_interval_sec: Number($('pp529Poll').value),
-          window_minutes: Number($('pp529Window').value),
-          dedup_seconds: Number($('pp529Dedup').value),
-          cooldown_on_hits: Number($('pp529CooldownHits').value),
-          tiers: draftTiers.map((t) => ({
-            min_hits: Number(t.min_hits),
-            priority: Number(t.priority),
-            weight: Number(t.weight),
-          })),
-        },
-        cooldown: {
-          enabled: $('ppCooldownEnabled').checked,
-          hours: Number($('ppCooldownHours').value),
-          skip_probes_in_cooldown: $('ppCooldownSkip').checked,
-        },
-        routing: {
-          adjust_priority: $('ppAdjustPrio').checked,
-          sync_weight: $('ppSyncWeight').checked,
-          normal_priority: Number($('ppNormPrio').value),
-          normal_weight: Number($('ppNormWeight').value),
-          degraded_priority: Number($('ppDegPrio').value),
-          degraded_weight: Number($('ppDegWeight').value),
-          clear_affinity_on_degrade: $('ppClearAffinity').checked,
-        },
-        health_probe: {
-          enabled: $('ppHealthEnabled').checked,
-          interval_minutes: Number($('ppHealthInterval').value),
-          model: $('ppHealthModel').value.trim() || 'gpt-6.3-astra',
-          degrade_action: $('ppDegradeAction')?.value || 'model_isolate',
-          degrade_fallback_priority: Number($('ppDegradeFallbackPrio')?.value ?? 80),
-          degrade_fallback_weight: Number($('ppDegradeFallbackWeight')?.value ?? 6),
-          effort: $('ppHealthEffort').value,
-          enable_audio_probe: $('ppHealthAudio').checked,
-          enable_candy_eval: $('ppHealthCandy').checked,
-          skip_free: $('ppHealthSkipFree').checked,
-          audio_probe_concurrency: Number($('ppHealthConc').value),
-          candy_recovery_delay_sec: Number($('ppHealthDelay').value),
-          include_patterns: parseLines($('ppHealthInclude').value),
-          exclude_patterns: parseLines($('ppHealthExclude').value),
-        },
-        notifications: {
-          ntfy_server: $('ppNtfyServer').value.trim(),
-          ntfy_topic: $('ppNtfyTopic').value.trim(),
-          ntfy_username: $('ppNtfyUser').value.trim(),
-          ntfy_password: $('ppNtfyPass').value || undefined,
-          bark_url: $('ppBarkUrl').value.trim() || undefined,
-        },
-      };
+      const payload = buildPolicyPayload({ includeSecrets: true });
       localState.snapshot = await api('/api/protection/policy', { method: 'PUT', body: payload });
       setDirty(false);
-      showToast('全部风控策略已保存并生效');
+      showToast('全部风控策略与模型分流规则已保存并生效');
+      if (onReloadAccounts) await onReloadAccounts();
       renderAll();
       hydratePolicyForm();
       await loadAudit();
@@ -1091,6 +1388,68 @@ export function createProtectionController(ctx) {
         savePolicyForm();
       });
     }
+    $('ppMrEnabled')?.addEventListener('change', () => {
+      renderModelRules();
+      setDirty(true);
+    });
+    $('protMrAddRuleBtn')?.addEventListener('click', () => {
+      const models = getAvailableModels();
+      draftModelRules.push({
+        id: `mr_${Math.random().toString(36).slice(2, 10)}`,
+        model: models[0] || 'gpt-6.3-astra',
+        enabled: true,
+        exposure_mode: 'percent',
+        exposure_percent: 30,
+        exposure_count: 5,
+        min_accounts: 1,
+        selection_strategy: 'balanced_health',
+        isolation_mode: 'shared_spillover',
+        exclusive_block_models: [],
+        require_audio_ok: true,
+        require_candy_ok: false,
+        min_account_age_days: 0,
+        max_weekly_used_pct: 85,
+        max_five_hour_used_pct: 75,
+        min_proxy_cleanliness: 0,
+        tier_priority: null,
+        tier_weight: null,
+      });
+      if ($('ppMrEnabled')) $('ppMrEnabled').checked = true;
+      renderModelRules();
+      setDirty(true);
+    });
+    document.querySelectorAll('[data-mr-tpl]').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        const tplName = btn.dataset.mrTpl;
+        if (!tplName) return;
+        try {
+          const tpl = await api(`/api/protection/model-routing/template/${encodeURIComponent(tplName)}`);
+          if ($('ppMrEnabled')) $('ppMrEnabled').checked = Boolean(tpl.enabled);
+          if ($('ppMrHysteresis')) $('ppMrHysteresis').value = tpl.sticky_hysteresis_bonus ?? 15;
+          draftModelRules = (tpl.rules || []).map((r) => ({
+            ...r,
+            exclusive_block_models: Array.isArray(r.exclusive_block_models) ? [...r.exclusive_block_models] : [],
+          }));
+          renderModelRules();
+          setDirty(true);
+          showToast('已载入模板到草案（未保存），请在上方沙盒查看改动前后对比');
+        } catch (err) {
+          showToast(`模板载入失败：${err.message}`, true);
+        }
+      });
+    });
+
+    // Live Policy Sandbox controls
+    document.querySelectorAll('#protSandboxModeSwitch .seg-btn').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        sandboxMode = btn.dataset.smode || 'draft';
+        renderSandbox();
+      });
+    });
+    $('protSandboxToggleBtn')?.addEventListener('click', () => {
+      sandboxCollapsed = !sandboxCollapsed;
+      renderSandbox();
+    });
     $('protPolicyDiscardBtn')?.addEventListener('click', () => {
       hydratePolicyForm();
       showToast('已放弃未保存的修改');
@@ -1157,6 +1516,10 @@ export function createProtectionController(ctx) {
     getSnapshot,
     setSubTab,
     renderAll,
+    refreshFlowchart() {
+      renderWorkflowStage();
+      if (subTab === 'policy') renderSandbox();
+    },
     updateFromExternalSnapshot(snap) {
       if (!snap) return;
       localState.snapshot = snap;

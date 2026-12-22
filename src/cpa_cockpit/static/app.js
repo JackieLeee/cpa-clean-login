@@ -52,6 +52,8 @@ function storageRemove(key) {
 const state = {
   token: storageGet(TOKEN_STORAGE_KEY, ''),
   accounts: [],
+  routingFlow: null,
+  liveWorkSummary: null,
   proxies: [],
   codexModels: ['gpt-6.3-astra', 'gpt-5.4', 'gpt-5.3-codex', 'gpt-5.2-codex', 'gpt-5.1-codex-max', 'gpt-5.1-codex', 'gpt-5.1-codex-mini', 'gpt-5-codex', 'o4-mini', 'o3'],
   autoRefresh: storageGet('cpa_cockpit_auto_refresh', 'on') !== 'off',
@@ -271,6 +273,7 @@ function isHealthBadAccount(a) {
 function accountMatchesFilter(a, filter) {
   if (filter === 'all') return true;
   if (filter === 'vault_only') return Boolean(a.vault_only);
+  if (filter === 'working') return Boolean(a.live_work?.is_working);
   if (filter === 'relogin') return Boolean(a.requires_sign_in);
   if (filter === 'degraded') return isDegradedAccount(a);
   if (filter === 'health_bad') return isHealthBadAccount(a);
@@ -347,6 +350,11 @@ function initProtectionController() {
     closeModal,
     onReloadAccounts: () => loadAccounts({ refreshProtection: false }),
     onSwitchTab: (tabName) => switchTab(tabName),
+    getCodexModels: () => state.codexModels,
+    getAccountsMeta: () => ({
+      routingFlow: state.routingFlow,
+      liveWorkSummary: state.liveWorkSummary,
+    }),
   });
 }
 
@@ -417,9 +425,13 @@ async function loadAccounts({ refreshProtection = true } = {}) {
   if (refreshProtection) reqs.push(api('/api/protection').catch(() => null));
   const [data, protSnap] = await Promise.all(reqs);
   state.accounts = data.accounts || [];
+  state.routingFlow = data.routing_flow || null;
+  state.liveWorkSummary = data.live_work_summary || null;
   if (protSnap) {
     state.protection = protSnap;
     protectionCtrl?.updateFromExternalSnapshot(protSnap);
+  } else {
+    protectionCtrl?.refreshFlowchart?.();
   }
   const liveNames = new Set(state.accounts.filter((a) => !a.vault_only && !a.missing_in_cpa).map((a) => a.cpa_name));
   for (const n of Array.from(state.selectedAccounts)) {
@@ -446,6 +458,7 @@ async function loadAccounts({ refreshProtection = true } = {}) {
   const setCount = (id, val) => { const el = $(id); if (el) el.textContent = val; };
   setCount('fcAll', state.accounts.length);
   setCount('fcVaultOnly', stats.pending_vault ?? state.accounts.filter((a) => a.vault_only).length);
+  setCount('fcWorking', stats.working ?? state.accounts.filter((a) => a.live_work?.is_working).length);
   setCount('fcRelogin', stats.requires_sign_in ?? state.accounts.filter((a) => a.requires_sign_in).length);
   setCount('fcDegraded', degradedCount);
   setCount('fcHealthBad', healthBadCount);
@@ -992,6 +1005,10 @@ function renderAccounts() {
         ? '<span class="pill pill-warn pill-xs" title="未开启 websockets: true，建议点击补齐 WS">无WS</span>'
         : '';
       const vaultPill = a.has_vault ? '<span class="pill pill-info pill-xs" title="凭据库已保存账号密码/2FA">凭据</span>' : '';
+      const lw = a.live_work || {};
+      const workingPill = lw.is_working
+        ? `<span class="pill pill-ok pill-xs working-pill" data-act="drawer" data-name="${escapeHtml(a.cpa_name)}" title="工作中${lw.active_model ? ' · ' + escapeHtml(lw.active_model) : ''}${lw.active_sessions ? ' · ' + lw.active_sessions + ' 活跃会话' : ''}"><span class="working-dot"></span>工作中</span>`
+        : '';
       const siwcPill = a.siwc_bound === true
         ? `<span class="pill pill-ok pill-xs" title="SIWC 已绑定（${escapeHtml(a.siwc_status || 'bound')}${a.use_siwc ? ' · 已启用' : ''}）">SIWC</span>`
         : a.siwc_bind_supported === true
@@ -1009,7 +1026,7 @@ function renderAccounts() {
           <td>
             <div class="cell-main">
               <span class="cell-email" data-act="drawer" data-name="${escapeHtml(a.cpa_name)}" title="点击查看详情：${escapeHtml(displayName)}">${escapeHtml(displayName)}</span>
-              ${wsPill}${vaultPill}${siwcPill}
+              ${workingPill}${wsPill}${vaultPill}${siwcPill}
             </div>
             <div class="cell-sub" title="${escapeHtml(subText)}">${escapeHtml(subText)}</div>
           </td>
@@ -1226,7 +1243,41 @@ function renderAccountDrawer() {
       ? '<span class="pill pill-warn pill-xs">无定论</span>'
       : '<span class="pill pill-muted pill-xs">未测</span>';
     const isProbingThis = state.busy.probingAudioName === acct.cpa_name;
-    body.innerHTML = `
+    const lw = acct.live_work || {};
+    const sessions = Array.isArray(lw.sessions) ? lw.sessions : [];
+    const hasExplicitSid = sessions.some((s) => s.has_explicit_session_id);
+    const liveWorkSection = acct.missing_in_cpa ? '' : `
+      <div class="drawer-section">
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
+          <h4 style="margin:0;">实时工作与活跃会话</h4>
+          ${lw.is_working
+            ? `<span class="pill pill-ok pill-xs working-pill"><span class="working-dot"></span>工作中 · ${lw.active_sessions || 0} 活跃</span>`
+            : '<span class="pill pill-muted pill-xs">当前空闲</span>'}
+        </div>
+        <div class="kv-grid" style="margin-top:8px;">
+          <div class="kv-k">当前分流池</div>
+          <div class="kv-v"><span class="pill pill-info pill-xs">${escapeHtml(acct.routing_lane_label || '常规主力池')}</span> ${acct.routing_lane_reason ? `<span class="muted" style="font-size:11px;">${escapeHtml(acct.routing_lane_reason)}</span>` : ''}</div>
+          <div class="kv-k">近 10 分钟请求</div>
+          <div class="kv-v"><strong>${lw.recent_10m_requests ?? 0}</strong> 次${lw.active_model ? ` · 最近模型 <code>${escapeHtml(lw.active_model)}</code>` : ''}</div>
+        </div>
+        ${sessions.length ? `
+          <div class="session-list">
+            ${sessions.map((s) => `
+              <div class="session-row ${s.is_active ? 'is-active' : ''}">
+                <div style="min-width:0;">
+                  <div style="display:flex;align-items:center;gap:6px;">
+                    <code title="${escapeHtml(s.session_id)}">${escapeHtml(s.label)}</code>
+                    <span class="pill ${s.is_active ? 'pill-ok' : 'pill-muted'} pill-xs">${escapeHtml(s.model)}</span>
+                  </div>
+                  <div class="muted" style="font-size:11px;">${s.requests} 次请求${s.failed ? `（失败 ${s.failed}）` : ''} · ${s.tokens ? `${Math.round(s.tokens / 1000 * 10) / 10}k tok` : '无 token 统计'}</div>
+                </div>
+                <span class="muted" style="font-size:11px;white-space:nowrap;">${s.seconds_ago < 60 ? `${s.seconds_ago}s 前` : `${Math.round(s.seconds_ago / 60)}m 前`}</span>
+              </div>`).join('')}
+          </div>
+          ${hasExplicitSid ? '' : '<div class="muted" style="font-size:11px;margin-top:6px;">注：当前 CPA v8 仅回传客户端来源/API Key 标识，不提供对话标题。</div>'}
+        ` : '<div class="muted" style="font-size:12px;margin-top:8px;">暂无近期活跃会话明细（需 CPA 开启 <code>observability.usage.usage-statistics-enabled: true</code> 获取完整会话/来源明细）。</div>'}
+      </div>`;
+    body.innerHTML = `${liveWorkSection}
       <div class="drawer-section">
         <h4>出口代理与快捷操作</h4>
         ${driftAlert}

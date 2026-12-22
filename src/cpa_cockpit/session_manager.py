@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from .browser_adapter import check_environment
-from .cpa_client import CPAClient, CPAClientError, diff_new_credential
+from .cpa_client import CPAClient, CPAClientError, diff_new_credential, extract_live_work_by_account
 from .cpa_config_editor import (
     RECOMMENDED_CPA_YAML,
     apply_cpa_routing_hardening,
@@ -22,6 +22,7 @@ from .cpa_config_editor import (
     resolve_cpa_config_path,
 )
 from .identity import generate_pinned_identity, is_firefox_fingerprint, summarize_identity
+from .model_routing import evaluate_pool_routing
 from .native_eval import NativeEvalService
 from .models import (
     AccountBindRequest,
@@ -46,6 +47,7 @@ from .protection_engine import (
     is_account_quota_throttled,
 )
 from .proxies import compute_proxy_occupancy, normalize_proxy_url_key, probe_proxies_batch
+from .proxy_scoring import score_all_proxies
 from .storage import StateStore, make_account_key
 
 
@@ -114,6 +116,9 @@ class SessionManager:
         self._shutting_down: bool = False
         self._cpa_creds_cache: tuple[float, bool, list[dict[str, Any]]] | None = None
         self._cpa_creds_inflight: dict[bool, asyncio.Task[list[dict[str, Any]]]] = {}
+        self._usage_cache: tuple[float, dict[str, Any] | None] | None = None
+        self._usage_inflight: asyncio.Task[dict[str, Any] | None] | None = None
+        self._live_activity_state: dict[str, dict[str, Any]] = {}
         self.native_eval = native_eval or NativeEvalService(store, self.get_cpa_client)
         self.protection = protection or ProtectionEngine(
             store,
@@ -127,6 +132,73 @@ class SessionManager:
 
     def invalidate_cpa_cache(self) -> None:
         self._cpa_creds_cache = None
+        self._usage_cache = None
+
+    async def get_cached_observability_usage(
+        self,
+        *,
+        force: bool = False,
+        ttl_sec: float = 3.0,
+    ) -> dict[str, Any] | None:
+        """Best-effort 3s TTL + singleflight cache for CPA v8 /observability/usage."""
+        now_m = time.monotonic()
+        if not force and self._usage_cache is not None:
+            cached_ts, cached_val = self._usage_cache
+            if (now_m - cached_ts) < ttl_sec:
+                return cached_val
+        if self._usage_inflight is not None and not self._usage_inflight.done():
+            return await self._usage_inflight
+
+        async def _fetch_usage() -> dict[str, Any] | None:
+            try:
+                val = await self.get_cpa_client().get_observability_usage()
+            except Exception:
+                val = None
+            self._usage_cache = (time.monotonic(), val)
+            return val
+
+        task = asyncio.create_task(_fetch_usage())
+        self._usage_inflight = task
+        try:
+            return await task
+        finally:
+            if self._usage_inflight is task:
+                self._usage_inflight = None
+
+    def build_proxy_score_map(
+        self,
+        cpa_creds: list[dict[str, Any]],
+        *,
+        proxies: list[Any] | None = None,
+        local_accounts: list[AccountRecord] | None = None,
+    ) -> dict[str, float]:
+        """Map both cpa_name and proxy_url to each node's 5-dimension cleanliness score."""
+        p_list = proxies if proxies is not None else self.store.list_proxies()
+        acc_list = local_accounts if local_accounts is not None else self.store.list_accounts()
+        occ = compute_proxy_occupancy(p_list, acc_list, cpa_creds)
+        scores, _ = score_all_proxies(p_list, occ)
+        proxy_by_id = {p.id: p for p in p_list}
+        local_by_cpa = {a.cpa_name: a for a in acc_list}
+        proxy_by_url_key = {normalize_proxy_url_key(p.build_url(redact=False)): p for p in p_list}
+
+        out: dict[str, float] = {}
+        for p in p_list:
+            sc = scores.get(p.id)
+            if sc is not None:
+                out[p.build_url(redact=False)] = float(sc.total)
+        for cred in cpa_creds:
+            name = str(cred.get("name") or "")
+            if not name:
+                continue
+            rec = local_by_cpa.get(name)
+            matched = proxy_by_id.get(rec.proxy_id) if (rec and rec.proxy_id) else None
+            if matched is None:
+                ck = normalize_proxy_url_key(cred.get("proxy_url"))
+                if ck and ck in proxy_by_url_key:
+                    matched = proxy_by_url_key[ck]
+            if matched is not None and matched.id in scores:
+                out[name] = float(scores[matched.id].total)
+        return out
 
     async def get_cached_codex_credentials(
         self,
@@ -412,8 +484,12 @@ class SessionManager:
 
         cpa_error: str | None = None
         cpa_creds: list[dict[str, Any]] = []
+        usage_payload: dict[str, Any] | None = None
         try:
-            cpa_creds = await self.get_cached_codex_credentials(include_proxy_url=True)
+            cpa_creds, usage_payload = await asyncio.gather(
+                self.get_cached_codex_credentials(include_proxy_url=True),
+                self.get_cached_observability_usage(),
+            )
         except Exception as exc:
             cpa_error = str(exc)
 
@@ -421,6 +497,25 @@ class SessionManager:
         local_created_map = {a.cpa_name: a.created_at for a in local_accounts}
         verdict_map = self.protection.get_account_verdict_map(cpa_creds, local_created_map, state=p_state)
         now_ts = time.time()
+        live_work_map, live_work_summary = extract_live_work_by_account(
+            cpa_creds,
+            usage_payload,
+            self._live_activity_state,
+            now_ts,
+        )
+        proxy_score_map = self.build_proxy_score_map(
+            cpa_creds, proxies=proxies, local_accounts=local_accounts
+        )
+        routing_flow = evaluate_pool_routing(
+            cpa_creds,
+            p_state.accounts,
+            p_state.policy,
+            now_ts,
+            proxy_scores=proxy_score_map,
+            local_created_map=local_created_map,
+            previous_memberships=p_state.model_rule_memberships,
+        )
+        flow_accounts = routing_flow["accounts"]
         merged: list[dict[str, Any]] = []
         seen_cpa_names: set[str] = set()
         protected_name = self._active_login_target_cpa_name()
@@ -447,6 +542,15 @@ class SessionManager:
                 identity_summary = summarize_identity(self.store.get_identity(rec.account_key))
             vm = verdict_map.get(cpa_name, {})
             email_val = cred.get("email") or (rec.email if rec else None)
+            lw = live_work_map.get(cpa_name) or {
+                "is_working": False,
+                "active_sessions": 0,
+                "recent_10m_requests": 0,
+                "active_model": None,
+                "last_seen_seconds_ago": None,
+                "sessions": [],
+            }
+            rf_plan = flow_accounts.get(cpa_name) or {}
 
             merged.append(
                 {
@@ -462,6 +566,10 @@ class SessionManager:
                     "protection_state": vm.get("protection_state", "healthy"),
                     "protection_label": vm.get("protection_label", "健康就绪"),
                     "protection_reason": vm.get("protection_reason", ""),
+                    "routing_lane": rf_plan.get("lane", "standard"),
+                    "routing_lane_label": rf_plan.get("lane_label", "常规主力池"),
+                    "routing_lane_reason": rf_plan.get("reason", ""),
+                    "live_work": lw,
                     "cpa_status": cred.get("status"),
                     "cpa_status_message": cred.get("status_message"),
                     "cpa_priority": cred.get("priority") if cred.get("priority") is not None else 0,
@@ -585,6 +693,17 @@ class SessionManager:
                     "quota_updated_at": prec.quota_updated_at if prec else None,
                     "quota_throttled": q_thr,
                     "quota_throttle_reason": prec.quota_throttle_reason if (prec and q_thr) else None,
+                    "routing_lane": "cooldown" if in_cd else ("quota_brake" if q_thr else "offline"),
+                    "routing_lane_label": "静置隔离" if in_cd else ("额度休眠" if q_thr else "已移除"),
+                    "routing_lane_reason": "CPA 中已移除凭证",
+                    "live_work": {
+                        "is_working": False,
+                        "active_sessions": 0,
+                        "recent_10m_requests": 0,
+                        "active_model": None,
+                        "last_seen_seconds_ago": None,
+                        "sessions": [],
+                    },
                 }
             )
 
@@ -658,6 +777,17 @@ class SessionManager:
                     "quota_updated_at": None,
                     "quota_throttled": False,
                     "quota_throttle_reason": None,
+                    "routing_lane": "offline",
+                    "routing_lane_label": "待首登",
+                    "routing_lane_reason": "",
+                    "live_work": {
+                        "is_working": False,
+                        "active_sessions": 0,
+                        "recent_10m_requests": 0,
+                        "active_model": None,
+                        "last_seen_seconds_ago": None,
+                        "sessions": [],
+                    },
                 }
             )
 
@@ -692,6 +822,8 @@ class SessionManager:
         return {
             "accounts": all_rows,
             "cpa_error": cpa_error,
+            "live_work_summary": live_work_summary,
+            "routing_flow": routing_flow,
             "stats": {
                 "total": len(merged),
                 "pending_vault": len(pending_vault_rows),
@@ -704,6 +836,7 @@ class SessionManager:
                 "ws_missing": sum(1 for a in merged if not a["missing_in_cpa"] and a.get("cpa_websockets") is not True),
                 "in_cooldown": sum(1 for a in merged if a.get("in_cooldown")),
                 "quota_throttled": sum(1 for a in merged if a.get("quota_throttled")),
+                "working": live_work_summary["working_accounts"],
                 "auto_pruned": auto_pruned_count,
             },
         }
@@ -812,14 +945,24 @@ class SessionManager:
         strategy = str(cpa_routing.get("strategy") or "").strip().lower()
         affinity_on = cpa_routing.get("session_affinity")
         if cpa_routing.get("available"):
-            if rebind_on and rebind_on != "never":
+            if rebind_on and rebind_on not in ("quota", "never"):
                 issues.append(
                     {
                         "code": "cpa_rebind_not_never",
                         "severity": "high",
                         "auto_fixable": bool(cpa_config_file.get("exists") and cpa_config_file.get("writable")),
                         "title": f"CPA session-affinity-rebind-on 当前为 {rebind_on}",
-                        "detail": "建议改为 \"never\"（并把 TTL 拉长到 24h），杜绝半截对话跨号接力。",
+                        "detail": "建议改为 \"quota\"（TTL 6h）：瞬时 408/5xx/529 保持原号粘性，遇真实 429/401/403 自动换号防死锁。",
+                    }
+                )
+            elif rebind_on == "never":
+                issues.append(
+                    {
+                        "code": "cpa_rebind_not_never",
+                        "severity": "warn",
+                        "auto_fixable": bool(cpa_config_file.get("exists") and cpa_config_file.get("writable")),
+                        "title": "CPA session-affinity-rebind-on 为 never（遇 429 会死锁打断会话）",
+                        "detail": "建议改为 \"quota\"（TTL 6h），瞬时故障不换号，但遇到真实 429 限流/失效时自动平滑切号。",
                     }
                 )
             if affinity_on is False:

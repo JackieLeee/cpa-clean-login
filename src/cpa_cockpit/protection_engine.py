@@ -23,10 +23,12 @@ from typing import Any, Callable
 
 from .audio_probe import probe_credential_audio, probe_credential_auth
 from .cpa_client import CPAClient
+from .model_routing import evaluate_pool_routing, simulate_policy_diff
 from .models import (
     AccountRoutingUpdateRequest,
     CooldownConfig,
     HealthProbeConfig,
+    ModelRoutingConfig,
     NotificationConfig,
     NotificationTestRequest,
     Overload529Config,
@@ -957,21 +959,37 @@ class ProtectionEngine:
         st: ProtectionState,
         *,
         reason_override: str | None = None,
+        plan_override: dict[str, Any] | None = None,
     ) -> dict[str, Any] | None:
         """Apply single-arbiter routing target to CPA only when needed."""
         decision = compute_account_verdict(cred, rec, policy, now_ts)
-        if not policy.routing.adjust_priority or not decision.controllable or decision.target_priority is None:
+        if not policy.routing.adjust_priority or not decision.controllable:
+            return None
+        target_p = (
+            plan_override.get("target_priority")
+            if plan_override is not None and plan_override.get("target_priority") is not None
+            else decision.target_priority
+        )
+        if target_p is None:
             return None
 
         cpa_name = str(cred.get("name") or rec.cpa_name)
         cur_prio = cred.get("priority") if cred.get("priority") is not None else 0
         cur_weight = cred.get("weight") if cred.get("weight") is not None else 1
-        target_p = decision.target_priority
-        target_w = decision.target_weight
+        target_w = (
+            plan_override.get("target_weight")
+            if plan_override is not None and "target_weight" in plan_override
+            else decision.target_weight
+        )
 
         cur_excl = [str(m).strip() for m in (cred.get("excluded_models") or []) if str(m).strip()]
         prev_managed = set(rec.isolated_models or [])
-        want_managed = [m for m in (decision.managed_excluded_models or []) if m]
+        raw_want = (
+            plan_override.get("managed_excluded_models")
+            if plan_override is not None
+            else decision.managed_excluded_models
+        )
+        want_managed = [str(m).strip() for m in (raw_want or []) if str(m).strip()]
         desired_excl = [m for m in cur_excl if (m not in prev_managed) or (m in want_managed)]
         for m in want_managed:
             if m not in desired_excl:
@@ -1017,7 +1035,11 @@ class ProtectionEngine:
         rec.last_applied_at = now_iso
         rec.last_transition_at = now_iso
 
-        reason_text = reason_override or decision.reason
+        reason_text = reason_override or (
+            str(plan_override.get("reason"))
+            if plan_override is not None and plan_override.get("reason")
+            else decision.reason
+        )
         w_note = f", W {cur_weight}→{target_w}" if target_w is not None else ""
         line = f"{cpa_name}：P {cur_prio}→{target_p}{w_note}{excl_note}（{reason_text}）{affinity_note}"
         self._append_event(
@@ -1222,12 +1244,16 @@ class ProtectionEngine:
 
     # ---- Policy & Presets ----
 
-    async def update_policy(self, patch: ProtectionPolicyUpdate) -> dict[str, Any]:
-        st = self.store.get_protection_state()
-        pol = st.policy
-        was_529_enabled = pol.overload_529.enabled
-        was_quota_enabled = pol.quota_guard.enabled
-        was_health_enabled = pol.health_probe.enabled
+    def build_draft_policy(
+        self,
+        patch: ProtectionPolicyUpdate | None,
+        *,
+        base_policy: ProtectionPolicy | None = None,
+    ) -> ProtectionPolicy:
+        """Pure in-memory merge of a policy update patch without persisting or mutating state."""
+        pol = base_policy or self.store.get_protection_state().policy
+        if patch is None:
+            return pol.model_copy(deep=True)
 
         routing = pol.routing.model_copy(update=patch.routing.model_dump(exclude_none=True)) if patch.routing else pol.routing
         quota = pol.quota_guard.model_copy(update=patch.quota_guard.model_dump(exclude_none=True)) if patch.quota_guard else pol.quota_guard
@@ -1237,6 +1263,17 @@ class ProtectionEngine:
         if "model" in hp_updates and isinstance(hp_updates["model"], str):
             hp_updates["model"] = hp_updates["model"].strip() or pol.health_probe.model
         health = pol.health_probe.model_copy(update=hp_updates) if hp_updates else pol.health_probe
+
+        model_routing: ModelRoutingConfig = pol.model_routing
+        if patch.model_routing is not None:
+            mr_updates: dict[str, Any] = {}
+            if patch.model_routing.enabled is not None:
+                mr_updates["enabled"] = patch.model_routing.enabled
+            if patch.model_routing.sticky_hysteresis_bonus is not None:
+                mr_updates["sticky_hysteresis_bonus"] = patch.model_routing.sticky_hysteresis_bonus
+            if patch.model_routing.rules is not None:
+                mr_updates["rules"] = list(patch.model_routing.rules)
+            model_routing = model_routing.model_copy(update=mr_updates)
 
         notif = pol.notifications
         if patch.notifications is not None:
@@ -1259,15 +1296,116 @@ class ProtectionEngine:
             notif = notif.model_copy(update=nu)
 
         preset: ProtectionPresetName = patch.preset if patch.preset is not None else "custom"
-        st.policy = ProtectionPolicy(
+        return ProtectionPolicy(
             preset=preset,
             routing=routing,
             quota_guard=quota,
             overload_529=ov529,
             cooldown=cooldown,
             health_probe=health,
+            model_routing=model_routing,
             notifications=notif,
         )
+
+    async def reconcile_model_routing(
+        self,
+        *,
+        creds: list[dict[str, Any]] | None = None,
+        proxy_scores: dict[str, float] | None = None,
+        local_created_map: dict[str, str | None] | None = None,
+    ) -> dict[str, Any]:
+        """Reconcile per-model routing pools and managed excluded_models against CPA."""
+        st = self.store.get_protection_state()
+        cpa = self._cpa_client_provider()
+        cred_list = creds if creds is not None else await cpa.list_codex_credentials(include_proxy_url=True)
+        now_ts = self._now()
+        plan = evaluate_pool_routing(
+            cred_list,
+            st.accounts,
+            st.policy,
+            now_ts,
+            proxy_scores=proxy_scores,
+            local_created_map=local_created_map,
+            previous_memberships=st.model_rule_memberships,
+        )
+        applied = 0
+        errors: list[str] = []
+        for cred in cred_list:
+            name = str(cred.get("name") or "")
+            if not name:
+                continue
+            acc_plan = plan["accounts"].get(name)
+            if not acc_plan:
+                continue
+            rec = self._ensure_record(st, name)
+            try:
+                tr = await self._reconcile_routing(
+                    cpa, cred, rec, st.policy, now_ts, st, plan_override=acc_plan
+                )
+                if tr:
+                    applied += 1
+            except Exception as exc:
+                errors.append(f"{name}: {exc}")
+        st.model_rule_memberships = dict(plan["new_memberships"])
+        if applied > 0:
+            self._append_event(
+                st,
+                ProtectionEvent(
+                    category="routing",
+                    kind="model_pool",
+                    message=f"模型分流规则已同步：调整 {applied} 个账号",
+                ),
+            )
+        await self.store.save_protection_state(st)
+        return {"applied": applied, "errors": errors, "routing_flow": plan}
+
+    async def simulate_policy(
+        self,
+        draft_update: ProtectionPolicyUpdate | None,
+        *,
+        creds: list[dict[str, Any]] | None = None,
+        proxy_scores: dict[str, float] | None = None,
+        local_created_map: dict[str, str | None] | None = None,
+    ) -> dict[str, Any]:
+        """Read-only simulation comparing active policy against an unsaved draft policy."""
+        st = self.store.get_protection_state()
+        draft_policy = self.build_draft_policy(draft_update, base_policy=st.policy)
+        cred_list = creds
+        if cred_list is None:
+            try:
+                cred_list = await self._cpa_client_provider().list_codex_credentials(include_proxy_url=True)
+            except Exception:
+                cred_list = [
+                    {"name": name, "disabled": False, "requires_sign_in": False}
+                    for name in st.accounts.keys()
+                ]
+        now_ts = self._now()
+        diff = simulate_policy_diff(
+            cred_list,
+            st.accounts,
+            st.policy,
+            draft_policy,
+            now_ts,
+            proxy_scores=proxy_scores,
+            local_created_map=local_created_map,
+            previous_memberships=st.model_rule_memberships,
+        )
+        diff["draft_policy"] = self._public_policy(draft_policy)
+        return diff
+
+    async def update_policy(self, patch: ProtectionPolicyUpdate) -> dict[str, Any]:
+        st = self.store.get_protection_state()
+        pol = st.policy
+        was_529_enabled = pol.overload_529.enabled
+        was_quota_enabled = pol.quota_guard.enabled
+        was_health_enabled = pol.health_probe.enabled
+        was_mr_enabled = pol.model_routing.enabled
+
+        new_pol = self.build_draft_policy(patch, base_policy=pol)
+        st.policy = new_pol
+        quota = new_pol.quota_guard
+        ov529 = new_pol.overload_529
+        health = new_pol.health_probe
 
         now = self._now()
         if quota.enabled and (not was_quota_enabled or patch.quota_guard and patch.quota_guard.interval_minutes is not None):
@@ -1284,6 +1422,12 @@ class ProtectionEngine:
 
         if ov529.enabled and not was_529_enabled:
             return await self.scan_529_once()
+        if new_pol.model_routing.enabled or (was_mr_enabled and patch.model_routing is not None):
+            try:
+                await self.reconcile_model_routing()
+                st = self.store.get_protection_state()
+            except Exception:
+                pass
         return self.get_snapshot(state=st)
 
     async def apply_preset(self, preset_name: str) -> dict[str, Any]:
@@ -1573,6 +1717,14 @@ class ProtectionEngine:
                 st.last_error = "; ".join(errors) if errors else None
                 if results or seeded_any or not active_only:
                     await self.store.save_protection_state(st)
+                if st.policy.model_routing.enabled:
+                    try:
+                        await self.reconcile_model_routing(
+                            creds=creds, local_created_map=local_created_map
+                        )
+                        st = self.store.get_protection_state()
+                    except Exception as exc:
+                        errors.append(f"model_routing: {exc}")
                 return {
                     "probed": len(results),
                     "skipped": skipped_count,
@@ -1719,6 +1871,12 @@ class ProtectionEngine:
             st.last_529_poll_at = utc_now_iso()
             st.last_error = "; ".join(errors) if errors else None
             await self.store.save_protection_state(st)
+            if pol.model_routing.enabled:
+                try:
+                    await self.reconcile_model_routing(creds=creds)
+                    st = self.store.get_protection_state()
+                except Exception as exc:
+                    st.last_error = (st.last_error + "; " if st.last_error else "") + f"model_routing: {exc}"
             return self.get_snapshot(state=st)
 
     async def reset_529(self, *, cpa_name: str | None = None) -> dict[str, Any]:
@@ -2115,6 +2273,12 @@ class ProtectionEngine:
                 self._progress["done"] = self._progress["total"]
                 self._push_log(f"巡检完成：{st.last_health_summary}")
                 await self.store.save_protection_state(st)
+                if pol.model_routing.enabled:
+                    try:
+                        await self.reconcile_model_routing(creds=creds)
+                        st = self.store.get_protection_state()
+                    except Exception as exc:
+                        self._push_log(f"[模型分流] 同步失败：{exc}")
                 return self.get_snapshot(state=st)
             finally:
                 self._health_running = False

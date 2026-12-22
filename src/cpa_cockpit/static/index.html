@@ -127,6 +127,7 @@
           <div class="filter-pills" id="accountFilterPills">
             <button type="button" class="filter-pill active" data-filter="all">全部 <span id="fcAll">0</span></button>
             <button type="button" class="filter-pill" data-filter="vault_only">待首登 <span id="fcVaultOnly">0</span></button>
+            <button type="button" class="filter-pill" data-filter="working">工作中 <span id="fcWorking">0</span></button>
             <button type="button" class="filter-pill" data-filter="relogin">需续登 <span id="fcRelogin">0</span></button>
             <button type="button" class="filter-pill" data-filter="degraded">529/降权 <span id="fcDegraded">0</span></button>
             <button type="button" class="filter-pill" data-filter="health_bad">降智/无音频 <span id="fcHealthBad">0</span></button>
@@ -323,6 +324,40 @@
             </div>
           </div>
 
+          <div id="protPolicySandbox" class="sandbox-card">
+            <div class="sandbox-head">
+              <div class="btn-row" style="gap:8px;align-items:center;flex-wrap:wrap;">
+                <strong>实时分流演练沙盒</strong>
+                <span id="protSandboxDirtyBadge" class="pill pill-muted pill-xs">与生效态一致</span>
+                <span id="protSandboxLoading" class="muted" style="font-size:11px;"></span>
+              </div>
+              <div class="btn-row" style="gap:6px;flex-wrap:wrap;">
+                <div class="segmented-switch" id="protSandboxModeSwitch">
+                  <button type="button" class="seg-btn active" data-smode="draft">草案实时图</button>
+                  <button type="button" class="seg-btn" data-smode="compare">改动前后对比</button>
+                </div>
+                <button type="button" class="btn btn-ghost btn-sm" id="protSandboxToggleBtn">收起</button>
+              </div>
+            </div>
+            <div id="protSandboxBody" class="sandbox-body">
+              <div id="protSandboxDiffStrip" class="diff-strip"></div>
+              <div id="protSandboxCanvases" class="sandbox-canvases mode-draft">
+                <div id="protSandboxBeforePane" class="sandbox-pane hidden">
+                  <div class="sandbox-pane-label">当前生效</div>
+                  <div id="protSandboxBeforeSvg"></div>
+                </div>
+                <div id="protSandboxAfterPane" class="sandbox-pane">
+                  <div class="sandbox-pane-label" id="protSandboxAfterLabel">草案预览（未保存）</div>
+                  <div id="protSandboxAfterSvg"></div>
+                </div>
+              </div>
+              <details id="protSandboxMigrationsWrap" class="adv-accordion hidden" style="margin-top:8px;">
+                <summary id="protSandboxMigrationsSummary">查看受影响账号迁移明细</summary>
+                <div id="protSandboxMigrationsBody" class="migration-list"></div>
+              </details>
+            </div>
+          </div>
+
           <form id="protectionPolicyForm" class="policy-form">
             <div class="policy-grid">
               <div class="policy-card">
@@ -472,6 +507,37 @@
                   <button type="button" class="btn btn-secondary btn-sm" id="protTestNotifBtn">发送测试通知</button>
                 </div>
               </div>
+            </div>
+
+            <!-- Card 5: Fine-grained Per-Model Routing & Exposure Rules -->
+            <div class="policy-card" style="margin-top:14px;">
+              <div class="policy-card-head" style="flex-wrap:wrap;gap:10px;">
+                <div class="btn-row" style="gap:10px;align-items:center;">
+                  <strong>5. 按模型精细分流与开放配额</strong>
+                  <span id="protMrStatusBadge" class="pill pill-muted pill-xs">未启用</span>
+                </div>
+                <div class="btn-row" style="gap:10px;align-items:center;">
+                  <label style="display:flex;align-items:center;gap:6px;margin:0;font-size:12px;">
+                    <span class="muted">防抖动粘性加分</span>
+                    <input id="ppMrHysteresis" type="number" min="0" max="100" step="1" style="width:72px;padding:4px 7px;">
+                  </label>
+                  <label class="toggle-wrap" for="ppMrEnabled">
+                    <input id="ppMrEnabled" type="checkbox" class="toggle-input">
+                    <span class="toggle-track"><span class="toggle-thumb"></span></span>
+                  </label>
+                </div>
+              </div>
+              <p class="muted" style="font-size:12px;margin:0 0 10px;">
+                通过 CPA v8 原生 <code>excluded_models</code> 与 <code>priority / weight</code> 协同实现按比例/数量开放模型、专号专用双向隔离（防止高优旗舰号被轻量请求吸干）及粘性防抖。点模板仅填入草案并在上方沙盒实时预览，确认后再保存生效。
+              </p>
+              <div class="mr-template-bar">
+                <span class="muted" style="font-size:12px;">一键场景模板：</span>
+                <button type="button" class="btn btn-secondary btn-sm" data-mr-tpl="flagship_30_exclusive">旗舰精养（Top 30% 专池）</button>
+                <button type="button" class="btn btn-secondary btn-sm" data-mr-tpl="balanced_shared">全池均衡共享</button>
+                <button type="button" class="btn btn-secondary btn-sm" data-mr-tpl="age_tiered">新老分层养号</button>
+                <button type="button" class="btn btn-primary btn-sm" id="protMrAddRuleBtn" style="margin-left:auto;">+ 添加模型规则</button>
+              </div>
+              <div id="protMrRulesList" class="mr-rules-list"></div>
             </div>
 
             <div id="protPolicySaveBar" class="sticky-save-bar hidden">

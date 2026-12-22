@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from datetime import datetime, timezone
 from typing import Any
 from urllib.parse import urlparse
 
@@ -165,6 +166,7 @@ def _normalize_credential_item(item: dict[str, Any]) -> dict[str, Any]:
         "unavailable": bool(item.get("unavailable", False)),
         "request_success": _parse_optional_int(item.get("success")),
         "request_failed": _parse_optional_int(item.get("failed")),
+        "recent_requests": item.get("recent_requests") if isinstance(item.get("recent_requests"), list) else [],
         "status": item.get("status"),
         "status_message": item.get("status_message"),
         "last_error": item.get("last_error"),
@@ -623,6 +625,27 @@ class CPAClient:
                 raise CPAClientError(f"{msg} ({primary_path})", status_code=resp.status_code)
             return resp.json() if resp.content else {}
 
+    async def get_observability_usage(self) -> dict[str, Any] | None:
+        """Best-effort fetch of CPA v8 observability usage details (never raises)."""
+        try:
+            async with httpx.AsyncClient(
+                base_url=self.base_url,
+                headers=self._headers(),
+                timeout=min(self.timeout, 5.0),
+                transport=self._transport,
+            ) as client:
+                for path in ("/v8/management/observability/usage", "/v0/management/usage"):
+                    resp = await client.get(path)
+                    if resp.status_code == 404:
+                        continue
+                    if resp.status_code >= 400:
+                        return None
+                    data = resp.json() if resp.content else None
+                    return data if isinstance(data, dict) else None
+                return None
+        except Exception:
+            return None
+
     async def get_candy_eval_state(self) -> dict[str, Any]:
         """Fetch cpa-codex-candy-eval plugin state over CPA v8 management API."""
         async with self._client() as client:
@@ -672,6 +695,214 @@ class CPAClient:
             if resp.status_code >= 400:
                 raise CPAClientError(_extract_error_message(resp), status_code=resp.status_code)
             return resp.json() if resp.content else {}
+
+
+def _parse_usage_ts(value: Any) -> float | None:
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        num = float(value)
+        return num / 1000.0 if num > 1e12 else num
+    text = str(value).strip()
+    if not text:
+        return None
+    try:
+        num = float(text)
+        return num / 1000.0 if num > 1e12 else num
+    except ValueError:
+        pass
+    try:
+        norm = text[:-1] + "+00:00" if text.endswith("Z") else text
+        dt = datetime.fromisoformat(norm)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.timestamp()
+    except ValueError:
+        return None
+
+
+def _short_session_label(raw_id: str, has_explicit: bool) -> str:
+    s = raw_id.strip()
+    if not s:
+        return "未知来源"
+    if has_explicit:
+        return f"#{s[:8]}…{s[-4:]}" if len(s) > 16 else f"#{s}"
+    return s[:22] + "…" if len(s) > 24 else s
+
+
+def extract_live_work_by_account(
+    creds: list[dict[str, Any]],
+    usage_payload: dict[str, Any] | None,
+    prev_activity_state: dict[str, dict[str, Any]],
+    now_ts: float,
+    *,
+    active_window_sec: float = 180.0,
+    session_retention_sec: float = 3600.0,
+    max_sessions_per_account: int = 12,
+) -> tuple[dict[str, dict[str, Any]], dict[str, Any]]:
+    """Aggregate live working status and active session/source list per CPA credential."""
+    auth_index_to_name: dict[str, str] = {}
+    recent_by_name: dict[str, int] = {}
+    delta_recent_by_name: dict[str, bool] = {}
+
+    for cred in creds:
+        name = str(cred.get("name") or "")
+        if not name:
+            continue
+        ai = str(cred.get("auth_index") or "").strip()
+        if ai:
+            auth_index_to_name[ai] = name
+
+        # Track request counter deltas for live activity fallback
+        succ = cred.get("request_success")
+        fail = cred.get("request_failed")
+        total = None
+        if isinstance(succ, int) or isinstance(fail, int):
+            total = int(succ or 0) + int(fail or 0)
+        prev = prev_activity_state.get(name)
+        if total is not None:
+            if prev is None:
+                prev_activity_state[name] = {"last_total": total, "last_delta_ts": 0.0}
+            else:
+                prev_total = int(prev.get("last_total") or 0)
+                if total > prev_total:
+                    prev["last_total"] = total
+                    prev["last_delta_ts"] = now_ts
+                elif total < prev_total:
+                    prev["last_total"] = total
+            last_delta_ts = float(prev_activity_state[name].get("last_delta_ts") or 0.0)
+            delta_recent_by_name[name] = last_delta_ts > 0 and (now_ts - last_delta_ts) <= active_window_sec
+        else:
+            delta_recent_by_name[name] = False
+
+        # Latest 10-minute bucket from CPA credential metadata
+        rr = cred.get("recent_requests")
+        recent_count = 0
+        if isinstance(rr, list) and rr:
+            last_bucket = rr[-1]
+            if isinstance(last_bucket, dict):
+                recent_count = int(last_bucket.get("success") or 0) + int(last_bucket.get("failed") or 0)
+        recent_by_name[name] = recent_count
+
+    usage_available = isinstance(usage_payload, dict)
+    sessions_grouped: dict[str, dict[tuple[str, str], dict[str, Any]]] = {}
+
+    if usage_available and usage_payload is not None:
+        root = usage_payload.get("usage") if isinstance(usage_payload.get("usage"), dict) else usage_payload
+        apis = root.get("apis") if isinstance(root.get("apis"), dict) else {}
+        for api_data in apis.values():
+            if not isinstance(api_data, dict):
+                continue
+            models = api_data.get("models") if isinstance(api_data.get("models"), dict) else {}
+            for model_name, model_data in models.items():
+                if not isinstance(model_data, dict):
+                    continue
+                details = model_data.get("details")
+                if not isinstance(details, list):
+                    continue
+                for entry in details:
+                    if not isinstance(entry, dict):
+                        continue
+                    ai = str(entry.get("auth_index") or "").strip()
+                    cpa_name = auth_index_to_name.get(ai)
+                    if not cpa_name:
+                        continue
+                    ts = _parse_usage_ts(entry.get("timestamp"))
+                    if ts is None or (now_ts - ts) > session_retention_sec:
+                        continue
+                    explicit_sid = str(
+                        entry.get("session_id")
+                        or entry.get("conversation_id")
+                        or entry.get("prompt_cache_key")
+                        or ""
+                    ).strip()
+                    raw_src = str(entry.get("source") or entry.get("api_key") or "未知客户端").strip()
+                    sid = explicit_sid or raw_src
+                    has_explicit = bool(explicit_sid)
+                    m_name = str(entry.get("model") or model_name or "unknown").strip()
+
+                    acct_map = sessions_grouped.setdefault(cpa_name, {})
+                    key = (sid, m_name)
+                    slot = acct_map.get(key)
+                    tokens_obj = entry.get("tokens") if isinstance(entry.get("tokens"), dict) else {}
+                    req_tokens = int(tokens_obj.get("total_tokens") or 0)
+                    if req_tokens == 0:
+                        req_tokens = int(tokens_obj.get("input_tokens") or 0) + int(tokens_obj.get("output_tokens") or 0)
+                    is_failed = bool(entry.get("failed", False))
+                    if slot is None:
+                        acct_map[key] = {
+                            "session_id": sid,
+                            "label": _short_session_label(sid, has_explicit),
+                            "has_explicit_session_id": has_explicit,
+                            "model": m_name,
+                            "requests": 1,
+                            "failed": 1 if is_failed else 0,
+                            "tokens": req_tokens,
+                            "last_seen_ts": ts,
+                        }
+                    else:
+                        slot["requests"] += 1
+                        if is_failed:
+                            slot["failed"] += 1
+                        slot["tokens"] += req_tokens
+                        if ts > slot["last_seen_ts"]:
+                            slot["last_seen_ts"] = ts
+
+    per_account: dict[str, dict[str, Any]] = {}
+    working_accounts = 0
+    total_active_sessions = 0
+    any_explicit_session = False
+
+    for cred in creds:
+        name = str(cred.get("name") or "")
+        if not name:
+            continue
+        raw_sessions = list((sessions_grouped.get(name) or {}).values())
+        raw_sessions.sort(key=lambda s: -float(s["last_seen_ts"]))
+        formatted_sessions: list[dict[str, Any]] = []
+        active_sess_count = 0
+        for s in raw_sessions[:max_sessions_per_account]:
+            secs_ago = max(0, int(round(now_ts - float(s["last_seen_ts"]))))
+            is_active = secs_ago <= int(active_window_sec)
+            if is_active:
+                active_sess_count += 1
+            if s["has_explicit_session_id"]:
+                any_explicit_session = True
+            formatted_sessions.append(
+                {
+                    "session_id": s["session_id"],
+                    "label": s["label"],
+                    "has_explicit_session_id": s["has_explicit_session_id"],
+                    "model": s["model"],
+                    "requests": s["requests"],
+                    "failed": s["failed"],
+                    "tokens": s["tokens"],
+                    "last_seen_at": datetime.fromtimestamp(float(s["last_seen_ts"]), tz=timezone.utc).isoformat(),
+                    "seconds_ago": secs_ago,
+                    "is_active": is_active,
+                }
+            )
+        recent_10m = recent_by_name.get(name, 0)
+        is_working = active_sess_count > 0 or delta_recent_by_name.get(name, False)
+        if is_working:
+            working_accounts += 1
+        total_active_sessions += active_sess_count
+        per_account[name] = {
+            "is_working": is_working,
+            "active_sessions": active_sess_count,
+            "recent_10m_requests": recent_10m,
+            "active_model": formatted_sessions[0]["model"] if formatted_sessions else None,
+            "last_seen_seconds_ago": formatted_sessions[0]["seconds_ago"] if formatted_sessions else None,
+            "sessions": formatted_sessions,
+        }
+
+    summary = {
+        "working_accounts": working_accounts,
+        "active_sessions": total_active_sessions,
+        "usage_api_available": usage_available,
+        "has_explicit_session_ids": any_explicit_session,
+    }
+    return per_account, summary
 
 
 def diff_new_credential(

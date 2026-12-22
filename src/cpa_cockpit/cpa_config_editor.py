@@ -15,18 +15,18 @@ import yaml
 RECOMMENDED_ROUTING: dict[str, Any] = {
     "strategy": "round-robin",
     "session-affinity": True,
-    "session-affinity-ttl": "24h",
+    "session-affinity-ttl": "6h",
     "session-affinity-subagents": True,
-    "session-affinity-rebind-on": "never",
+    "session-affinity-rebind-on": "quota",
 }
 
 RECOMMENDED_CPA_YAML = (
     "routing:\n"
     '  strategy: "round-robin"\n'
     "  session-affinity: true\n"
-    '  session-affinity-ttl: "24h"\n'
+    '  session-affinity-ttl: "6h"\n'
     "  session-affinity-subagents: true\n"
-    '  session-affinity-rebind-on: "never"'
+    '  session-affinity-rebind-on: "quota"'
 )
 
 SIWC_IDENTIFIER_KEY = "signin-with-chatgpt-identifier"
