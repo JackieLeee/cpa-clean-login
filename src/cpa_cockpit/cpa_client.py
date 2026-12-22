@@ -618,6 +618,23 @@ class CPAClient:
                 "error": None,
             }
 
+    async def download_credential_raw(self, name: str) -> dict[str, Any]:
+        """Download full credential JSON in-memory (caller MUST never log or expose tokens)."""
+        clean_name = (name or "").strip()
+        if not clean_name:
+            raise CPAClientError("Credential name is required")
+        async with self._client() as client:
+            resp = await client.get(
+                "/v8/management/credentials/download",
+                params={"name": clean_name},
+            )
+            if resp.status_code >= 400:
+                raise CPAClientError(_extract_error_message(resp), status_code=resp.status_code)
+            data = resp.json() if resp.content else {}
+            if not isinstance(data, dict):
+                raise CPAClientError("Unexpected credential payload")
+            return data
+
     async def clear_session_affinity(self, name: str) -> dict[str, Any]:
         """Clear sticky session-affinity bindings for a credential (URL-encodes `+` safely)."""
         clean_name = (name or "").strip()

@@ -415,3 +415,117 @@ def apply_cpa_siwc_identifier(path_str: str | Path, identifier: str) -> dict[str
         "backup_path": str(backup_path.resolve()),
         "restart_hint": "systemctl --user restart cliproxyapi.service",
     }
+
+
+DOT_CHANNEL_NAME = "chatgpt-dot"
+
+
+def apply_cpa_dot_channel(
+    path_str: str,
+    *,
+    bridge_url: str,
+    api_key: str,
+    models: list[str],
+    model_prefix: str = "dot/",
+    remove: bool = False,
+) -> dict[str, Any]:
+    """Upsert or remove the chatgpt-dot openai-compatibility entry in CPA config.yaml."""
+    cleaned = (path_str or "").strip()
+    if not cleaned:
+        raise ValueError("未指定 CPA config.yaml 路径")
+    target = Path(cleaned).expanduser()
+    if not target.is_file():
+        raise FileNotFoundError(f"找不到 CPA 配置文件：{target}")
+    if target.suffix.lower() not in (".yaml", ".yml"):
+        raise ValueError(f"仅支持 .yaml / .yml 配置文件：{target.name}")
+
+    original_text = target.read_text(encoding="utf-8")
+    parsed = yaml.safe_load(original_text)
+    if not isinstance(parsed, dict):
+        raise ValueError("CPA 配置文件根节点不是有效的 YAML 映射对象")
+
+    existing_list = parsed.get("openai-compatibility")
+    if existing_list is None:
+        compat_list: list[dict[str, Any]] = []
+    elif isinstance(existing_list, list):
+        compat_list = [dict(item) if isinstance(item, dict) else item for item in existing_list]
+    else:
+        raise ValueError("CPA 配置中的 openai-compatibility 不是列表格式")
+
+    filtered = [
+        item for item in compat_list
+        if not (isinstance(item, dict) and str(item.get("name") or "").strip() == DOT_CHANNEL_NAME)
+    ]
+
+    if remove:
+        new_list = filtered
+        action = "removed"
+    else:
+        base = (bridge_url or "http://127.0.0.1:14326").strip().rstrip("/")
+        if not base.endswith("/v1"):
+            base = base + "/v1"
+        key_val = (api_key or "").strip()
+        if not key_val:
+            raise ValueError("ChatGPT Dot 桥接服务未返回有效 caller API Key（cae_...）")
+        prefix = (model_prefix or "").strip()
+        clean_models = list(dict.fromkeys(str(m).strip() for m in (models or []) if str(m).strip()))
+        if not clean_models:
+            clean_models = ["gpt-6.3-astra", "gpt-6.2-astra", "gpt-image-2-codex"]
+        entry: dict[str, Any] = {
+            "name": DOT_CHANNEL_NAME,
+            "base-url": base,
+            "api-key-entries": [{"api-key": key_val}],
+            "models": [
+                {"name": m, "alias": f"{prefix}{m}" if prefix else m}
+                for m in clean_models
+            ],
+        }
+        new_list = [*filtered, entry]
+        action = "upserted"
+
+    if new_list:
+        parsed["openai-compatibility"] = new_list
+    else:
+        parsed.pop("openai-compatibility", None)
+
+    rendered = yaml.safe_dump(parsed, allow_unicode=True, sort_keys=False)
+    verify = yaml.safe_load(rendered)
+    if not isinstance(verify, dict):
+        raise ValueError("写入前 YAML 校验失败")
+
+    orig_mode = target.stat().st_mode & 0o777
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
+    backup_path = target.with_name(f"{target.name}.bak.cockpit.{stamp}")
+    shutil.copy2(target, backup_path)
+    try:
+        os.chmod(backup_path, orig_mode)
+    except OSError:
+        pass
+
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{target.name}.", suffix=".tmp", dir=str(target.parent))
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(rendered)
+            fh.flush()
+            os.fsync(fh.fileno())
+        try:
+            os.chmod(tmp_path, orig_mode)
+        except OSError:
+            pass
+        os.replace(tmp_path, target)
+    except BaseException:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+    return {
+        "ok": True,
+        "action": action,
+        "channel_name": DOT_CHANNEL_NAME,
+        "path": str(target.resolve()),
+        "backup_path": str(backup_path.resolve()),
+        "restart_hint": "systemctl --user restart cliproxyapi.service",
+    }

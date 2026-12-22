@@ -18,6 +18,7 @@ from .cpa_client import CPAClientError
 from .cpa_config_editor import (
     DEFAULT_SAFE_SIWC_IDENTIFIER,
     SIWC_IDENTIFIER_PRESETS,
+    apply_cpa_dot_channel,
     apply_cpa_siwc_identifier,
     read_local_cpa_siwc_identifier,
     resolve_cpa_config_path,
@@ -29,10 +30,13 @@ from .credentials_vault import (
 )
 from .models import (
     AccountBindRequest,
+    AccountDotToggleRequest,
     AccountExcludedModelsRequest,
     AccountFastDrainRequest,
     AccountRoutingUpdateRequest,
     ClashYamlImportRequest,
+    DotBridgeApplyCpaRequest,
+    DotBridgeConfigUpdate,
     EmailCodeFetchRequest,
     LocalClashImportRequest,
     LoginCallbackRequest,
@@ -418,6 +422,83 @@ def create_app(
         await manager.get_cpa_client().patch_credential_excluded_models(cpa_name, dedup)
         manager.invalidate_cpa_cache()
         return {"ok": True, "cpa_name": cpa_name, "excluded_models": dedup}
+
+    @app.post("/api/accounts/dot-batch", dependencies=[Depends(require_admin)])
+    async def api_accounts_dot_batch(body: AccountDotToggleRequest) -> dict[str, Any]:
+        names = [str(n) for n in (body.cpa_names or []) if str(n).strip()]
+        if not names:
+            raise HTTPException(status_code=400, detail="cpa_names is required")
+        snap = await manager.protection.set_account_dot_enabled(names, body.enabled)
+        if not body.enabled:
+            cfg = manager.protection.get_dot_bridge_config()
+            if cfg.active_cpa_name and cfg.active_cpa_name in set(names):
+                await manager.disconnect_dot_bridge()
+        return {"ok": True, "enabled": body.enabled, "count": len(names), "protection": snap}
+
+    @app.post("/api/accounts/{cpa_name}/dot", dependencies=[Depends(require_admin)])
+    async def api_account_dot(cpa_name: str, body: AccountDotToggleRequest) -> dict[str, Any]:
+        snap = await manager.protection.set_account_dot_enabled([cpa_name], body.enabled)
+        dot_status = None
+        cfg = manager.protection.get_dot_bridge_config()
+        if body.enabled and body.activate_now and cfg.enabled:
+            dot_status = await manager.sync_dot_bridge_account(cpa_name)
+        elif not body.enabled and cfg.active_cpa_name == cpa_name:
+            await manager.disconnect_dot_bridge()
+        return {"ok": True, "cpa_name": cpa_name, "enabled": body.enabled, "protection": snap, "dot_bridge": dot_status}
+
+    @app.get("/api/dot-bridge/status", dependencies=[Depends(require_admin)])
+    async def api_dot_bridge_status() -> dict[str, Any]:
+        return await manager.get_dot_bridge_status()
+
+    @app.put("/api/dot-bridge/config", dependencies=[Depends(require_admin)])
+    async def api_dot_bridge_config(body: DotBridgeConfigUpdate) -> dict[str, Any]:
+        await manager.protection.update_dot_bridge_config(body)
+        if body.enabled is False:
+            await manager.disconnect_dot_bridge()
+        return await manager.get_dot_bridge_status()
+
+    @app.post("/api/dot-bridge/sync", dependencies=[Depends(require_admin)])
+    async def api_dot_bridge_sync(body: dict[str, Any] | None = None) -> dict[str, Any]:
+        name = str(body.get("cpa_name") or "").strip() if isinstance(body, dict) else ""
+        return await manager.sync_dot_bridge_account(name or None)
+
+    @app.post("/api/dot-bridge/refresh-models", dependencies=[Depends(require_admin)])
+    async def api_dot_bridge_refresh_models() -> dict[str, Any]:
+        client = manager._get_dot_bridge_client()
+        try:
+            await client.refresh_models()
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
+        return await manager.get_dot_bridge_status()
+
+    @app.post("/api/dot-bridge/apply-cpa", dependencies=[Depends(require_admin)])
+    async def api_dot_bridge_apply_cpa(body: DotBridgeApplyCpaRequest) -> dict[str, Any]:
+        cfg = state_store.get_config()
+        p_info = resolve_cpa_config_path(body.cpa_config_path or cfg.cpa_config_path)
+        if not p_info.get("exists") or not p_info.get("resolved_path"):
+            raise HTTPException(status_code=404, detail="找不到 CPA config.yaml，请先在系统设置配置路径")
+        dot_cfg = manager.protection.get_dot_bridge_config()
+        api_key = ""
+        models = list(body.models or [])
+        if not body.remove:
+            try:
+                live = await manager._get_dot_bridge_client(dot_cfg.bridge_url).get_state()
+                api_key = str(live.get("api_key") or "")
+                if not models:
+                    models = list(live.get("models") or [])
+            except Exception as exc:
+                raise HTTPException(status_code=502, detail=f"读取 Dot 桥接服务密钥失败：{exc}") from exc
+        try:
+            return apply_cpa_dot_channel(
+                p_info["resolved_path"],
+                bridge_url=dot_cfg.bridge_url,
+                api_key=api_key,
+                models=models,
+                model_prefix=dot_cfg.model_prefix,
+                remove=body.remove,
+            )
+        except (ValueError, FileNotFoundError, PermissionError, OSError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.post("/api/accounts/fast-drain-batch", dependencies=[Depends(require_admin)])
     async def api_accounts_fast_drain_batch(body: AccountFastDrainRequest) -> dict[str, Any]:

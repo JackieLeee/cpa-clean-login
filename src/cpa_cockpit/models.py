@@ -871,6 +871,37 @@ class ProtectionPolicyUpdate(BaseModel):
     notifications: NotificationConfigUpdate | None = None
 
 
+class DotBridgeConfig(BaseModel):
+    """Optional ChatGPT Dot bridge settings (disabled by default globally and per account)."""
+
+    enabled: bool = False
+    bridge_url: str = "http://127.0.0.1:14326"
+    model_prefix: str = "dot/"
+    auto_failover: bool = True
+    active_cpa_name: str | None = None
+    last_synced_at: str | None = None
+    last_error: str | None = None
+
+
+class DotBridgeConfigUpdate(BaseModel):
+    enabled: bool | None = None
+    bridge_url: str | None = None
+    model_prefix: str | None = None
+    auto_failover: bool | None = None
+
+
+class AccountDotToggleRequest(BaseModel):
+    enabled: bool
+    cpa_names: list[str] | None = None
+    activate_now: bool = False
+
+
+class DotBridgeApplyCpaRequest(BaseModel):
+    cpa_config_path: str | None = None
+    remove: bool = False
+    models: list[str] | None = None
+
+
 class ProtectionAccountRecord(BaseModel):
     """Unified per-account risk, quota, cooldown, 529, and health probe state."""
 
@@ -911,6 +942,7 @@ class ProtectionAccountRecord(BaseModel):
     health_verdict: HealthVerdict = "unknown"
     # Routing sync tracking
     fast_drain: bool = False
+    dot_enabled: bool = False
     managed_priority: int | None = None
     managed_weight: int | None = None
     isolated_models: list[str] = Field(default_factory=list)
@@ -939,6 +971,7 @@ class ProtectionState(BaseModel):
     last_health_summary: str | None = None
     last_error: str | None = None
     accounts: dict[str, ProtectionAccountRecord] = Field(default_factory=dict)
+    dot_bridge: DotBridgeConfig = Field(default_factory=DotBridgeConfig)
     model_rule_memberships: dict[str, list[str]] = Field(default_factory=dict)
     recent_events: list[ProtectionEvent] = Field(default_factory=list)
 

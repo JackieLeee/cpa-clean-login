@@ -2650,3 +2650,9 @@ select:-webkit-autofill {
 .acct-fast-drain-row {
   background: rgba(245, 158, 11, 0.045);
 }
+.pill-dot {
+  background: rgba(139, 92, 246, 0.16);
+  color: #c4b5fd;
+  border: 1px solid rgba(139, 92, 246, 0.45);
+  font-weight: 600;
+}

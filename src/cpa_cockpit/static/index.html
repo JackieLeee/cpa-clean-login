@@ -120,6 +120,8 @@
           <div class="btn-row" style="gap:6px;flex-wrap:wrap;">
             <button type="button" class="btn btn-secondary btn-sm" data-bact="fast_drain_on">⚡ 批量开启速刷</button>
             <button type="button" class="btn btn-ghost btn-sm" data-bact="fast_drain_off">批量退出速刷</button>
+            <button type="button" class="btn btn-secondary btn-sm" data-bact="dot_on">🟣 批量开启 Dot</button>
+            <button type="button" class="btn btn-ghost btn-sm" data-bact="dot_off">批量关闭 Dot</button>
             <button type="button" class="btn btn-secondary btn-sm" data-bact="cooldown_48h">批量静置 48h</button>
             <button type="button" class="btn btn-secondary btn-sm" data-bact="cooldown_release">批量解除静置</button>
             <button type="button" class="btn btn-secondary btn-sm" data-bact="sync_quota">批量同步额度</button>
@@ -135,6 +137,7 @@
             <button type="button" class="filter-pill" data-filter="vault_only">待首登 <span id="fcVaultOnly">0</span></button>
             <button type="button" class="filter-pill" data-filter="working">工作中 <span id="fcWorking">0</span></button>
             <button type="button" class="filter-pill" data-filter="fast_drain">⚡ 速刷 <span id="fcFastDrain">0</span></button>
+            <button type="button" class="filter-pill" data-filter="dot_enabled">🟣 Dot <span id="fcDotEnabled">0</span></button>
             <button type="button" class="filter-pill" data-filter="relogin">需续登 <span id="fcRelogin">0</span></button>
             <button type="button" class="filter-pill" data-filter="degraded">529/降权 <span id="fcDegraded">0</span></button>
             <button type="button" class="filter-pill" data-filter="health_bad">降智/无音频 <span id="fcHealthBad">0</span></button>
@@ -1057,6 +1060,43 @@
             <button type="button" class="btn btn-secondary btn-sm" data-siwc-preset="Codex CLI">Codex CLI</button>
           </div>
           <div id="cfgSiwcIdHint" class="muted" style="font-size:11.5px;margin-top:8px;"></div>
+        </div>
+
+        <div class="settings-card" id="dotBridgeCard" style="margin-top:16px;">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;">
+            <div class="btn-row" style="gap:10px;align-items:center;">
+              <h3 style="margin:0;">ChatGPT Dot 桥接（默认关闭 · 需单号手动授权）</h3>
+              <span id="dotStatusBadge" class="pill pill-muted pill-xs">已关闭</span>
+            </div>
+            <label class="toggle-wrap" for="dotEnabledToggle" title="全局开关（默认关闭）">
+              <input id="dotEnabledToggle" type="checkbox" class="toggle-input">
+              <span class="toggle-track"><span class="toggle-thumb"></span></span>
+            </label>
+          </div>
+          <p class="muted" style="font-size:12px;margin:6px 0 12px;">
+            复用 <code>DaBinBinah/chatgpt-dot-bridge</code>（本地 <code>127.0.0.1:14326</code>）接入 ChatGPT Dot 模型（如 <code>gpt-6.3-astra</code> ultra/persistent、<code>gpt-image-2-codex</code>）。全局与单号均<strong>默认关闭</strong>，只有你在账号列表中手动开启「ChatGPT Dot 授权」的账号才会同步至 Dot 桥接。
+          </p>
+          <div class="form-grid-2">
+            <label><span>桥接服务地址</span><input id="dotBridgeUrl" type="url" placeholder="http://127.0.0.1:14326"></label>
+            <label><span>CPA 模型前缀</span><input id="dotModelPrefix" type="text" placeholder="dot/"></label>
+          </div>
+          <div class="btn-row" style="margin-top:10px;justify-content:space-between;flex-wrap:wrap;gap:8px;">
+            <label class="inline-check" style="margin:0;">
+              <input id="dotAutoFailover" type="checkbox" checked>
+              <span>仅在已授权 Dot 的账号池内自动切换</span>
+            </label>
+            <button type="button" class="btn btn-primary btn-sm" id="saveDotConfigBtn">保存 Dot 配置</button>
+          </div>
+          <div class="inline-pair" style="margin-top:12px;flex-wrap:wrap;gap:8px;align-items:center;">
+            <select id="dotActiveAccountSelect" style="flex:1;min-width:220px;">
+              <option value="">（自动选择已授权最佳账号）</option>
+            </select>
+            <button type="button" class="btn btn-secondary btn-sm" id="dotSyncNowBtn">同步凭据到 Dot</button>
+            <button type="button" class="btn btn-secondary btn-sm" id="dotRefreshModelsBtn">刷新 Dot 模型</button>
+            <button type="button" class="btn btn-secondary btn-sm" id="dotApplyCpaBtn">挂载到 CPA config.yaml</button>
+            <button type="button" class="btn btn-ghost btn-sm" id="dotRemoveCpaBtn" style="color:var(--danger);">从 CPA 移除</button>
+          </div>
+          <div id="dotLiveInfo" class="muted" style="font-size:12px;margin-top:10px;"></div>
         </div>
       </section>
     </main>

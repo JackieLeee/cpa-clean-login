@@ -1,0 +1,178 @@
+"""Tests for opt-in ChatGPT Dot bridge integration (disabled by default globally and per account)."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+from pathlib import Path
+from typing import Any
+
+import httpx
+import yaml
+from fastapi.testclient import TestClient
+
+from cpa_cockpit.app import create_app
+from cpa_cockpit.cpa_client import CPAClient
+from cpa_cockpit.cpa_config_editor import apply_cpa_dot_channel
+from cpa_cockpit.dot_bridge import DotBridgeClient, pick_best_dot_account
+from cpa_cockpit.models import ProtectionAccountRecord, ProtectionPolicy, ProtectionState
+from cpa_cockpit.session_manager import SessionManager
+from cpa_cockpit.storage import StateStore
+from test_app_and_vnc import _headers
+
+
+def test_dot_bridge_default_off_and_strict_opt_in_selector() -> None:
+    st = ProtectionState()
+    assert st.dot_bridge.enabled is False
+    rec = ProtectionAccountRecord(cpa_name="a.json")
+    assert rec.dot_enabled is False
+
+    now_ts = 1_800_000_000.0
+    creds = [
+        {"name": "a.json", "disabled": False, "requires_sign_in": False},
+        {"name": "b.json", "disabled": False, "requires_sign_in": False},
+        {"name": "c.json", "disabled": False, "requires_sign_in": False},
+    ]
+    records = {
+        "a.json": ProtectionAccountRecord(cpa_name="a.json", dot_enabled=False, five_hour_used_pct=1.0),
+        "b.json": ProtectionAccountRecord(cpa_name="b.json", dot_enabled=False, fast_drain=True),
+    }
+    policy = ProtectionPolicy()
+    # Neither account has dot_enabled=True -> MUST return None
+    assert pick_best_dot_account(creds, records, policy, now_ts) is None
+
+    # Enable b (normal) and c (fast_drain) -> picks c first
+    records["b.json"] = ProtectionAccountRecord(cpa_name="b.json", dot_enabled=True, five_hour_used_pct=20.0)
+    records["c.json"] = ProtectionAccountRecord(cpa_name="c.json", dot_enabled=True, fast_drain=True, five_hour_used_pct=80.0)
+    assert pick_best_dot_account(creds, records, policy, now_ts) == "c.json"
+    # Preferred b still eligible -> picks b
+    assert pick_best_dot_account(creds, records, policy, now_ts, preferred_name="b.json") == "b.json"
+
+
+def test_apply_cpa_dot_channel_upsert_and_remove(tmp_path: Path) -> None:
+    cfg = tmp_path / "config.yaml"
+    cfg.write_text(
+        "port: 8317\n"
+        "openai-compatibility:\n"
+        "  - name: existing-vendor\n"
+        "    base-url: http://127.0.0.1:9999/v1\n",
+        encoding="utf-8",
+    )
+    res = apply_cpa_dot_channel(
+        str(cfg),
+        bridge_url="http://127.0.0.1:14326",
+        api_key="cae_test_key_123456",
+        models=["gpt-6.3-astra", "gpt-image-2-codex"],
+        model_prefix="dot/",
+    )
+    assert res["ok"] is True
+    assert res["action"] == "upserted"
+    data = yaml.safe_load(cfg.read_text(encoding="utf-8"))
+    names = [x["name"] for x in data["openai-compatibility"]]
+    assert names == ["existing-vendor", "chatgpt-dot"]
+    dot_entry = data["openai-compatibility"][1]
+    assert dot_entry["base-url"] == "http://127.0.0.1:14326/v1"
+    assert dot_entry["models"][0] == {"name": "gpt-6.3-astra", "alias": "dot/gpt-6.3-astra"}
+
+    rem = apply_cpa_dot_channel(
+        str(cfg),
+        bridge_url="http://127.0.0.1:14326",
+        api_key="",
+        models=[],
+        remove=True,
+    )
+    assert rem["action"] == "removed"
+    data2 = yaml.safe_load(cfg.read_text(encoding="utf-8"))
+    assert [x["name"] for x in data2["openai-compatibility"]] == ["existing-vendor"]
+
+
+def test_dot_bridge_api_endpoints_and_opt_in_gate(tmp_store: StateStore) -> None:
+    cfg = tmp_store.get_config()
+    cfg.cpa_base_url = "http://cpa.test"
+    cfg.cpa_management_key = "k"
+    asyncio.run(tmp_store.save_config(cfg))
+
+    pushed_auths: list[dict[str, Any]] = []
+
+    def cpa_handler(req: httpx.Request) -> httpx.Response:
+        if req.url.path == "/v8/management/credentials":
+            return httpx.Response(
+                200,
+                json={"files": [{"name": "dot-acc.json", "email": "dot@example.com", "provider": "codex"}]},
+            )
+        if req.url.path == "/v8/management/credentials/download":
+            return httpx.Response(
+                200,
+                json={"access_token": "at_secret", "refresh_token": "rt_secret", "account_id": "acc_123"},
+            )
+        return httpx.Response(404)
+
+    def dot_handler(req: httpx.Request) -> httpx.Response:
+        if req.url.path == "/":
+            return httpx.Response(200, text='<script>const UI_TOKEN = "tok_test_1234567890"</script>')
+        if req.url.path == "/api/ui/state":
+            assert req.headers.get("x-ui-token") == "tok_test_1234567890"
+            return httpx.Response(
+                200,
+                json={
+                    "state": {"models": [{"id": "gpt-6.3-astra"}], "callerApiKey": "cae_demo_123456789"},
+                    "upstream": {"connected": bool(pushed_auths and pushed_auths[-1].get("accessToken")), "email": "dot@example.com"},
+                    "rateLimits": None,
+                },
+            )
+        if req.url.path == "/api/ui/auth/manual":
+            pushed_auths.append(json.loads(req.content.decode("utf-8")))
+            return httpx.Response(200, json={"ok": True})
+        if req.url.path == "/api/ui/models/refresh":
+            return httpx.Response(200, json={"ok": True})
+        return httpx.Response(404)
+
+    manager = SessionManager(
+        tmp_store,
+        cpa_client_factory=lambda base, key: CPAClient(base, key, transport=httpx.MockTransport(cpa_handler)),
+        dot_bridge_transport=httpx.MockTransport(dot_handler),
+        enable_prewarm=False,
+        auto_probe_enabled=False,
+    )
+    app = create_app(store=tmp_store, session_manager=manager)
+    hdrs = _headers()
+    with TestClient(app) as client:
+        # Initially off globally & no opted-in accounts
+        st = client.get("/api/dot-bridge/status", headers=hdrs).json()
+        assert st["config"]["enabled"] is False
+        assert st["enabled_accounts"] == []
+        assert st["live"]["reachable"] is True
+        assert st["live"]["api_key_masked"] == "cae_de…6789"
+
+        # Attempting to sync an account NOT opted in must fail with 400
+        r_bad = client.post("/api/dot-bridge/sync", headers=hdrs, json={"cpa_name": "dot-acc.json"})
+        assert r_bad.status_code == 400
+
+        # Opt in the account and enable bridge globally
+        r_en = client.put("/api/dot-bridge/config", headers=hdrs, json={"enabled": True})
+        assert r_en.status_code == 200
+        r_opt = client.post("/api/accounts/dot-acc.json/dot", headers=hdrs, json={"enabled": True, "activate_now": True})
+        assert r_opt.status_code == 200
+        assert pushed_auths[-1]["accessToken"] == "at_secret"
+        assert pushed_auths[-1]["accountId"] == "acc_123"
+
+        # Disable bridge -> disconnects active credential
+        r_off = client.put("/api/dot-bridge/config", headers=hdrs, json={"enabled": False})
+        assert r_off.status_code == 200
+        assert pushed_auths[-1]["accessToken"] == ""
+
+
+def test_dot_bridge_client_token_extraction() -> None:
+    def handler(req: httpx.Request) -> httpx.Response:
+        if req.url.path == "/":
+            return httpx.Response(200, text='<script>const UI_TOKEN = "abc1234567890def"</script>')
+        if req.url.path == "/api/ui/state":
+            assert req.headers.get("x-ui-token") == "abc1234567890def"
+            return httpx.Response(200, json={"state": {"models": ["gpt-6.3-astra"], "apiKey": "cae_xyz"}, "upstream": {"connected": True}})
+        return httpx.Response(404)
+
+    cl = DotBridgeClient("http://127.0.0.1:14326", transport=httpx.MockTransport(handler))
+    res = asyncio.run(cl.get_state())
+    assert res["reachable"] is True
+    assert res["models"] == ["gpt-6.3-astra"]
+    assert res["api_key"] == "cae_xyz"

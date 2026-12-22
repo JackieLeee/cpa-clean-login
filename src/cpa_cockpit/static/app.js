@@ -277,6 +277,7 @@ function accountMatchesFilter(a, filter) {
   if (filter === 'vault_only') return Boolean(a.vault_only);
   if (filter === 'working') return Boolean(a.live_work?.is_working);
   if (filter === 'fast_drain') return Boolean(a.fast_drain);
+  if (filter === 'dot_enabled') return Boolean(a.dot_enabled);
   if (filter === 'relogin') return Boolean(a.requires_sign_in);
   if (filter === 'degraded') return isDegradedAccount(a);
   if (filter === 'health_bad') return isHealthBadAccount(a);
@@ -466,6 +467,7 @@ async function loadAccounts({ refreshProtection = true } = {}) {
   setCount('fcVaultOnly', stats.pending_vault ?? state.accounts.filter((a) => a.vault_only).length);
   setCount('fcWorking', stats.working ?? state.accounts.filter((a) => a.live_work?.is_working).length);
   setCount('fcFastDrain', stats.fast_drain ?? state.accounts.filter((a) => a.fast_drain).length);
+  setCount('fcDotEnabled', stats.dot_enabled ?? state.accounts.filter((a) => a.dot_enabled).length);
   setCount('fcRelogin', stats.requires_sign_in ?? state.accounts.filter((a) => a.requires_sign_in).length);
   setCount('fcDegraded', degradedCount);
   setCount('fcHealthBad', healthBadCount);
@@ -1071,6 +1073,7 @@ function renderAccounts() {
       if (a.fast_drain) rowClasses.push('acct-fast-drain-row');
       const abnormalCls = rowClasses.length ? ` class="${rowClasses.join(' ')}"` : '';
       const fastDrainTag = a.fast_drain ? '<span class="pill pill-fast-drain pill-xs" title="速刷模式：最高优承接顶尖模型，风控仅标记不拦截">⚡ 速刷</span>' : '';
+      const dotTag = a.dot_enabled ? '<span class="pill pill-dot pill-xs" title="已手动授权接入 ChatGPT Dot">🟣 Dot</span>' : '';
       const isSelected = state.selectedAccounts.has(a.cpa_name);
       return `
         <tr${abnormalCls}>
@@ -1080,7 +1083,7 @@ function renderAccounts() {
           <td>
             <div class="cell-main">
               <span class="cell-email" data-act="drawer" data-name="${escapeHtml(a.cpa_name)}" title="点击查看详情：${escapeHtml(displayName)}">${escapeHtml(displayName)}</span>
-              ${fastDrainTag}${workingPill}${lanePill}${wsPill}${vaultPill}${siwcPill}
+              ${fastDrainTag}${dotTag}${workingPill}${lanePill}${wsPill}${vaultPill}${siwcPill}
             </div>
             <div class="cell-sub" title="${escapeHtml(subText)}">${escapeHtml(subText)}</div>
           </td>
@@ -1175,6 +1178,7 @@ function openRowMenu(anchorBtn, cpaName) {
     <button type="button" class="action-menu-item" data-mact="bind">${acct.proxy_drift ? '同步 / 改绑代理' : '绑定代理'}</button>
     <button type="button" class="action-menu-item" data-mact="routing">调权 / 锁定</button>
     <button type="button" class="action-menu-item" data-mact="${acct.fast_drain ? 'fast_drain_off' : 'fast_drain_on'}">${acct.fast_drain ? '退出速刷模式' : '⚡ 开启速刷模式（仅标记不风控）'}</button>
+    <button type="button" class="action-menu-item" data-mact="${acct.dot_enabled ? 'dot_off' : 'dot_on'}">${acct.dot_enabled ? '关闭 ChatGPT Dot 授权' : '🟣 开启 ChatGPT Dot 授权'}</button>
     <button type="button" class="action-menu-item" data-mact="edit_vault">编辑凭据 (密码/2FA)</button>
     <button type="button" class="action-menu-item" data-mact="clear_affinity">清粘性会话</button>
     ${acct.cpa_websockets !== true && !acct.missing_in_cpa ? `<button type="button" class="action-menu-item" data-mact="enable_ws">开启 WebSockets</button>` : ''}
@@ -1415,6 +1419,7 @@ function renderAccountDrawer() {
             <button type="button" class="btn btn-secondary btn-sm" id="drClearAffinityBtn">清粘性会话</button>
             <button type="button" class="btn btn-secondary btn-sm" id="drCooldownBtn">${acct.in_cooldown ? '解除静置隔离' : '静置 48h 隔离'}</button>
             <button type="button" class="btn ${acct.fast_drain ? 'btn-primary' : 'btn-secondary'} btn-sm" id="drFastDrainBtn">${acct.fast_drain ? '退出速刷模式' : '⚡ 开启速刷模式'}</button>
+            <button type="button" class="btn ${acct.dot_enabled ? 'btn-primary' : 'btn-secondary'} btn-sm" id="drDotBtn">${acct.dot_enabled ? '关闭 Dot 授权' : '🟣 开启 Dot 授权'}</button>
             <button type="button" class="btn btn-ghost btn-sm" id="drReset529Btn">重置 529</button>
           `}
         </div>
@@ -1450,6 +1455,7 @@ function renderAccountDrawer() {
     body.querySelector('#drClearAffinityBtn')?.addEventListener('click', () => handleAccountAction('clear_affinity', acct.cpa_name, acct.account_key));
     body.querySelector('#drCooldownBtn')?.addEventListener('click', () => handleAccountAction(acct.in_cooldown ? 'cooldown_release' : 'cooldown_48h', acct.cpa_name, acct.account_key));
     body.querySelector('#drFastDrainBtn')?.addEventListener('click', () => handleAccountAction(acct.fast_drain ? 'fast_drain_off' : 'fast_drain_on', acct.cpa_name, acct.account_key));
+    body.querySelector('#drDotBtn')?.addEventListener('click', () => handleAccountAction(acct.dot_enabled ? 'dot_off' : 'dot_on', acct.cpa_name, acct.account_key));
     body.querySelector('#drReset529Btn')?.addEventListener('click', async () => {
       try {
         const snap = await api('/api/protection/reset-529', { method: 'POST', body: { cpa_name: acct.cpa_name } });
@@ -1710,6 +1716,20 @@ async function handleAccountAction(act, cpaName, accountKey) {
       const res = await api('/api/accounts/enable-websockets', { method: 'POST', body: { cpa_names: [cpaName] } });
       showToast(res.updated ? `已为 ${cpaName} 开启 WebSockets` : `${cpaName} 已开启 WebSockets`);
       await loadAccounts();
+    } catch (err) {
+      showToast(err.message, true);
+    }
+  } else if (act === 'dot_on' || act === 'dot_off') {
+    const enabled = act === 'dot_on';
+    try {
+      const res = await api(`/api/accounts/${encodeURIComponent(cpaName)}/dot`, {
+        method: 'POST',
+        body: { enabled, activate_now: false },
+      });
+      state.protection = res.protection;
+      protectionCtrl?.updateFromExternalSnapshot(res.protection);
+      showToast(enabled ? `已为 ${cpaName} 开启 ChatGPT Dot 授权` : `已取消 ${cpaName} 的 ChatGPT Dot 授权`);
+      await loadAccounts({ refreshProtection: false });
     } catch (err) {
       showToast(err.message, true);
     }
@@ -3662,10 +3682,11 @@ async function pollJobUntilDone(jobId) {
 
 // ---- Environment & Settings ----
 async function loadHealthAndSettings() {
-  const [health, settings, siwcIdInfo] = await Promise.all([
+  const [health, settings, siwcIdInfo, dotInfo] = await Promise.all([
     api('/api/health'),
     api('/api/settings'),
     api('/api/settings/cpa-siwc-identifier').catch(() => null),
+    api('/api/dot-bridge/status').catch(() => null),
   ]);
   state.settings = settings;
 
@@ -3713,6 +3734,67 @@ async function loadHealthAndSettings() {
   if ($('cfgPrewarmWorker')) $('cfgPrewarmWorker').checked = settings.prewarm_browser_worker !== false;
   if ($('cfgAutoPrune')) $('cfgAutoPrune').checked = Boolean(settings.auto_prune_missing_accounts);
   renderSiwcIdentifierCard(siwcIdInfo);
+  renderDotBridgeCard(dotInfo);
+}
+
+function renderDotBridgeCard(info) {
+  const badge = $('dotStatusBadge');
+  const toggle = $('dotEnabledToggle');
+  const urlInp = $('dotBridgeUrl');
+  const prefixInp = $('dotModelPrefix');
+  const failCb = $('dotAutoFailover');
+  const sel = $('dotActiveAccountSelect');
+  const liveEl = $('dotLiveInfo');
+  if (!badge || !toggle) return;
+  if (!info) {
+    badge.textContent = '不可用';
+    badge.className = 'pill pill-muted pill-xs';
+    return;
+  }
+  const cfg = info.config || {};
+  const live = info.live || {};
+  const authorized = info.enabled_accounts || [];
+  toggle.checked = Boolean(cfg.enabled);
+  if (urlInp) urlInp.value = cfg.bridge_url || 'http://127.0.0.1:14326';
+  if (prefixInp) prefixInp.value = cfg.model_prefix ?? 'dot/';
+  if (failCb) failCb.checked = cfg.auto_failover !== false;
+
+  if (!cfg.enabled) {
+    badge.textContent = '已关闭（默认）';
+    badge.className = 'pill pill-muted pill-xs';
+  } else if (!live.reachable) {
+    badge.textContent = '桥接未启动';
+    badge.className = 'pill pill-danger pill-xs';
+  } else if (live.connected) {
+    badge.textContent = '已连接运行中';
+    badge.className = 'pill pill-ok pill-xs';
+  } else {
+    badge.textContent = '待同步授权账号';
+    badge.className = 'pill pill-warn pill-xs';
+  }
+
+  if (sel) {
+    const curVal = cfg.active_cpa_name || '';
+    const opts = ['<option value="">（自动选择已授权最佳账号）</option>']
+      .concat(authorized.map((n) => `<option value="${escapeHtml(n)}" ${n === curVal ? 'selected' : ''}>${escapeHtml(n)}</option>`));
+    sel.innerHTML = opts.join('');
+  }
+
+  if (liveEl) {
+    const models = live.models || [];
+    const up = live.upstream || {};
+    const parts = [];
+    parts.push(`已授权账号：<strong>${authorized.length}</strong> 个${cfg.active_cpa_name ? ` · 当前绑定：<code>${escapeHtml(cfg.active_cpa_name)}</code>` : ''}`);
+    if (live.reachable) {
+      parts.push(`上游：${up.connected ? `已连接（${escapeHtml(up.email || up.plan || 'ok')}）` : '未登录'}${live.api_key_masked ? ` · 密钥 <code>${escapeHtml(live.api_key_masked)}</code>` : ''}`);
+      if (models.length) {
+        parts.push(`可用模型：${models.map((m) => `<span class="pill pill-dot pill-xs" style="margin-right:4px;">${escapeHtml(m)}</span>`).join('')}`);
+      }
+    } else if (live.error) {
+      parts.push(`提示：${escapeHtml(live.error)}（可在 Ubuntu 运行 <code>./scripts/install-dot-bridge.sh</code> 启动）`);
+    }
+    liveEl.innerHTML = parts.join('<br>');
+  }
 }
 
 function renderSiwcIdentifierCard(info) {
@@ -4062,7 +4144,16 @@ function bindEvents() {
       const bact = btn.dataset.bact;
       btn.disabled = true;
       try {
-        if (bact === 'fast_drain_on' || bact === 'fast_drain_off') {
+        if (bact === 'dot_on' || bact === 'dot_off') {
+          const enabled = bact === 'dot_on';
+          const res = await api('/api/accounts/dot-batch', {
+            method: 'POST',
+            body: { cpa_names: names, enabled },
+          });
+          state.protection = res.protection;
+          protectionCtrl?.updateFromExternalSnapshot(res.protection);
+          showToast(enabled ? `已为 ${names.length} 个账号开启 ChatGPT Dot 授权` : `已取消 ${names.length} 个账号的 Dot 授权`);
+        } else if (bact === 'fast_drain_on' || bact === 'fast_drain_off') {
           const enabled = bact === 'fast_drain_on';
           const res = await api('/api/accounts/fast-drain-batch', {
             method: 'POST',
@@ -4520,6 +4611,65 @@ function bindEvents() {
   });
 
   $('refreshHealthBtn').addEventListener('click', () => loadHealthAndSettings().then(() => showToast('环境状态已刷新')));
+  const saveDotConfig = async (overrides = {}) => {
+    try {
+      const info = await api('/api/dot-bridge/config', {
+        method: 'PUT',
+        body: {
+          enabled: $('dotEnabledToggle')?.checked,
+          bridge_url: $('dotBridgeUrl')?.value.trim() || 'http://127.0.0.1:14326',
+          model_prefix: $('dotModelPrefix')?.value.trim() ?? 'dot/',
+          auto_failover: Boolean($('dotAutoFailover')?.checked),
+          ...overrides,
+        },
+      });
+      renderDotBridgeCard(info);
+      showToast(info.config?.enabled ? '已保存并启用 ChatGPT Dot 桥接' : '已保存 ChatGPT Dot 配置（当前关闭）');
+    } catch (err) {
+      showToast(`保存 Dot 配置失败：${err.message}`, true);
+    }
+  };
+  $('dotEnabledToggle')?.addEventListener('change', () => saveDotConfig());
+  $('saveDotConfigBtn')?.addEventListener('click', () => saveDotConfig());
+  $('dotSyncNowBtn')?.addEventListener('click', async () => {
+    const selName = $('dotActiveAccountSelect')?.value || '';
+    try {
+      const info = await api('/api/dot-bridge/sync', {
+        method: 'POST',
+        body: selName ? { cpa_name: selName } : {},
+      });
+      renderDotBridgeCard(info);
+      showToast(`已同步账号 ${info.config?.active_cpa_name || ''} 到 ChatGPT Dot`);
+    } catch (err) {
+      showToast(`同步失败：${err.message}`, true);
+    }
+  });
+  $('dotRefreshModelsBtn')?.addEventListener('click', async () => {
+    try {
+      const info = await api('/api/dot-bridge/refresh-models', { method: 'POST' });
+      renderDotBridgeCard(info);
+      showToast(`已刷新 Dot 模型（${(info.live?.models || []).length} 个）`);
+    } catch (err) {
+      showToast(`刷新失败：${err.message}`, true);
+    }
+  });
+  $('dotApplyCpaBtn')?.addEventListener('click', async () => {
+    try {
+      const res = await api('/api/dot-bridge/apply-cpa', { method: 'POST', body: { remove: false } });
+      showToast(`已写入 CPA config.yaml（备份 ${res.backup_path || ''}），请重启 cliproxyapi.service`);
+    } catch (err) {
+      showToast(`挂载失败：${err.message}`, true);
+    }
+  });
+  $('dotRemoveCpaBtn')?.addEventListener('click', async () => {
+    if (!confirm('确认从 CPA config.yaml 移除 chatgpt-dot 渠道？')) return;
+    try {
+      await api('/api/dot-bridge/apply-cpa', { method: 'POST', body: { remove: true } });
+      showToast('已从 CPA config.yaml 移除 chatgpt-dot，请重启 cliproxyapi.service');
+    } catch (err) {
+      showToast(`移除失败：${err.message}`, true);
+    }
+  });
   $('siwcIdPresetRow')?.querySelectorAll('button[data-siwc-preset]').forEach((btn) => {
     btn.addEventListener('click', () => {
       const inp = $('cfgSiwcIdInput');

@@ -21,6 +21,7 @@ from .cpa_config_editor import (
     read_local_cpa_routing,
     resolve_cpa_config_path,
 )
+from .dot_bridge import DotBridgeClient, DotBridgeError, mask_api_key, pick_best_dot_account
 from .identity import generate_pinned_identity, is_firefox_fingerprint, summarize_identity
 from .model_routing import evaluate_pool_routing
 from .native_eval import NativeEvalService
@@ -92,6 +93,7 @@ class SessionManager:
         native_eval: NativeEvalService | None = None,
         enable_prewarm: bool | None = None,
         auto_probe_enabled: bool = True,
+        dot_bridge_transport: Any = None,
     ) -> None:
         self.store = store
         self._cpa_client_factory = cpa_client_factory or (
@@ -119,6 +121,7 @@ class SessionManager:
         self._usage_cache: tuple[float, dict[str, Any] | None] | None = None
         self._usage_inflight: asyncio.Task[dict[str, Any] | None] | None = None
         self._live_activity_state: dict[str, dict[str, Any]] = {}
+        self._dot_bridge_transport = dot_bridge_transport
         self.native_eval = native_eval or NativeEvalService(store, self.get_cpa_client)
         self.protection = protection or ProtectionEngine(
             store,
@@ -471,6 +474,125 @@ class SessionManager:
             "deleted_cpa_names": deleted_names,
         }
 
+    def _get_dot_bridge_client(self, bridge_url: str | None = None) -> DotBridgeClient:
+        url = bridge_url or self.protection.get_dot_bridge_config().bridge_url
+        return DotBridgeClient(url, transport=self._dot_bridge_transport)
+
+    async def get_dot_bridge_status(self) -> dict[str, Any]:
+        p_st = self.store.get_protection_state()
+        cfg = p_st.dot_bridge
+        enabled_accounts = sorted(
+            name for name, rec in p_st.accounts.items() if rec.dot_enabled
+        )
+        live: dict[str, Any] = {
+            "reachable": False,
+            "connected": False,
+            "upstream": None,
+            "models": [],
+            "rate_limits": None,
+            "has_api_key": False,
+            "api_key_masked": "",
+            "error": None,
+        }
+        client = self._get_dot_bridge_client(cfg.bridge_url)
+        try:
+            st = await client.get_state()
+            up = st.get("upstream") or {}
+            key = st.get("api_key") or ""
+            live.update(
+                {
+                    "reachable": True,
+                    "connected": bool(up.get("connected")),
+                    "upstream": {
+                        "connected": bool(up.get("connected")),
+                        "email": up.get("email"),
+                        "plan": up.get("plan"),
+                        "verified": up.get("verified"),
+                        "error": up.get("error"),
+                    },
+                    "models": st.get("models") or [],
+                    "rate_limits": st.get("rate_limits"),
+                    "has_api_key": bool(key),
+                    "api_key_masked": mask_api_key(key),
+                }
+            )
+        except DotBridgeError as exc:
+            live["error"] = str(exc)
+        return {
+            "config": cfg.model_dump(mode="json"),
+            "enabled_accounts": enabled_accounts,
+            "live": live,
+        }
+
+    async def sync_dot_bridge_account(self, cpa_name: str | None = None) -> dict[str, Any]:
+        """Push an explicitly dot_enabled account's in-memory OAuth token to chatgpt-dot-bridge."""
+        st = self.store.get_protection_state()
+        cfg = st.dot_bridge
+        cpa = self.get_cpa_client()
+        creds = await self.get_cached_codex_credentials(include_proxy_url=False)
+        target_name = (cpa_name or "").strip() or None
+        if target_name is not None:
+            rec = st.accounts.get(target_name)
+            if rec is None or not rec.dot_enabled:
+                raise SessionError(
+                    f"账号 {target_name} 尚未手动开启 ChatGPT Dot 授权",
+                    status_code=400,
+                    code="dot_not_enabled",
+                )
+        else:
+            target_name = pick_best_dot_account(
+                creds,
+                st.accounts,
+                st.policy,
+                time.time(),
+                preferred_name=cfg.active_cpa_name,
+            )
+            if not target_name:
+                raise SessionError(
+                    "当前没有可用且已手动开启 ChatGPT Dot 授权的账号",
+                    status_code=400,
+                    code="dot_no_eligible_account",
+                )
+
+        raw = await cpa.download_credential_raw(target_name)
+        access_tok = str(raw.get("access_token") or "").strip()
+        if not access_tok:
+            raise SessionError(f"账号 {target_name} 缺少 access_token", status_code=400, code="dot_missing_token")
+        refresh_tok = str(raw.get("refresh_token") or "").strip()
+        account_id = str(raw.get("account_id") or "").strip()
+
+        client = self._get_dot_bridge_client(cfg.bridge_url)
+        try:
+            await client.set_manual_credential(
+                access_token=access_tok,
+                refresh_token=refresh_tok,
+                account_id=account_id,
+            )
+        except DotBridgeError as exc:
+            st.dot_bridge = st.dot_bridge.model_copy(update={"last_error": str(exc)})
+            await self.store.save_protection_state(st)
+            raise SessionError(str(exc), status_code=502, code="dot_bridge_error") from exc
+
+        st.dot_bridge = st.dot_bridge.model_copy(
+            update={
+                "active_cpa_name": target_name,
+                "last_synced_at": utc_now_iso(),
+                "last_error": None,
+            }
+        )
+        await self.store.save_protection_state(st)
+        return await self.get_dot_bridge_status()
+
+    async def disconnect_dot_bridge(self) -> None:
+        st = self.store.get_protection_state()
+        client = self._get_dot_bridge_client(st.dot_bridge.bridge_url)
+        try:
+            await client.set_manual_credential(access_token="")
+        except Exception:
+            pass
+        st.dot_bridge = st.dot_bridge.model_copy(update={"active_cpa_name": None})
+        await self.store.save_protection_state(st)
+
     async def list_merged_accounts(self) -> dict[str, Any]:
         """Merge live CPA Codex credentials with local CPA Cockpit bindings."""
         cfg = self.store.get_config()
@@ -613,6 +735,7 @@ class SessionManager:
                     "last_529_at": vm.get("last_529_at"),
                     "routing_locked": vm.get("routing_locked", False),
                     "fast_drain": bool(vm.get("fast_drain", False)),
+                    "dot_enabled": bool(vm.get("dot_enabled", False)),
                     "audio_status": vm.get("audio_status"),
                     "audio_http_status": vm.get("audio_http_status"),
                     "audio_message": vm.get("audio_message"),
@@ -691,6 +814,7 @@ class SessionManager:
                     "last_529_at": prec.last_529_at if prec else None,
                     "routing_locked": rec.cpa_name in set(p_state.policy.routing.locked_accounts),
                     "fast_drain": bool(prec.fast_drain) if prec else False,
+                    "dot_enabled": bool(prec.dot_enabled) if prec else False,
                     "audio_status": prec.audio_status if prec else None,
                     "audio_http_status": prec.audio_http_status if prec else None,
                     "audio_message": prec.audio_message if prec else None,
@@ -776,6 +900,7 @@ class SessionManager:
                     "last_529_at": None,
                     "routing_locked": False,
                     "fast_drain": False,
+                    "dot_enabled": False,
                     "audio_status": None,
                     "audio_http_status": None,
                     "audio_message": None,
@@ -872,6 +997,7 @@ class SessionManager:
                 "in_cooldown": sum(1 for a in merged if a.get("in_cooldown")),
                 "quota_throttled": sum(1 for a in merged if a.get("quota_throttled")),
                 "fast_drain": sum(1 for a in merged if a.get("fast_drain")),
+                "dot_enabled": sum(1 for a in merged if a.get("dot_enabled")),
                 "working": live_work_summary["working_accounts"],
                 "auto_pruned": auto_pruned_count,
             },

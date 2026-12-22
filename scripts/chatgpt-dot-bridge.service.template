@@ -1,0 +1,15 @@
+[Unit]
+Description=ChatGPT Dot Bridge (DaBinBinah/chatgpt-dot-bridge)
+After=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=__DOT_DIR__
+Environment=PORT=14326
+Environment=HOST=127.0.0.1
+ExecStart=__NODE_BIN__ __DOT_DIR__/server.mjs
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=default.target

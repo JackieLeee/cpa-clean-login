@@ -27,6 +27,8 @@ from .model_routing import evaluate_pool_routing, simulate_policy_diff
 from .models import (
     AccountRoutingUpdateRequest,
     CooldownConfig,
+    DotBridgeConfig,
+    DotBridgeConfigUpdate,
     HealthProbeConfig,
     ModelRoutingConfig,
     NotificationConfig,
@@ -1263,6 +1265,7 @@ class ProtectionEngine:
                 "last_529_at": rec.last_529_at if rec else None,
                 "routing_locked": name in locked_set,
                 "fast_drain": bool(rec.fast_drain) if rec else False,
+                "dot_enabled": bool(rec.dot_enabled) if rec else False,
                 "in_cooldown": dec.in_cooldown,
                 "cooldown_until": rec.cooldown_until if (rec and dec.in_cooldown) else None,
                 "cooldown_reason": rec.cooldown_reason if (rec and dec.in_cooldown) else None,
@@ -1560,6 +1563,46 @@ class ProtectionEngine:
                 weight=req.weight,
             ),
         )
+        await self.store.save_protection_state(st)
+        return self.get_snapshot(state=st)
+
+    def get_dot_bridge_config(self) -> DotBridgeConfig:
+        return self.store.get_protection_state().dot_bridge.model_copy()
+
+    async def update_dot_bridge_config(self, patch: DotBridgeConfigUpdate) -> DotBridgeConfig:
+        st = self.store.get_protection_state()
+        updates = patch.model_dump(exclude_none=True)
+        if "bridge_url" in updates and isinstance(updates["bridge_url"], str):
+            updates["bridge_url"] = updates["bridge_url"].strip().rstrip("/") or "http://127.0.0.1:14326"
+        if "model_prefix" in updates and isinstance(updates["model_prefix"], str):
+            updates["model_prefix"] = updates["model_prefix"].strip()
+        if updates:
+            st.dot_bridge = st.dot_bridge.model_copy(update=updates)
+            await self.store.save_protection_state(st)
+        return st.dot_bridge.model_copy()
+
+    async def set_account_dot_enabled(self, cpa_names: list[str], enabled: bool) -> dict[str, Any]:
+        """Manually enable or disable ChatGPT Dot opt-in for specific accounts."""
+        clean = list(dict.fromkeys(str(n).strip() for n in cpa_names if str(n).strip()))
+        if not clean:
+            return self.get_snapshot()
+        st = self.store.get_protection_state()
+        for name in clean:
+            rec = self._ensure_record(st, name)
+            rec.dot_enabled = bool(enabled)
+            self._append_event(
+                st,
+                ProtectionEvent(
+                    cpa_name=name,
+                    category="routing",
+                    kind="dot_enabled" if enabled else "dot_disabled",
+                    message=(
+                        "已手动授权该账号接入 ChatGPT Dot"
+                        if enabled
+                        else "已取消该账号的 ChatGPT Dot 授权"
+                    ),
+                ),
+            )
         await self.store.save_protection_state(st)
         return self.get_snapshot(state=st)
 
