@@ -117,7 +117,7 @@ def create_app(
             path = request.url.path
             if path.startswith("/vendor/novnc/") or path == "/favicon.svg":
                 response.headers.setdefault("Cache-Control", "public, max-age=86400")
-            elif path in ("/", "/app.js", "/protection.js", "/styles.css"):
+            elif path in ("/", "/app.js", "/protection.js", "/flowchart.js", "/styles.css"):
                 response.headers.setdefault("Cache-Control", "no-cache")
         return response
 

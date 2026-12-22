@@ -744,51 +744,8 @@ function renderCandyEval() {
             </div>
           </td>
         </tr>`;
-  };
-
-  const useGrouped = state.accountView === 'grouped'
-    && state.accountFilter === 'all'
-    && !(state.accountSearch || '').trim();
-
-  if (useGrouped) {
-    const buckets = new Map(ACCOUNT_GROUP_DEFS.map((g) => [g.id, []]));
-    for (const a of rows) {
-      const gid = classifyAccountGroup(a);
-      buckets.get(gid).push(a);
-    }
-    const htmlParts = [];
-    for (const g of ACCOUNT_GROUP_DEFS) {
-      const items = buckets.get(g.id) || [];
-      if (!items.length) continue;
-      const collapsed = state.collapsedAccountGroups.has(g.id);
-      htmlParts.push(`
-        <tr class="acct-group-row grp-${g.id}" data-group-toggle="${g.id}">
-          <td colspan="8">
-            <div class="acct-group-head">
-              <span class="acct-group-dot"></span>
-              <span class="acct-group-title">${escapeHtml(g.title)}</span>
-              <span class="pill pill-muted pill-xs">${items.length}</span>
-              <span class="acct-group-sub">${escapeHtml(g.sub)}</span>
-              <span class="acct-group-caret">${collapsed ? '▸ 展开' : '▾ 收起'}</span>
-            </div>
-          </td>
-        </tr>`);
-      if (!collapsed) {
-        htmlParts.push(items.map(renderSingleRow).join(''));
-      }
-    }
-    tbody.innerHTML = htmlParts.join('');
-    tbody.querySelectorAll('[data-group-toggle]').forEach((tr) => {
-      tr.addEventListener('click', () => {
-        const gid = tr.dataset.groupToggle;
-        if (state.collapsedAccountGroups.has(gid)) state.collapsedAccountGroups.delete(gid);
-        else state.collapsedAccountGroups.add(gid);
-        renderAccounts();
-      });
-    });
-  } else {
-    tbody.innerHTML = rows.map(renderSingleRow).join('');
-  }
+    })
+    .join('');
 
   tbody.querySelectorAll('.eval-row-cb').forEach((cb) => {
     cb.addEventListener('change', () => {
@@ -2338,51 +2295,8 @@ function renderProxies() {
             </div>
           </td>
         </tr>`;
-  };
-
-  const useGrouped = state.accountView === 'grouped'
-    && state.accountFilter === 'all'
-    && !(state.accountSearch || '').trim();
-
-  if (useGrouped) {
-    const buckets = new Map(ACCOUNT_GROUP_DEFS.map((g) => [g.id, []]));
-    for (const a of rows) {
-      const gid = classifyAccountGroup(a);
-      buckets.get(gid).push(a);
-    }
-    const htmlParts = [];
-    for (const g of ACCOUNT_GROUP_DEFS) {
-      const items = buckets.get(g.id) || [];
-      if (!items.length) continue;
-      const collapsed = state.collapsedAccountGroups.has(g.id);
-      htmlParts.push(`
-        <tr class="acct-group-row grp-${g.id}" data-group-toggle="${g.id}">
-          <td colspan="8">
-            <div class="acct-group-head">
-              <span class="acct-group-dot"></span>
-              <span class="acct-group-title">${escapeHtml(g.title)}</span>
-              <span class="pill pill-muted pill-xs">${items.length}</span>
-              <span class="acct-group-sub">${escapeHtml(g.sub)}</span>
-              <span class="acct-group-caret">${collapsed ? '▸ 展开' : '▾ 收起'}</span>
-            </div>
-          </td>
-        </tr>`);
-      if (!collapsed) {
-        htmlParts.push(items.map(renderSingleRow).join(''));
-      }
-    }
-    tbody.innerHTML = htmlParts.join('');
-    tbody.querySelectorAll('[data-group-toggle]').forEach((tr) => {
-      tr.addEventListener('click', () => {
-        const gid = tr.dataset.groupToggle;
-        if (state.collapsedAccountGroups.has(gid)) state.collapsedAccountGroups.delete(gid);
-        else state.collapsedAccountGroups.add(gid);
-        renderAccounts();
-      });
-    });
-  } else {
-    tbody.innerHTML = rows.map(renderSingleRow).join('');
-  }
+    })
+    .join('');
 }
 
 function openProxyCleanlinessModal(proxy) {
