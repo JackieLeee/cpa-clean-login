@@ -924,11 +924,32 @@ export function createProtectionController(ctx) {
       setDirty(true);
     });
     $('protTestNotifBtn')?.addEventListener('click', async () => {
+      const btn = $('protTestNotifBtn');
+      const oldText = btn.textContent;
+      btn.disabled = true;
+      btn.innerHTML = '<span class="spinner-sm"></span> 发送中…';
       try {
-        const res = await api('/api/protection/test-notification', { method: 'POST', body: {} });
-        showToast(res.ok ? `通知测试成功（${(res.sent || []).join(', ')}）` : `通知失败：${(res.errors || []).join('; ')}`, !res.ok);
+        const body = {
+          ntfy_server: $('ppNtfyServer')?.value.trim() || 'https://ntfy.sh',
+          ntfy_topic: $('ppNtfyTopic')?.value.trim() ?? '',
+          ntfy_username: $('ppNtfyUser')?.value.trim() ?? '',
+        };
+        const pass = $('ppNtfyPass')?.value || '';
+        if (pass) body.ntfy_password = pass;
+        const bark = $('ppBarkUrl')?.value.trim() || '';
+        if (bark) body.bark_url = bark;
+        const res = await api('/api/protection/test-notification', { method: 'POST', body });
+        if (res.ok) {
+          const suffix = dirty ? '（请记得点击下方「保存策略」）' : '';
+          showToast(`通知测试成功（${(res.sent || []).join(', ')}）${suffix}`);
+        } else {
+          showToast(`通知失败：${(res.errors || []).join('; ')}`, true);
+        }
       } catch (err) {
         showToast(err.message, true);
+      } finally {
+        btn.disabled = false;
+        btn.textContent = oldText;
       }
     });
 

@@ -644,6 +644,11 @@ class NotificationConfigUpdate(BaseModel):
 class NotificationTestRequest(BaseModel):
     title: str = "CPA Cockpit 测试通知"
     message: str = "如果你收到这条消息，说明 ntfy / Bark 通知配置正常。"
+    ntfy_server: str | None = None
+    ntfy_topic: str | None = None
+    ntfy_username: str | None = None
+    ntfy_password: str | None = None
+    bark_url: str | None = None
 
 
 class RoutingPolicyConfig(BaseModel):

@@ -313,3 +313,47 @@ def test_cpa_config_editor_preserves_comments_creates_backup_and_validates(tmp_p
         apply_cpa_routing_hardening(str(bad))
     with pytest.raises(FileNotFoundError):
         apply_cpa_routing_hardening(str(tmp_path / "missing.yaml"))
+
+
+def test_notification_test_uses_unsaved_overrides_without_persisting(tmp_store: StateStore) -> None:
+    import asyncio
+    import httpx
+    from cpa_cockpit.models import NotificationTestRequest
+    from cpa_cockpit.protection_engine import ProtectionEngine
+
+    sent_urls: list[str] = []
+    sent_auth: list[str | None] = []
+
+    def notify_handler(request: httpx.Request) -> httpx.Response:
+        sent_urls.append(str(request.url))
+        sent_auth.append(request.headers.get("Authorization"))
+        return httpx.Response(200, json={"id": "ok"})
+
+    engine = ProtectionEngine(
+        tmp_store,
+        lambda: None,  # type: ignore[arg-type, return-value]
+        notify_transport=httpx.MockTransport(notify_handler),
+    )
+
+    # Saved notification config is empty
+    assert tmp_store.get_protection_state().policy.notifications.ntfy_topic == ""
+
+    res = asyncio.run(
+        engine.test_notification(
+            "Test Title",
+            "Test Body",
+            overrides=NotificationTestRequest(
+                ntfy_server="https://ntfy.sh",
+                ntfy_topic="cpa_risk_control",
+                ntfy_password="tk_secret_value",
+            ),
+        )
+    )
+    assert res["ok"] is True
+    assert "ntfy" in res["sent"]
+    assert any("cpa_risk_control" in u for u in sent_urls)
+    assert sent_auth[0] and sent_auth[0].startswith("Basic ")
+
+    # Unsaved override must not overwrite stored policy
+    assert tmp_store.get_protection_state().policy.notifications.ntfy_topic == ""
+

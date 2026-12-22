@@ -481,7 +481,7 @@ def create_app(
     @app.post("/api/protection/test-notification", dependencies=[Depends(require_admin)])
     async def api_protection_test_notification(body: NotificationTestRequest | None = None) -> dict[str, Any]:
         req = body or NotificationTestRequest()
-        return await manager.protection.test_notification(req.title, req.message)
+        return await manager.protection.test_notification(req.title, req.message, overrides=req)
 
     @app.get("/api/protection/safety-audit", dependencies=[Depends(require_admin)])
     async def api_protection_safety_audit() -> dict[str, Any]:

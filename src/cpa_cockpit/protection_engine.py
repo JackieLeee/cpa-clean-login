@@ -27,6 +27,7 @@ from .models import (
     CooldownConfig,
     HealthProbeConfig,
     NotificationConfig,
+    NotificationTestRequest,
     Overload529Config,
     PriorityTier,
     ProtectionAccountRecord,
@@ -1581,9 +1582,26 @@ class ProtectionEngine:
         self._manual_health_task = asyncio.create_task(_runner(), name="protection-health-manual")
         return True
 
-    async def test_notification(self, title: str, message: str) -> dict[str, Any]:
+    async def test_notification(
+        self,
+        title: str,
+        message: str,
+        *,
+        overrides: NotificationTestRequest | None = None,
+    ) -> dict[str, Any]:
         st = self.store.get_protection_state()
-        cfg: NotificationConfig = st.policy.notifications
+        cfg: NotificationConfig = st.policy.notifications.model_copy()
+        if overrides is not None:
+            if overrides.ntfy_server is not None:
+                cfg.ntfy_server = overrides.ntfy_server.strip() or "https://ntfy.sh"
+            if overrides.ntfy_topic is not None:
+                cfg.ntfy_topic = overrides.ntfy_topic.strip()
+            if overrides.ntfy_username is not None:
+                cfg.ntfy_username = overrides.ntfy_username.strip()
+            if overrides.ntfy_password:
+                cfg.ntfy_password = overrides.ntfy_password
+            if overrides.bark_url and overrides.bark_url.strip():
+                cfg.bark_url = overrides.bark_url.strip()
         if not is_notification_configured(cfg):
             return {"ok": False, "sent": [], "errors": ["未配置 ntfy_topic 或 bark_url"]}
         res = await send_notifications(cfg, title, message, transport=self._notify_transport)
