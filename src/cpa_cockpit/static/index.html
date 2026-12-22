@@ -838,6 +838,7 @@
               <span>默认模拟系统指纹</span>
               <select id="cfgDefaultOs">
                 <option value="macos">macOS（推荐）</option>
+                <option value="linux">Linux（宿主机原生，过盾最稳）</option>
                 <option value="windows">Windows</option>
               </select>
             </label>
@@ -913,6 +914,27 @@
             <button type="submit" class="btn btn-primary">保存设置</button>
           </div>
         </form>
+
+        <div class="settings-card" style="margin-top:16px;">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;">
+            <h3 style="margin:0;">SIWC 客户端标识名称</h3>
+            <span id="cfgSiwcIdBadge" class="pill pill-muted pill-xs">未检测</span>
+          </div>
+          <p class="muted" style="font-size:12px;margin:6px 0 12px;">
+            对应 CPA <code>config.yaml</code> 中的 <code>signin-with-chatgpt-identifier</code>（用于 SIWC 授权时的 <code>agent_name_hint</code> 与 <code>User-Agent</code> 前缀）。默认 <code>CLIProxyAPI</code> 特征明显，建议改为常见桌面客户端名称；写入前自动备份，重启 <code>cliproxyapi.service</code> 后生效。
+          </p>
+          <div class="inline-pair" style="flex-wrap:wrap;gap:8px;align-items:center;">
+            <input id="cfgSiwcIdInput" type="text" maxlength="64" placeholder="Codex Desktop" style="flex:1;min-width:220px;">
+            <button type="button" class="btn btn-primary btn-sm" id="saveSiwcIdBtn">写入 CPA config.yaml</button>
+          </div>
+          <div class="btn-row" id="siwcIdPresetRow" style="margin-top:8px;gap:6px;flex-wrap:wrap;">
+            <span class="muted" style="font-size:11.5px;">快捷预设：</span>
+            <button type="button" class="btn btn-secondary btn-sm" data-siwc-preset="Codex Desktop">Codex Desktop（推荐）</button>
+            <button type="button" class="btn btn-secondary btn-sm" data-siwc-preset="OpenAI Codex">OpenAI Codex</button>
+            <button type="button" class="btn btn-secondary btn-sm" data-siwc-preset="Codex CLI">Codex CLI</button>
+          </div>
+          <div id="cfgSiwcIdHint" class="muted" style="font-size:11.5px;margin-top:8px;"></div>
+        </div>
       </section>
     </main>
   </div>

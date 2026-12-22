@@ -15,6 +15,13 @@ from fastapi.staticfiles import StaticFiles
 
 from .config import merge_settings_update, to_public_settings
 from .cpa_client import CPAClientError
+from .cpa_config_editor import (
+    DEFAULT_SAFE_SIWC_IDENTIFIER,
+    SIWC_IDENTIFIER_PRESETS,
+    apply_cpa_siwc_identifier,
+    read_local_cpa_siwc_identifier,
+    resolve_cpa_config_path,
+)
 from .credentials_vault import (
     fetch_email_verification_code,
     parse_credential_batch,
@@ -183,6 +190,41 @@ def create_app(
         res = await manager.get_cpa_client().ping()
         creds = await manager.get_cpa_client().list_codex_credentials(include_proxy_url=False)
         return {"ok": True, "server_id": res.get("server_id"), "codex_count": len(creds)}
+
+    @app.get("/api/settings/cpa-siwc-identifier", dependencies=[Depends(require_admin)])
+    async def get_cpa_siwc_identifier() -> dict[str, Any]:
+        path_info = resolve_cpa_config_path(state_store.get_config().cpa_config_path)
+        current: dict[str, Any] = {
+            "available": False,
+            "identifier": None,
+            "effective": "CLIProxyAPI",
+            "is_default_cpa": True,
+        }
+        if path_info["exists"] and path_info["resolved_path"]:
+            current = read_local_cpa_siwc_identifier(Path(path_info["resolved_path"]))
+        return {
+            **path_info,
+            **current,
+            "recommended_default": DEFAULT_SAFE_SIWC_IDENTIFIER,
+            "presets": list(SIWC_IDENTIFIER_PRESETS),
+        }
+
+    @app.put("/api/settings/cpa-siwc-identifier", dependencies=[Depends(require_admin)])
+    async def put_cpa_siwc_identifier(body: dict[str, Any]) -> dict[str, Any]:
+        path_info = resolve_cpa_config_path(state_store.get_config().cpa_config_path)
+        if not path_info["exists"] or not path_info["resolved_path"]:
+            raise HTTPException(status_code=404, detail="未找到本地 CPA config.yaml，请先在上方填写配置文件路径")
+        if not path_info["writable"]:
+            raise HTTPException(status_code=403, detail=f"CPA 配置文件不可写：{path_info['resolved_path']}")
+        try:
+            return apply_cpa_siwc_identifier(
+                path_info["resolved_path"],
+                str(body.get("identifier") or ""),
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
 
     # ---- Proxies ----
 

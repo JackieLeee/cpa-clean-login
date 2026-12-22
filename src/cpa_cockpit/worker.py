@@ -132,13 +132,12 @@ def _is_private_or_local_ip(ip_str: str) -> bool:
 
 
 def write_openbox_maximize_rc() -> Path:
-    """Write a temporary Openbox rc.xml that forces every window borderless and maximized."""
+    """Write a temporary Openbox rc.xml placing windows borderless at (0, 0) without stretching past spoofed screen."""
     rc_xml = """<?xml version="1.0" encoding="UTF-8"?>
 <openbox_config xmlns="http://openbox.org/3.4/rc">
   <applications>
     <application class="*">
       <decor>no</decor>
-      <maximized>yes</maximized>
       <position force="yes">
         <x>0</x>
         <y>0</y>

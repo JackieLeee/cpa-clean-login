@@ -60,7 +60,7 @@ def test_write_openbox_maximize_rc() -> None:
     try:
         xml = rc_path.read_text(encoding="utf-8")
         assert "<decor>no</decor>" in xml
-        assert "<maximized>yes</maximized>" in xml
+        assert "<maximized>yes</maximized>" not in xml
         assert '<position force="yes">' in xml
     finally:
         rc_path.unlink(missing_ok=True)

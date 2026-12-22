@@ -29,6 +29,10 @@ RECOMMENDED_CPA_YAML = (
     '  session-affinity-rebind-on: "never"'
 )
 
+SIWC_IDENTIFIER_KEY = "signin-with-chatgpt-identifier"
+DEFAULT_SAFE_SIWC_IDENTIFIER = "Codex Desktop"
+SIWC_IDENTIFIER_PRESETS = ["Codex Desktop", "OpenAI Codex", "Codex CLI"]
+
 _DEFAULT_CANDIDATES = (
     Path.home() / "cliproxyapi" / "config.yaml",
     Path("/etc/cliproxyapi/config.yaml"),
@@ -272,5 +276,142 @@ def apply_cpa_routing_hardening(path_str: str) -> dict[str, Any]:
         "path": str(target.resolve()),
         "backup_path": str(backup_path.resolve()),
         "changed_keys": changed_keys,
+        "restart_hint": "systemctl --user restart cliproxyapi.service",
+    }
+
+
+def _extract_inline_comment(rest: str) -> str:
+    in_quote: str | None = None
+    for ci, ch in enumerate(rest):
+        if ch in ("'", '"') and (ci == 0 or rest[ci - 1] != "\\"):
+            if in_quote == ch:
+                in_quote = None
+            elif in_quote is None:
+                in_quote = ch
+        elif ch == "#" and in_quote is None and ci > 0 and rest[ci - 1].isspace():
+            return "  " + rest[ci:].strip()
+    return ""
+
+
+def read_local_cpa_siwc_identifier(path: Path) -> dict[str, Any]:
+    """Read top-level signin-with-chatgpt-identifier from local CPA config.yaml."""
+    try:
+        if not path.is_file():
+            return {"available": False, "source": "local_file"}
+        data = yaml.safe_load(path.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            return {"available": False, "source": "local_file"}
+        raw = data.get(SIWC_IDENTIFIER_KEY)
+        if raw is None:
+            raw = data.get("signin_with_chatgpt_identifier")
+        val = str(raw).strip() if raw is not None and str(raw).strip() else None
+        effective = val or "CLIProxyAPI"
+        return {
+            "available": True,
+            "source": "local_file",
+            "identifier": val,
+            "effective": effective,
+            "is_default_cpa": effective.lower() == "cliproxyapi",
+        }
+    except Exception:
+        return {"available": False, "source": "local_file"}
+
+
+def _patch_top_level_scalar_yaml(original: str, key: str, value: str) -> tuple[str, bool]:
+    """Update, uncomment, or append a top-level string scalar in YAML while preserving comments."""
+    eol = "\r\n" if "\r\n" in original else "\n"
+    lines = original.splitlines()
+    had_trailing_nl = original.endswith("\n")
+    formatted = _format_yaml_scalar(value)
+    active_re = re.compile(rf"^{re.escape(key)}\s*:(.*)$")
+    commented_re = re.compile(rf"^#\s*{re.escape(key)}\s*:(.*)$")
+
+    for idx, line in enumerate(lines):
+        m = active_re.match(line)
+        if m:
+            comment = _extract_inline_comment(m.group(1))
+            new_line = f"{key}: {formatted}{comment}"
+            changed = lines[idx] != new_line
+            lines[idx] = new_line
+            return eol.join(lines) + (eol if had_trailing_nl else ""), changed
+
+    for idx, line in enumerate(lines):
+        m = commented_re.match(line)
+        if m:
+            comment = _extract_inline_comment(m.group(1))
+            lines[idx] = f"{key}: {formatted}{comment}"
+            return eol.join(lines) + (eol if had_trailing_nl else ""), True
+
+    if lines and lines[-1].strip() != "":
+        lines.append("")
+    lines.append(f"{key}: {formatted}")
+    return eol.join(lines) + eol, True
+
+
+def _validate_siwc_identifier(identifier: str) -> str:
+    clean = (identifier or "").strip()
+    if not (1 <= len(clean) <= 64):
+        raise ValueError("SIWC 标识长度需在 1 到 64 个字符之间")
+    if any(ch in clean for ch in ('"', "'", "\\", "\n", "\r", "\t")) or any(ord(ch) < 32 for ch in clean):
+        raise ValueError("SIWC 标识不能包含引号、反斜杠或控制字符")
+    return clean
+
+
+def apply_cpa_siwc_identifier(path_str: str | Path, identifier: str) -> dict[str, Any]:
+    """Backup and atomically update signin-with-chatgpt-identifier in local CPA config.yaml."""
+    clean_id = _validate_siwc_identifier(identifier)
+    cleaned_path = str(path_str or "").strip()
+    if not cleaned_path:
+        raise ValueError("未指定 CPA config.yaml 路径")
+    target = Path(cleaned_path).expanduser()
+    if not target.is_file():
+        raise FileNotFoundError(f"找不到 CPA 配置文件：{target}")
+    if target.suffix.lower() not in (".yaml", ".yml"):
+        raise ValueError(f"仅支持 .yaml / .yml 配置文件：{target.name}")
+
+    original_text = target.read_text(encoding="utf-8")
+    parsed_before = yaml.safe_load(original_text)
+    if not isinstance(parsed_before, dict):
+        raise ValueError("CPA 配置文件根节点不是有效的 YAML 映射对象")
+
+    updated_text, changed = _patch_top_level_scalar_yaml(original_text, SIWC_IDENTIFIER_KEY, clean_id)
+    parsed_after = yaml.safe_load(updated_text)
+    if not isinstance(parsed_after, dict) or parsed_after.get(SIWC_IDENTIFIER_KEY) != clean_id:
+        raise ValueError(f"写入前校验失败：{SIWC_IDENTIFIER_KEY} 解析结果不匹配")
+
+    orig_mode = target.stat().st_mode & 0o777
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
+    backup_path = target.with_name(f"{target.name}.bak.cockpit.{stamp}")
+    shutil.copy2(target, backup_path)
+    try:
+        os.chmod(backup_path, orig_mode)
+    except OSError:
+        pass
+
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{target.name}.", suffix=".tmp", dir=str(target.parent))
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(updated_text)
+            fh.flush()
+            os.fsync(fh.fileno())
+        try:
+            os.chmod(tmp_path, orig_mode)
+        except OSError:
+            pass
+        os.replace(tmp_path, target)
+    except BaseException:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+    return {
+        "ok": True,
+        "identifier": clean_id,
+        "changed": changed,
+        "path": str(target.resolve()),
+        "backup_path": str(backup_path.resolve()),
         "restart_hint": "systemctl --user restart cliproxyapi.service",
     }

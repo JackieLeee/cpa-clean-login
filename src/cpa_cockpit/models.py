@@ -16,7 +16,7 @@ def utc_now_iso() -> str:
 
 ProxyProtocol = Literal["http", "https", "socks5", "socks5h"]
 ProxySource = Literal["clash-range", "clash-yaml", "manual"]
-OsFamily = Literal["windows", "macos"]
+OsFamily = Literal["windows", "macos", "linux"]
 
 
 def validate_proxy_parts(

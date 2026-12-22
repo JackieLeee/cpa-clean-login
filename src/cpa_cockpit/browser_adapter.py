@@ -68,7 +68,15 @@ def build_camoucat_launch_kwargs(
 ) -> dict[str, Any]:
     """Build launch kwargs for Camoucat/Camoufox persistent context with pinned identity."""
     window_raw = identity.get("window") or [1280, 820]
-    window_tuple = (int(window_raw[0]), int(window_raw[1]))
+    win_w, win_h = int(window_raw[0]), int(window_raw[1])
+    screen = ((identity.get("fingerprint") or {}).get("screen")) or {}
+    sw = screen.get("width")
+    sh = screen.get("height")
+    if isinstance(sw, (int, float)) and sw >= 800:
+        win_w = min(win_w, max(960, int(sw) - 60))
+    if isinstance(sh, (int, float)) and sh >= 600:
+        win_h = min(win_h, max(640, int(sh) - 100))
+    window_tuple = (win_w, win_h)
     proxy_dict = parse_proxy_for_playwright(proxy_url)
 
     kwargs: dict[str, Any] = {
@@ -76,7 +84,8 @@ def build_camoucat_launch_kwargs(
         "user_data_dir": str(user_data_dir),
         "headless": headless,
         "fingerprint": identity["fingerprint"],
-        "canvas_noise": bool(identity.get("canvas_noise", True)),
+        "canvas_noise": bool(identity.get("canvas_noise", False)),
+        "disable_coop": True,
         "geoip": True,
         "proxy": proxy_dict,
         "proxy_dns": "exit",

@@ -27,11 +27,21 @@ def generate_pinned_identity(
     # Verify JSON serializability immediately
     json.dumps(fp)
 
+    # Keep window strictly inside the spoofed screen dimensions to avoid Turnstile geometry mismatches
+    win_w, win_h = int(window[0]), int(window[1])
+    screen = fp.get("screen") or {}
+    sw = screen.get("width")
+    sh = screen.get("height")
+    if isinstance(sw, (int, float)) and sw >= 800:
+        win_w = min(win_w, max(960, int(sw) - 60))
+    if isinstance(sh, (int, float)) and sh >= 600:
+        win_h = min(win_h, max(640, int(sh) - 100))
+
     return {
         "schema_version": 1,
         "os": os_family,
-        "window": [int(window[0]), int(window[1])],
-        "canvas_noise": True,
+        "window": [win_w, win_h],
+        "canvas_noise": False,
         "fingerprint": fp,
         "created_at": utc_now_iso(),
     }
@@ -63,7 +73,7 @@ def summarize_identity(identity: dict[str, Any] | None) -> dict[str, Any] | None
     return {
         "os": os_val,
         "window": identity.get("window"),
-        "canvas_noise": identity.get("canvas_noise", True),
+        "canvas_noise": identity.get("canvas_noise", False),
         "created_at": identity.get("created_at"),
         "user_agent": nav.get("userAgent"),
         "webgl_vendor": gpu.get("vendor"),

@@ -1813,6 +1813,7 @@ function openBindOrLoginModal(mode, acct = null) {
       <label><span>模拟浏览器系统指纹</span>
         <select id="loginOsSelect">
           <option value="macos" ${defaultOs === 'macos' ? 'selected' : ''}>macOS（推荐）</option>
+          <option value="linux" ${defaultOs === 'linux' ? 'selected' : ''}>Linux（宿主机原生，过盾最稳）</option>
           <option value="windows" ${defaultOs === 'windows' ? 'selected' : ''}>Windows</option>
         </select>
       </label>
@@ -3399,7 +3400,11 @@ async function pollJobUntilDone(jobId) {
 
 // ---- Environment & Settings ----
 async function loadHealthAndSettings() {
-  const [health, settings] = await Promise.all([api('/api/health'), api('/api/settings')]);
+  const [health, settings, siwcIdInfo] = await Promise.all([
+    api('/api/health'),
+    api('/api/settings'),
+    api('/api/settings/cpa-siwc-identifier').catch(() => null),
+  ]);
   state.settings = settings;
 
   const env = health.environment || {};
@@ -3445,6 +3450,41 @@ async function loadHealthAndSettings() {
   if ($('cfgAutoProbe')) $('cfgAutoProbe').checked = settings.auto_probe_on_add !== false;
   if ($('cfgPrewarmWorker')) $('cfgPrewarmWorker').checked = settings.prewarm_browser_worker !== false;
   if ($('cfgAutoPrune')) $('cfgAutoPrune').checked = Boolean(settings.auto_prune_missing_accounts);
+  renderSiwcIdentifierCard(siwcIdInfo);
+}
+
+function renderSiwcIdentifierCard(info) {
+  const badge = $('cfgSiwcIdBadge');
+  const input = $('cfgSiwcIdInput');
+  const hint = $('cfgSiwcIdHint');
+  const saveBtn = $('saveSiwcIdBtn');
+  if (!badge || !input) return;
+  if (!info) {
+    badge.textContent = '不可用';
+    badge.className = 'pill pill-muted pill-xs';
+    return;
+  }
+  if (!info.exists) {
+    badge.textContent = '未找到 config.yaml';
+    badge.className = 'pill pill-warn pill-xs';
+    if (hint) hint.textContent = '请在上方填写 CPA config.yaml 路径后保存设置。';
+    if (saveBtn) saveBtn.disabled = true;
+    if (!input.value) input.value = info.recommended_default || 'Codex Desktop';
+    return;
+  }
+  if (saveBtn) saveBtn.disabled = !info.writable;
+  if (info.is_default_cpa) {
+    badge.textContent = '默认 CLIProxyAPI（建议修改）';
+    badge.className = 'pill pill-warn pill-xs';
+    input.value = info.recommended_default || 'Codex Desktop';
+  } else {
+    badge.textContent = `已自定义：${info.effective}`;
+    badge.className = 'pill pill-ok pill-xs';
+    input.value = info.effective;
+  }
+  if (hint) {
+    hint.textContent = `配置文件：${info.resolved_path}${info.writable ? '' : '（只读，无写入权限）'} · 当前生效：${info.effective}`;
+  }
 }
 
 async function bootstrapApp() {
@@ -4182,6 +4222,35 @@ function bindEvents() {
   });
 
   $('refreshHealthBtn').addEventListener('click', () => loadHealthAndSettings().then(() => showToast('环境状态已刷新')));
+  $('siwcIdPresetRow')?.querySelectorAll('button[data-siwc-preset]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const inp = $('cfgSiwcIdInput');
+      if (inp) inp.value = btn.dataset.siwcPreset || 'Codex Desktop';
+    });
+  });
+  $('saveSiwcIdBtn')?.addEventListener('click', async () => {
+    const inp = $('cfgSiwcIdInput');
+    const val = (inp?.value || '').trim();
+    if (!val) {
+      showToast('请输入 SIWC 标识名称', true);
+      return;
+    }
+    const btn = $('saveSiwcIdBtn');
+    btn.disabled = true;
+    try {
+      const res = await api('/api/settings/cpa-siwc-identifier', {
+        method: 'PUT',
+        body: { identifier: val },
+      });
+      showToast(`已写入 "${res.identifier}"（已备份至 ${res.backup_path}）。请执行 ${res.restart_hint} 生效`);
+      const refreshed = await api('/api/settings/cpa-siwc-identifier').catch(() => null);
+      renderSiwcIdentifierCard(refreshed);
+    } catch (err) {
+      showToast(err.message, true);
+    } finally {
+      btn.disabled = false;
+    }
+  });
   $('testCpaBtn').addEventListener('click', async () => {
     if (state.busy.testingCpa) return;
     const btn = $('testCpaBtn');
