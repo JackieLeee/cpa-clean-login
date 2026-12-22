@@ -419,6 +419,23 @@ def _run_login_mode(
                             pages_ref[min(active_idx, len(pages_ref) - 1)].goto(
                                 url, wait_until="domcontentloaded", timeout=60_000
                             )
+                    elif action == "continue_oauth":
+                        callback_sent = False
+                        url = str(cmd.get("url") or "")
+                        if url:
+                            try:
+                                if not pages_ref:
+                                    new_p = context.new_page()
+                                    if new_p not in pages_ref:
+                                        pages_ref.append(new_p)
+                                    active_idx = len(pages_ref) - 1
+                                target = pages_ref[min(active_idx, len(pages_ref) - 1)]
+                                target.bring_to_front()
+                                target.goto(url, wait_until="domcontentloaded", timeout=60_000)
+                                publish_pages()
+                                emit_event("continued_oauth", url=url)
+                            except Exception as exc:
+                                emit_event("warning", message=f"Continue OAuth failed: {exc}")
 
                 # Pump Playwright event loop briefly so routes & page events keep firing
                 if pages_ref:

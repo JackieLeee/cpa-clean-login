@@ -680,6 +680,16 @@
                 </div>
               </div>
 
+              <div id="wsSiwcBanner" class="alert alert-info hidden">
+                <div>
+                  <strong>新号已创建：</strong>
+                  <span>正在当前已过盾的浏览器窗口内无缝接力 SIWC 授权，直接点击确认即可（无需重输账密）。</span>
+                </div>
+                <div class="btn-row">
+                  <button id="wsSkipSiwcBtn" class="btn btn-secondary btn-sm" type="button">跳过 SIWC 并完成</button>
+                </div>
+              </div>
+
               <div id="wsConflictBox" class="alert alert-warn hidden">
                 <div>
                   <strong>检测到同账号已存在隔离指纹：</strong>
@@ -869,7 +879,7 @@
             <label class="toggle-card" for="cfgAutoSiwcOnNew">
               <div class="toggle-card-text">
                 <strong>新号登录完成后自动绑定 SIWC</strong>
-                <span class="muted">干净登录归档后自动拉起隔离浏览器完成 SIWC 授权</span>
+                <span class="muted">新号登录成功后在当前已过盾浏览器窗口内无缝接力 SIWC 授权（免重启、免重输账密）</span>
               </div>
               <input id="cfgAutoSiwcOnNew" type="checkbox" class="toggle-input">
               <span class="toggle-track"><span class="toggle-thumb"></span></span>

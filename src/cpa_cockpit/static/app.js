@@ -3258,10 +3258,30 @@ function renderWorkspace() {
     error: ['登录失败', 'pill-danger'],
     cancelled: ['已取消', 'pill-muted'],
   };
-  const [label, cls] = statusLabels[s.status] || [s.status, 'pill-muted'];
+  let [label, cls] = statusLabels[s.status] || [s.status, 'pill-muted'];
+  if (s.siwc_chained && s.status === 'awaiting_login') {
+    label = '新号已归档 · 请在当前窗口确认 SIWC 授权';
+    cls = 'pill-info';
+  } else if (s.status === 'done' && s.siwc_status === 'skipped') {
+    label = '新号已归档（已跳过 SIWC）';
+  } else if (s.status === 'done' && (s.siwc_status === 'skipped_error' || s.siwc_status === 'error')) {
+    label = '新号已归档（SIWC 稍后可重试）';
+  }
   const badge = $('wsStatusBadge');
   badge.textContent = label;
   badge.className = `pill ${cls}`;
+
+  const siwcBanner = $('wsSiwcBanner');
+  if (siwcBanner) {
+    const showSiwc = Boolean(
+      s.siwc_chained && ['awaiting_login', 'callback_captured', 'exchanging', 'reconciling'].includes(s.status)
+    );
+    siwcBanner.classList.toggle('hidden', !showSiwc);
+  }
+  const cancelBtn = $('wsCancelBtn');
+  if (cancelBtn) {
+    cancelBtn.textContent = s.siwc_chained && s.status !== 'done' ? '跳过 SIWC 并完成' : '取消并关闭';
+  }
 
   const proxyObj = state.proxies.find((p) => p.id === s.proxy_id);
   const osLabel = s.os_family ? ` · ${s.os_family}` : '';
@@ -3338,28 +3358,27 @@ function startSessionPolling() {
     try {
       const res = await api(`/api/login/${encodeURIComponent(state.activeSession.session_id)}`);
       const prevStatus = state.activeSession.status;
+      const prevChained = Boolean(state.activeSession.siwc_chained);
       state.activeSession = res.session;
       renderWorkspace();
-      if (prevStatus !== res.session.status && res.session.status === 'done') {
+      if (!prevChained && res.session.siwc_chained && res.session.status === 'awaiting_login') {
+        showToast('新号已创建，正在同窗口接力 SIWC 授权（免重登）');
+        await Promise.all([loadAccounts(), loadProxies()]);
+      } else if (prevStatus !== res.session.status && res.session.status === 'done') {
         const doneSess = res.session;
-        showToast(`登录完成！已归档账号 ${doneSess.result_cpa_name || ''}`);
+        let doneMsg = `登录完成！已归档账号 ${doneSess.result_cpa_name || ''}`;
+        if (doneSess.siwc_status === 'skipped') {
+          doneMsg = `已跳过 SIWC，新号 ${doneSess.result_cpa_name || ''} 已归档保存`;
+        } else if (doneSess.siwc_status === 'skipped_error' || doneSess.siwc_status === 'error') {
+          doneMsg = `新号 ${doneSess.result_cpa_name || ''} 已归档，SIWC 绑定失败（稍后可手动重试）`;
+        } else if (doneSess.mode === 'siwc_bind' && doneSess.siwc_status) {
+          doneMsg = `SIWC 绑定完成（${doneSess.siwc_status}）：${doneSess.result_cpa_name || ''}`;
+        }
+        showToast(doneMsg, doneSess.siwc_status === 'skipped_error' || doneSess.siwc_status === 'error');
         await Promise.all([loadAccounts(), loadProxies()]);
         clearInterval(state.pollTimer);
         if (doneSess.auto_check_job_id) {
           watchAutoIdentityCheck(doneSess);
-        }
-        if (
-          doneSess.mode === 'new' &&
-          doneSess.result_cpa_name &&
-          doneSess.proxy_id &&
-          state.settings?.auto_siwc_on_new
-        ) {
-          showToast(`新号 ${doneSess.result_cpa_name} 已归档，正在自动拉起 SIWC 绑定…`);
-          await startLoginFlow({
-            mode: 'siwc_bind',
-            cpa_name: doneSess.result_cpa_name,
-            proxy_id: doneSess.proxy_id,
-          });
         }
       } else if (['error', 'cancelled'].includes(res.session.status)) {
         clearInterval(state.pollTimer);
@@ -4036,7 +4055,7 @@ function bindEvents() {
     if (state.activeSession) connectVnc(state.activeSession);
   });
 
-  $('wsCancelBtn').addEventListener('click', async () => {
+  async function cancelOrSkipActiveSession() {
     if (state.launching && !state.activeSession) {
       state.launching = null;
       renderWorkspace();
@@ -4047,8 +4066,18 @@ function bindEvents() {
     state.activeSession = res.session;
     clearInterval(state.pollTimer);
     renderWorkspace();
-    showToast('已关闭隔离浏览器并取消本次登录');
-  });
+    if (res.session.status === 'done') {
+      showToast('已跳过 SIWC，新号已归档保存');
+      await Promise.all([loadAccounts(), loadProxies()]);
+      if (res.session.auto_check_job_id) {
+        watchAutoIdentityCheck(res.session);
+      }
+    } else {
+      showToast('已关闭隔离浏览器并取消本次登录');
+    }
+  }
+  $('wsCancelBtn').addEventListener('click', cancelOrSkipActiveSession);
+  $('wsSkipSiwcBtn')?.addEventListener('click', cancelOrSkipActiveSession);
 
   $('wsPasteForm').addEventListener('submit', async (e) => {
     e.preventDefault();

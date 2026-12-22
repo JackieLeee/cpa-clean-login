@@ -41,6 +41,8 @@ class FakeCPAServer:
         self.logs_disabled: bool = False
         self.cleared_affinity: list[tuple[str, str]] = []
         self.siwc_queries: list[tuple[str, str]] = []
+        self.siwc_bind_calls: list[str] = []
+        self.next_new_email: str = "newuser@example.com"
 
     def transport(self) -> httpx.MockTransport:
         def handler(request: httpx.Request) -> httpx.Response:
@@ -89,6 +91,21 @@ class FakeCPAServer:
                     200,
                     json={"status": "ok", "state": state, "url": f"https://auth.openai.com/oauth?state={state}"},
                 )
+            if path == "/v8/management/oauth/siwc/bind" and request.method == "POST":
+                body = json.loads(request.content.decode("utf-8"))
+                target_name = str(body.get("name") or "")
+                self.siwc_bind_calls.append(target_name)
+                self._oauth_seq += 1
+                state = f"siwc-{self._oauth_seq}"
+                self.oauth_sessions[state] = {
+                    "proxy_url": "",
+                    "target_name": target_name,
+                    "status": "wait",
+                }
+                return httpx.Response(
+                    200,
+                    json={"status": "ok", "state": state, "url": f"https://auth.openai.com/siwc?state={state}"},
+                )
             if path == "/v8/management/oauth/callback" and request.method == "POST":
                 body = json.loads(request.content.decode("utf-8"))
                 # Extract state from redirect_url or mark latest pending session ok
@@ -96,15 +113,17 @@ class FakeCPAServer:
                     if st in body["redirect_url"] or len(self.oauth_sessions) == 1:
                         info["status"] = "ok"
                         if not info["target_name"]:
+                            em = self.next_new_email
+                            acc_tag = em.split("@", 1)[0]
                             self.credentials.append(
                                 {
-                                    "name": "codex-newuser@example.com.json",
+                                    "name": f"codex-{em}.json",
                                     "provider": "codex",
-                                    "auth_index": "idx-2",
-                                    "email": "newuser@example.com",
+                                    "auth_index": f"idx-{self._oauth_seq}",
+                                    "email": em,
                                     "status": "active",
                                     "proxy_url": info["proxy_url"],
-                                    "id_token": {"chatgpt_account_id": "acc-new", "plan_type": "plus"},
+                                    "id_token": {"chatgpt_account_id": f"acc-{acc_tag}", "plan_type": "plus"},
                                 }
                             )
                 return httpx.Response(200, json={"status": "ok"})
@@ -539,3 +558,104 @@ def test_protection_api_endpoints(tmp_store: StateStore) -> None:
         assert fake_cpa.credentials[0]["priority"] == 100
         assert fake_cpa.credentials[0]["weight"] == 10
         assert rst.json()["accounts"]["codex-existing@example.com.json"]["hits_529_window"] == 0
+
+
+def test_in_window_chained_siwc_and_skip_and_cookie_flush(
+    tmp_store: StateStore,
+    fake_worker_script: Path,
+    python_exe: str,
+    identity_generator: Any,
+) -> None:
+    import time
+
+    fake_cpa = FakeCPAServer()
+    manager = SessionManager(
+        tmp_store,
+        cpa_client_factory=lambda base_url, key: CPAClient(base_url, key, transport=fake_cpa.transport()),
+        identity_generator=identity_generator,
+        worker_command=[python_exe, str(fake_worker_script)],
+        auto_probe_enabled=False,
+    )
+    app = create_app(store=tmp_store, session_manager=manager)
+
+    with TestClient(app) as client:
+        # Enable auto_siwc_on_new
+        s_res = client.put("/api/settings", headers=_headers(), json={"auto_siwc_on_new": True})
+        assert s_res.status_code == 200
+        assert s_res.json()["auto_siwc_on_new"] is True
+
+        p1 = client.post(
+            "/api/proxies",
+            headers=_headers(),
+            json={"label": "siwc-p1", "protocol": "http", "host": "127.0.0.1", "port": 7911},
+        ).json()["proxy"]["id"]
+        p2 = client.post(
+            "/api/proxies",
+            headers=_headers(),
+            json={"label": "siwc-p2", "protocol": "http", "host": "127.0.0.1", "port": 7912},
+        ).json()["proxy"]["id"]
+
+        # 1. New login -> first callback chains SIWC inside the SAME session & browser window
+        start1 = client.post("/api/login/start", headers=_headers(), json={"mode": "new", "proxy_id": p1}).json()["session"]
+        sid1 = start1["session_id"]
+
+        cb1 = client.post(
+            f"/api/login/{sid1}/callback",
+            headers=_headers(),
+            json={"redirect_url": f"http://localhost:1455/auth/callback?code=c1&state={start1['oauth_state']}"},
+        )
+        assert cb1.status_code == 200
+        mid1 = cb1.json()["session"]
+        assert mid1["session_id"] == sid1
+        assert mid1["mode"] == "siwc_bind"
+        assert mid1["status"] == "awaiting_login"
+        assert mid1["siwc_chained"] is True
+        assert mid1["auto_check_job_id"] is None
+        assert mid1["result_cpa_name"] == "codex-newuser@example.com.json"
+        assert fake_cpa.siwc_bind_calls == ["codex-newuser@example.com.json"]
+
+        # 2. Second (SIWC) callback completes session, closes browser gracefully, then promotes staging
+        cb1_siwc = client.post(
+            f"/api/login/{sid1}/callback",
+            headers=_headers(),
+            json={"redirect_url": f"http://localhost:1455/auth/callback?code=c2&state={mid1['oauth_state']}"},
+        )
+        assert cb1_siwc.status_code == 200
+        done1 = cb1_siwc.json()["session"]
+        assert done1["status"] == "done"
+        assert done1["siwc_chained"] is False
+        assert done1["auto_check_job_id"]
+        key1 = done1["result_account_key"]
+        assert (tmp_store.profile_dir(key1) / "clean_closed.marker").read_text(encoding="utf-8") == "flushed"
+
+        for _ in range(40):
+            st = client.get(f"/api/jobs/{done1['auto_check_job_id']}", headers=_headers()).json()["job"]
+            if st["status"] != "running":
+                break
+            time.sleep(0.05)
+        assert st["status"] == "done"
+
+        # 3. Skipping chained SIWC via /cancel preserves the newly created account & flushed cookies
+        fake_cpa.next_new_email = "seconduser@example.com"
+        start2 = client.post("/api/login/start", headers=_headers(), json={"mode": "new", "proxy_id": p2}).json()["session"]
+        sid2 = start2["session_id"]
+
+        cb2 = client.post(
+            f"/api/login/{sid2}/callback",
+            headers=_headers(),
+            json={"redirect_url": f"http://localhost:1455/auth/callback?code=c3&state={start2['oauth_state']}"},
+        )
+        assert cb2.status_code == 200
+        mid2 = cb2.json()["session"]
+        assert mid2["siwc_chained"] is True
+        assert mid2["status"] == "awaiting_login"
+
+        skip_res = client.post(f"/api/login/{sid2}/cancel", headers=_headers())
+        assert skip_res.status_code == 200
+        done2 = skip_res.json()["session"]
+        assert done2["status"] == "done"
+        assert done2["siwc_chained"] is False
+        assert done2["siwc_status"] == "skipped"
+        key2 = done2["result_account_key"]
+        assert tmp_store.get_account(key2) is not None
+        assert (tmp_store.profile_dir(key2) / "clean_closed.marker").read_text(encoding="utf-8") == "flushed"

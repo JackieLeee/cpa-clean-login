@@ -459,6 +459,7 @@ class LoginSessionState(BaseModel):
     result_cpa_name: str | None = None
     conflict_existing_key: str | None = None
     siwc_status: str | None = None
+    siwc_chained: bool = False
     created_at: str = Field(default_factory=utc_now_iso)
     updated_at: str = Field(default_factory=utc_now_iso)
 

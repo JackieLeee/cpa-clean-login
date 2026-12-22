@@ -50,7 +50,7 @@ def fake_worker_script(tmp_path: Path) -> Path:
     script = tmp_path / "mock_worker.py"
     script.write_text(
         '''
-import json, os, socket, sys, threading, time
+import json, os, pathlib, socket, sys, threading, time
 
 first = sys.stdin.readline()
 payload = json.loads(first)
@@ -118,7 +118,15 @@ for line in sys.stdin:
     elif cmd.get("cmd") == "trigger_callback":
         sys.stdout.write(json.dumps({"event": "callback_captured", "redirect_url": cmd["redirect_url"]}) + "\\n")
         sys.stdout.flush()
+    elif cmd.get("cmd") == "continue_oauth":
+        sys.stdout.write(json.dumps({"event": "continued_oauth", "url": cmd.get("url")}) + "\\n")
+        sys.stdout.flush()
     elif cmd.get("cmd") == "close":
+        udir = payload.get("user_data_dir")
+        if udir:
+            p = pathlib.Path(udir)
+            p.mkdir(parents=True, exist_ok=True)
+            (p / "clean_closed.marker").write_text("flushed", encoding="utf-8")
         break
 
 srv.close()

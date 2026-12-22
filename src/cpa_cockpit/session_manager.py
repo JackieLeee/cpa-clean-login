@@ -71,6 +71,7 @@ class ActiveLoginRuntime:
     ready_event: asyncio.Event = field(default_factory=asyncio.Event)
     callback_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     generation: int = 0
+    pending_new_record: AccountRecord | None = None
 
 
 class SessionManager:
@@ -175,7 +176,7 @@ class SessionManager:
                 except Exception:
                     pass
             try:
-                await asyncio.wait_for(proc.wait(), timeout=2.5)
+                await asyncio.wait_for(proc.wait(), timeout=5.0)
                 return
             except asyncio.TimeoutError:
                 pass
@@ -1330,7 +1331,11 @@ class SessionManager:
                 window=(cfg.display_width, cfg.display_height),
             )
 
-            if rt.state.mode == "relogin" and rt.state.target_cpa_name:
+            if rt.state.mode == "siwc_bind" and rt.pending_new_record is not None:
+                await self._finalize_pending_new_record(session_id, rt)
+                rt.state.siwc_chained = False
+
+            if rt.state.mode in ("relogin", "siwc_bind") and rt.state.target_cpa_name:
                 target_rec = self.store.find_account_by_cpa_name(rt.state.target_cpa_name)
                 if target_rec is not None:
                     await self.store.rotate_identity_and_wipe_profile(target_rec.account_key, new_identity)
@@ -1352,10 +1357,13 @@ class SessionManager:
                 user_data_dir = sdir / "profile"
 
             try:
-                oauth_res = await cpa.start_codex_oauth(
-                    proxy_url=rt.proxy_url,
-                    target_name=rt.state.target_cpa_name if rt.state.mode == "relogin" else None,
-                )
+                if rt.state.mode == "siwc_bind" and rt.state.target_cpa_name:
+                    oauth_res = await cpa.start_siwc_bind(name=rt.state.target_cpa_name)
+                else:
+                    oauth_res = await cpa.start_codex_oauth(
+                        proxy_url=rt.proxy_url,
+                        target_name=rt.state.target_cpa_name if rt.state.mode == "relogin" else None,
+                    )
             except CPAClientError as exc:
                 rt.state.status = "error"
                 rt.state.error = redact_proxy_secrets(str(exc), [proxy])
@@ -1509,7 +1517,33 @@ class SessionManager:
                         await self.get_cpa_client().cancel_oauth_session(rt.state.oauth_state)
                     except Exception:
                         pass
-                await self.store.cleanup_staging(session_id)
+                if rt.pending_new_record is not None:
+                    rec = await self._finalize_pending_new_record(session_id, rt)
+                    rt.state.siwc_chained = False
+                    rt.state.siwc_status = "skipped"
+                    rt.state.error = None
+                    rt.state.status = "done"
+                    rt.state.updated_at = utc_now_iso()
+                    self.invalidate_cpa_cache()
+                    if rec is not None:
+                        rt.state.auto_check_job_id = await self._maybe_trigger_auto_identity_check(rec.account_key)
+                else:
+                    await self.store.cleanup_staging(session_id)
+
+    async def _finalize_pending_new_record(
+        self,
+        session_id: str,
+        rt: ActiveLoginRuntime,
+    ) -> AccountRecord | None:
+        """Promote a deferred new-account staging directory (caller must close browser first)."""
+        rec = rt.pending_new_record
+        rt.pending_new_record = None
+        if rec is None:
+            return None
+        await self.store.promote_staging(session_id, rec, overwrite=False)
+        rt.state.result_account_key = rec.account_key
+        rt.state.result_cpa_name = rec.cpa_name
+        return rec
 
     async def complete_oauth_callback(self, session_id: str, redirect_url: str) -> LoginSessionState:
         """Submit captured OAuth redirect_url to CPA, poll until ok, and reconcile account storage."""
@@ -1552,23 +1586,51 @@ class SessionManager:
                     target_name = rt.state.target_cpa_name
                     assert target_name is not None
                     existing_rec = self.store.find_account_by_cpa_name(target_name)
-                    if existing_rec is None:
-                        await self.store.cleanup_staging(session_id)
                     try:
                         siwc_info = await cpa.get_siwc_status(target_name)
                         rt.state.siwc_status = str(siwc_info.get("status") or siwc_info.get("siwc_status") or "valid")
                     except Exception:
                         rt.state.siwc_status = "unknown"
+
+                    if rt.timeout_task:
+                        rt.timeout_task.cancel()
+                        rt.timeout_task = None
+                    old_proc = rt.process
+                    rt.process = None
+                    await self._kill_process_group(old_proc)
+
+                    if rt.pending_new_record is not None:
+                        rec = await self._finalize_pending_new_record(session_id, rt)
+                        rt.state.siwc_chained = False
+                        rt.state.status = "done"
+                        rt.state.updated_at = utc_now_iso()
+                        self.invalidate_cpa_cache()
+                        if rec is not None:
+                            rt.state.auto_check_job_id = await self._maybe_trigger_auto_identity_check(rec.account_key)
+                        return rt.state
+
+                    if existing_rec is None:
+                        await self.store.cleanup_staging(session_id)
                     rt.state.result_account_key = existing_rec.account_key if existing_rec else None
                     rt.state.result_cpa_name = target_name
                     rt.state.status = "done"
                     rt.state.updated_at = utc_now_iso()
-                elif rt.state.mode == "relogin":
+                    self.invalidate_cpa_cache()
+                    return rt.state
+
+                if rt.state.mode == "relogin":
                     target_name = rt.state.target_cpa_name
                     assert target_name is not None
                     cred = next((c for c in after_creds if c["name"] == target_name), None)
                     existing_rec = self.store.find_account_by_cpa_name(target_name)
                     now = utc_now_iso()
+                    if rt.timeout_task:
+                        rt.timeout_task.cancel()
+                        rt.timeout_task = None
+                    old_proc = rt.process
+                    rt.process = None
+                    await self._kill_process_group(old_proc)
+
                     if existing_rec is not None:
                         updated = existing_rec.model_copy(
                             update={
@@ -1612,81 +1674,132 @@ class SessionManager:
                     rt.state.result_cpa_name = target_name
                     rt.state.status = "done"
                     rt.state.updated_at = utc_now_iso()
-                else:
-                    matched = diff_new_credential(
-                        rt.before_snapshot,
-                        after_creds,
-                        expected_proxy_url=rt.proxy_url,
+                    self.invalidate_cpa_cache()
+                    return rt.state
+
+                matched = diff_new_credential(
+                    rt.before_snapshot,
+                    after_creds,
+                    expected_proxy_url=rt.proxy_url,
+                )
+                if not matched:
+                    raise SessionError(
+                        "OAuth succeeded in CPA, but could not identify the new Codex credential automatically",
+                        status_code=500,
+                        code="reconcile_failed",
                     )
-                    if not matched:
-                        raise SessionError(
-                            "OAuth succeeded in CPA, but could not identify the new Codex credential automatically",
-                            status_code=500,
-                            code="reconcile_failed",
-                        )
 
-                    cpa_name = matched["name"]
-                    identifier = matched.get("email") or matched.get("account_id") or cpa_name
-                    account_key = make_account_key("codex", identifier)
-                    existing_rec = self.store.get_account(account_key) or self.store.find_account_by_cpa_name(cpa_name)
-                    now = utc_now_iso()
-                    if existing_rec is not None:
-                        # Do not silently overwrite an existing pinned profile!
-                        rt.state.status = "conflict"
-                        rt.state.conflict_existing_key = existing_rec.account_key
-                        rt.state.result_cpa_name = cpa_name
-                        rt.state.updated_at = utc_now_iso()
-                        await self._kill_process_group(rt.process)
-                        return rt.state
-
-                    rec = AccountRecord(
-                        account_key=account_key,
-                        provider="codex",
-                        cpa_name=cpa_name,
-                        email=matched.get("email"),
-                        account_id=matched.get("account_id"),
-                        proxy_id=rt.state.proxy_id,
-                        os_family=rt.os_family,
-                        created_at=now,
-                        updated_at=now,
-                        last_login_at=now,
-                    )
-                    await self.store.promote_staging(session_id, rec, overwrite=False)
-                    await self.store.record_proxy_binding(rt.state.proxy_id, rec.email or cpa_name)
-                    # Belt-and-suspenders proxy sync + auto-enable websockets on new account
-                    cfg = self.store.get_config()
-                    patch_fields: dict[str, Any] = {}
-                    if normalize_proxy_url_key(matched.get("proxy_url")) != normalize_proxy_url_key(rt.proxy_url):
-                        patch_fields["proxy_url"] = rt.proxy_url
-                    if cfg.enable_websockets_on_new:
-                        patch_fields["websockets"] = True
-                    if patch_fields:
-                        try:
-                            await cpa.patch_credential_fields(cpa_name, patch_fields)
-                        except Exception:
-                            # Keep proxy consistency strict if proxy_url needed patching
-                            if "proxy_url" in patch_fields:
-                                await cpa.patch_credential_proxy(cpa_name, rt.proxy_url)
-
-                    rt.state.result_account_key = account_key
+                cpa_name = matched["name"]
+                identifier = matched.get("email") or matched.get("account_id") or cpa_name
+                account_key = make_account_key("codex", identifier)
+                existing_rec = self.store.get_account(account_key) or self.store.find_account_by_cpa_name(cpa_name)
+                now = utc_now_iso()
+                if existing_rec is not None:
+                    # Do not silently overwrite an existing pinned profile!
+                    if rt.timeout_task:
+                        rt.timeout_task.cancel()
+                        rt.timeout_task = None
+                    old_proc = rt.process
+                    rt.process = None
+                    await self._kill_process_group(old_proc)
+                    rt.state.status = "conflict"
+                    rt.state.conflict_existing_key = existing_rec.account_key
                     rt.state.result_cpa_name = cpa_name
-                    rt.state.status = "done"
                     rt.state.updated_at = utc_now_iso()
+                    return rt.state
 
+                rec = AccountRecord(
+                    account_key=account_key,
+                    provider="codex",
+                    cpa_name=cpa_name,
+                    email=matched.get("email"),
+                    account_id=matched.get("account_id"),
+                    proxy_id=rt.state.proxy_id,
+                    os_family=rt.os_family,
+                    created_at=now,
+                    updated_at=now,
+                    last_login_at=now,
+                )
+                await self.store.record_proxy_binding(rt.state.proxy_id, rec.email or cpa_name)
+                # Belt-and-suspenders proxy sync + auto-enable websockets on new account
+                cfg = self.store.get_config()
+                patch_fields: dict[str, Any] = {}
+                if normalize_proxy_url_key(matched.get("proxy_url")) != normalize_proxy_url_key(rt.proxy_url):
+                    patch_fields["proxy_url"] = rt.proxy_url
+                if cfg.enable_websockets_on_new:
+                    patch_fields["websockets"] = True
+                if patch_fields:
+                    try:
+                        await cpa.patch_credential_fields(cpa_name, patch_fields)
+                    except Exception:
+                        # Keep proxy consistency strict if proxy_url needed patching
+                        if "proxy_url" in patch_fields:
+                            await cpa.patch_credential_proxy(cpa_name, rt.proxy_url)
+
+                # In-window chained SIWC: reuse the already-authenticated, Cloudflare-cleared browser
+                if cfg.auto_siwc_on_new and rt.process is not None and rt.process.returncode is None:
+                    try:
+                        siwc_res = await cpa.start_siwc_bind(name=cpa_name)
+                        await self.send_worker_command(
+                            session_id,
+                            {"cmd": "continue_oauth", "url": siwc_res["url"]},
+                        )
+                        rt.pending_new_record = rec
+                        rt.state.mode = "siwc_bind"
+                        rt.state.target_cpa_name = cpa_name
+                        rt.state.result_cpa_name = cpa_name
+                        rt.state.result_account_key = account_key
+                        rt.state.oauth_state = siwc_res["state"]
+                        rt.state.status = "awaiting_login"
+                        rt.state.siwc_chained = True
+                        rt.state.updated_at = utc_now_iso()
+                        if rt.timeout_task:
+                            rt.timeout_task.cancel()
+                        rt.timeout_task = asyncio.create_task(
+                            self._session_timeout_watchdog(session_id, cfg.login_timeout_sec)
+                        )
+                        self.invalidate_cpa_cache()
+                        return rt.state
+                    except Exception:
+                        rt.state.siwc_status = "skipped_error"
+
+                # Close browser gracefully BEFORE promoting staging so Firefox flushes cookies.sqlite / cf_clearance
                 if rt.timeout_task:
                     rt.timeout_task.cancel()
+                    rt.timeout_task = None
+                old_proc = rt.process
+                rt.process = None
+                await self._kill_process_group(old_proc)
+                await self.store.promote_staging(session_id, rec, overwrite=False)
+
+                rt.state.result_account_key = account_key
+                rt.state.result_cpa_name = cpa_name
+                rt.state.status = "done"
+                rt.state.updated_at = utc_now_iso()
                 self.invalidate_cpa_cache()
-                await self._kill_process_group(rt.process)
-                if rt.state.mode == "new" and rt.state.status == "done" and rt.state.result_account_key:
-                    rt.state.auto_check_job_id = await self._maybe_trigger_auto_identity_check(
-                        rt.state.result_account_key
-                    )
+                rt.state.auto_check_job_id = await self._maybe_trigger_auto_identity_check(account_key)
                 return rt.state
             except Exception as exc:
+                if rt.timeout_task:
+                    rt.timeout_task.cancel()
+                    rt.timeout_task = None
+                old_proc = rt.process
+                rt.process = None
+                await self._kill_process_group(old_proc)
+                if rt.pending_new_record is not None:
+                    rec = await self._finalize_pending_new_record(session_id, rt)
+                    rt.state.siwc_chained = False
+                    rt.state.siwc_status = "error"
+                    rt.state.error = redact_proxy_secrets(str(exc))
+                    rt.state.status = "done"
+                    rt.state.updated_at = utc_now_iso()
+                    self.invalidate_cpa_cache()
+                    if rec is not None:
+                        rt.state.auto_check_job_id = await self._maybe_trigger_auto_identity_check(rec.account_key)
+                    return rt.state
                 rt.state.status = "error"
                 rt.state.error = redact_proxy_secrets(str(exc))
                 rt.state.updated_at = utc_now_iso()
-                await self._kill_process_group(rt.process)
                 if rt.state.mode == "new":
                     await self.store.cleanup_staging(session_id)
                 return rt.state
@@ -1777,6 +1890,16 @@ class SessionManager:
                 await asyncio.wait_for(old_reader, timeout=2.0)
             except (asyncio.CancelledError, asyncio.TimeoutError, Exception):
                 pass
+        if rt.pending_new_record is not None:
+            rec = await self._finalize_pending_new_record(session_id, rt)
+            rt.state.siwc_chained = False
+            rt.state.siwc_status = "skipped"
+            rt.state.status = "done"
+            rt.state.updated_at = utc_now_iso()
+            self.invalidate_cpa_cache()
+            if rec is not None:
+                rt.state.auto_check_job_id = await self._maybe_trigger_auto_identity_check(rec.account_key)
+            return rt.state
         await self.store.cleanup_staging(session_id)
         rt.state.status = "cancelled"
         rt.state.updated_at = utc_now_iso()
