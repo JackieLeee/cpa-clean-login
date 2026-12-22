@@ -467,6 +467,8 @@ class SessionManager:
                     "cpa_priority": cred.get("priority") if cred.get("priority") is not None else 0,
                     "cpa_weight": cred.get("weight") if cred.get("weight") is not None else 1,
                     "cpa_websockets": cred.get("websockets"),
+                    "excluded_models": cred.get("excluded_models") or [],
+                    "isolated_models": vm.get("isolated_models") or [],
                     "hits_529_window": vm.get("hits_529_window", 0),
                     "hits_529_24h": vm.get("hits_529_24h", 0),
                     "last_529_at": vm.get("last_529_at"),

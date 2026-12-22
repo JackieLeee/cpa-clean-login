@@ -550,6 +550,10 @@ class AccountRoutingUpdateRequest(BaseModel):
     locked: bool | None = None
 
 
+class AccountExcludedModelsRequest(BaseModel):
+    excluded_models: list[str] = Field(default_factory=list)
+
+
 class SavedAccountCredential(BaseModel):
     """Stored login credentials mapped 1:1 to an account email (persisted with 0600 perms)."""
 
@@ -750,6 +754,9 @@ class HealthProbeConfig(BaseModel):
     audio_probe_url: str = "https://chatgpt.com/backend-api/codex/responses"
     audio_probe_concurrency: int = Field(default=3, ge=1, le=10)
     candy_recovery_delay_sec: int = Field(default=240, ge=0, le=1800)
+    degrade_action: Literal["model_isolate", "full_isolate"] = "model_isolate"
+    degrade_fallback_priority: int = Field(default=80, ge=-1000, le=100000)
+    degrade_fallback_weight: int = Field(default=6, ge=0, le=1000000)
     include_patterns: list[str] = Field(default_factory=list)
     exclude_patterns: list[str] = Field(default_factory=list)
 
@@ -770,6 +777,9 @@ class HealthProbeUpdate(BaseModel):
     audio_probe_url: str | None = None
     audio_probe_concurrency: int | None = Field(default=None, ge=1, le=10)
     candy_recovery_delay_sec: int | None = Field(default=None, ge=0, le=1800)
+    degrade_action: Literal["model_isolate", "full_isolate"] | None = None
+    degrade_fallback_priority: int | None = Field(default=None, ge=-1000, le=100000)
+    degrade_fallback_weight: int | None = Field(default=None, ge=0, le=1000000)
     include_patterns: list[str] | None = None
     exclude_patterns: list[str] | None = None
 
@@ -837,6 +847,7 @@ class ProtectionAccountRecord(BaseModel):
     # Routing sync tracking
     managed_priority: int | None = None
     managed_weight: int | None = None
+    isolated_models: list[str] = Field(default_factory=list)
     last_applied_at: str | None = None
     last_transition_at: str | None = None
 

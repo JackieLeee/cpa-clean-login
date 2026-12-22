@@ -495,3 +495,73 @@ def test_active_only_background_quota_sync_skips_idle_and_cooldown(tmp_store: St
 
     asyncio.run(_run())
 
+
+def test_model_isolate_degrade_action_excludes_only_probe_model_and_restores(tmp_store: StateStore) -> None:
+    import asyncio
+    import json
+    import httpx
+
+    now = 1_800_000_000.0
+    patched_payloads: list[dict[str, object]] = []
+    cred: dict[str, object] = {
+        "name": "codex-m.json",
+        "provider": "codex",
+        "priority": 100,
+        "weight": 10,
+        "disabled": False,
+        "requires_sign_in": False,
+        "excluded_models": ["o3"],  # manual user exclusion must be preserved
+    }
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v8/management/credentials/fields" and request.method == "PATCH":
+            body = json.loads(request.content.decode("utf-8"))
+            patched_payloads.append(body)
+            for k in ("priority", "weight", "excluded_models"):
+                if k in body:
+                    cred[k] = body[k]
+            return httpx.Response(200, json={"status": "ok"})
+        return httpx.Response(404)
+
+    async def _run() -> None:
+        engine = ProtectionEngine(
+            tmp_store,
+            lambda: CPAClient("http://cpa.test", "k", transport=httpx.MockTransport(handler)),
+            now_fn=lambda: now,
+        )
+        cpa = engine._cpa_client_provider()
+        st = tmp_store.get_protection_state()
+        pol = ProtectionPolicy()
+        assert pol.health_probe.degrade_action == "model_isolate"
+
+        # 1. Audio rejected under model_isolate -> exclude ONLY probe model, preserve manual "o3", keep P=80 W=6
+        rec = ProtectionAccountRecord(cpa_name="codex-m.json", audio_status="unavailable")
+        d1 = compute_account_verdict(cred, rec, pol, now)
+        assert d1.state == "health_degraded"
+        assert d1.target_priority == 80
+        assert d1.target_weight == 6
+        assert d1.managed_excluded_models == ["gpt-6.3-astra"]
+        await engine._reconcile_routing(cpa, cred, rec, pol, now, st)
+        assert cred["priority"] == 80
+        assert cred["weight"] == 6
+        assert cred["excluded_models"] == ["o3", "gpt-6.3-astra"]
+        assert rec.isolated_models == ["gpt-6.3-astra"]
+
+        # 2. Recover to healthy -> remove managed "gpt-6.3-astra", keep manual "o3", restore P=100 W=10
+        rec.audio_status = "available"
+        await engine._reconcile_routing(cpa, cred, rec, pol, now, st)
+        assert cred["priority"] == 100
+        assert cred["weight"] == 10
+        assert cred["excluded_models"] == ["o3"]
+        assert rec.isolated_models == []
+
+        # 3. full_isolate mode drops whole account to P=0 W=0
+        pol_full = pol.model_copy(update={"health_probe": pol.health_probe.model_copy(update={"degrade_action": "full_isolate"})})
+        rec.audio_status = "unavailable"
+        d_full = compute_account_verdict(cred, rec, pol_full, now)
+        assert d_full.target_priority == 0
+        assert d_full.target_weight == 0
+        assert d_full.managed_excluded_models == []
+
+    asyncio.run(_run())
+

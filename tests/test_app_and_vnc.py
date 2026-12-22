@@ -62,10 +62,12 @@ class FakeCPAServer:
                 self.patched_calls.append(body)
                 for c in self.credentials:
                     if c["name"] == body["name"]:
-                        for k in ("proxy_url", "priority", "weight", "websockets"):
+                        for k in ("proxy_url", "priority", "weight", "websockets", "excluded_models"):
                             if k in body:
                                 c[k] = body[k]
                 return httpx.Response(200, json={"status": "ok"})
+            if path == "/v8/management/routing/model-definitions/codex":
+                return httpx.Response(200, json={"models": [{"id": "gpt-6.3-astra"}, {"id": "gpt-5.9-custom"}]})
             if path == "/v8/management/observability/logs":
                 if self.logs_disabled:
                     return httpx.Response(400, json={"error": "logging to file disabled"})
@@ -659,3 +661,32 @@ def test_in_window_chained_siwc_and_skip_and_cookie_flush(
         key2 = done2["result_account_key"]
         assert tmp_store.get_account(key2) is not None
         assert (tmp_store.profile_dir(key2) / "clean_closed.marker").read_text(encoding="utf-8") == "flushed"
+
+
+def test_codex_models_and_excluded_models_endpoints(tmp_store: StateStore) -> None:
+    fake_cpa = FakeCPAServer()
+    manager = SessionManager(
+        tmp_store,
+        cpa_client_factory=lambda base_url, key: CPAClient(base_url, key, transport=fake_cpa.transport()),
+    )
+    app = create_app(store=tmp_store, session_manager=manager)
+
+    with TestClient(app) as client:
+        assert client.get("/api/models/codex").status_code == 401
+        m_res = client.get("/api/models/codex", headers=_headers())
+        assert m_res.status_code == 200
+        models = m_res.json()["models"]
+        assert "gpt-6.3-astra" in models
+        assert "gpt-5.9-custom" in models
+
+        e_res = client.post(
+            "/api/accounts/codex-existing@example.com.json/excluded-models",
+            headers=_headers(),
+            json={"excluded_models": ["gpt-6.3-astra", "o3", "gpt-6.3-astra"]},
+        )
+        assert e_res.status_code == 200
+        assert e_res.json()["excluded_models"] == ["gpt-6.3-astra", "o3"]
+        assert fake_cpa.credentials[0]["excluded_models"] == ["gpt-6.3-astra", "o3"]
+
+        accts = client.get("/api/accounts", headers=_headers()).json()["accounts"]
+        assert accts[0]["excluded_models"] == ["gpt-6.3-astra", "o3"]

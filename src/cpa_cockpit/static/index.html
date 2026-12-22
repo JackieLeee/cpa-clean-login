@@ -49,6 +49,9 @@
       </nav>
 
       <div class="topbar-actions">
+        <button id="autoRefreshBtn" class="btn btn-ghost btn-sm auto-refresh-on" type="button" title="每 15 秒自动刷新当前页面（点击暂停/恢复）">
+          <span class="ar-dot"></span><span id="autoRefreshLabel">15s 自动</span>
+        </button>
         <button id="themeToggleBtn" class="btn btn-ghost" type="button" title="切换深浅色">主题</button>
         <button id="logoutBtn" class="btn btn-ghost" type="button">退出</button>
       </div>
@@ -208,6 +211,8 @@
 
         <!-- Sub-view 1: Overview & Quarantine Queue -->
         <div class="prot-subpanel" data-psubpanel="overview">
+          <div id="protWorkflowStage" class="workflow-stage-card"></div>
+
           <div class="defense-section">
             <div id="protectionDefensesGrid" class="defense-grid"></div>
             <div id="protectionDefenseActions" class="defense-actions-bar"></div>
@@ -335,13 +340,18 @@
                   <label><span>老号周额度刹车（%）</span><input id="ppOldWeekly" type="number" min="10" max="100"></label>
                   <label><span>5h 预警分流（%，0=关）</span><input id="ppFiveHourWarn" type="number" min="0" max="100"></label>
                   <label><span>5h 窗口刹车（%）</span><input id="ppFiveHour" type="number" min="10" max="100"></label>
-                  <label><span>5h 预警 Priority</span><input id="ppFiveHourWarnPrio" type="number" min="-1000" max="100000"></label>
-                  <label><span>5h 预警 Weight</span><input id="ppFiveHourWarnWeight" type="number" min="0" max="1000000"></label>
                 </div>
                 <label class="inline-check" style="margin-top:10px;">
                   <input id="ppQuotaActiveOnly" type="checkbox">
                   <span>后台定时仅探测有新请求的活跃账号（错峰防齐步脉冲，闲置号零请求）</span>
                 </label>
+                <details class="adv-accordion" style="margin-top:10px;">
+                  <summary>⚙️ 高级微调：5h 预警降权幅度</summary>
+                  <div class="form-grid-2" style="margin-top:8px;">
+                    <label><span>5h 预警 Priority</span><input id="ppFiveHourWarnPrio" type="number" min="-1000" max="100000"></label>
+                    <label><span>5h 预警 Weight</span><input id="ppFiveHourWarnWeight" type="number" min="0" max="1000000"></label>
+                  </div>
+                </details>
               </div>
 
               <div class="policy-card">
@@ -353,19 +363,24 @@
                   </label>
                 </div>
                 <div class="form-grid-2">
-                  <label><span>日志扫描间隔（秒）</span><input id="pp529Poll" type="number" min="5" max="300"></label>
-                  <label><span>滑动窗口（分钟）</span><input id="pp529Window" type="number" min="5" max="1440"></label>
-                  <label><span>去重间隔（秒）</span><input id="pp529Dedup" type="number" min="1" max="300"></label>
                   <label><span>触发静置阈值（0=关闭）</span><input id="pp529CooldownHits" type="number" min="0" max="50"></label>
+                  <label><span>滑动窗口（分钟）</span><input id="pp529Window" type="number" min="5" max="1440"></label>
                 </div>
-                <div class="tier-editor-head">
-                  <span class="muted" style="font-size:12px;">命中阶梯表</span>
-                  <button type="button" class="btn btn-ghost btn-sm" id="protAddTierBtn">+ 新增阶梯</button>
-                </div>
-                <table class="tier-editor-table">
-                  <thead><tr><th>最小命中</th><th>Priority</th><th>Weight</th><th style="width:64px;"></th></tr></thead>
-                  <tbody id="protTierRows"></tbody>
-                </table>
+                <details class="adv-accordion" style="margin-top:10px;">
+                  <summary>⚙️ 高级微调：扫描间隔 / 去重 / 命中阶梯表</summary>
+                  <div class="form-grid-2" style="margin-top:8px;">
+                    <label><span>日志扫描间隔（秒）</span><input id="pp529Poll" type="number" min="5" max="300"></label>
+                    <label><span>去重间隔（秒）</span><input id="pp529Dedup" type="number" min="1" max="300"></label>
+                  </div>
+                  <div class="tier-editor-head" style="margin-top:10px;">
+                    <span class="muted" style="font-size:12px;">命中阶梯表</span>
+                    <button type="button" class="btn btn-ghost btn-sm" id="protAddTierBtn">+ 新增阶梯</button>
+                  </div>
+                  <table class="tier-editor-table">
+                    <thead><tr><th>最小命中</th><th>Priority</th><th>Weight</th><th style="width:64px;"></th></tr></thead>
+                    <tbody id="protTierRows"></tbody>
+                  </table>
+                </details>
               </div>
 
               <div class="policy-card">
@@ -381,48 +396,70 @@
                   <label class="inline-check" style="margin-top:20px;"><input id="ppCooldownSkip" type="checkbox"><span>静置期间跳过巡检唤醒</span></label>
                   <label class="inline-check"><input id="ppAdjustPrio" type="checkbox"><span>允许自动写入 CPA 优先级</span></label>
                   <label class="inline-check"><input id="ppSyncWeight" type="checkbox"><span>同步调整 Weight</span></label>
-                  <label><span>正常 Priority</span><input id="ppNormPrio" type="number" min="-1000" max="100000"></label>
-                  <label><span>正常 Weight</span><input id="ppNormWeight" type="number" min="0" max="1000000"></label>
-                  <label><span>降权/休眠 Priority</span><input id="ppDegPrio" type="number" min="-1000" max="100000"></label>
-                  <label><span>降权/休眠 Weight</span><input id="ppDegWeight" type="number" min="0" max="1000000"></label>
                 </div>
-                <div class="alert alert-warn" style="margin:12px 0 0;padding:8px 10px;">
-                  <label class="inline-check" style="margin:0;">
-                    <input id="ppClearAffinity" type="checkbox">
-                    <span style="font-size:12px;"><strong>高危：</strong>降权时强清粘性会话（易致半截对话跨号连坐，推荐保持关闭）</span>
-                  </label>
-                </div>
+                <details class="adv-accordion" style="margin-top:10px;">
+                  <summary>⚙️ 高级微调：正常/休眠 Priority 与 Weight</summary>
+                  <div class="form-grid-2" style="margin-top:8px;">
+                    <label><span>正常 Priority</span><input id="ppNormPrio" type="number" min="-1000" max="100000"></label>
+                    <label><span>正常 Weight</span><input id="ppNormWeight" type="number" min="0" max="1000000"></label>
+                    <label><span>降权/休眠 Priority</span><input id="ppDegPrio" type="number" min="-1000" max="100000"></label>
+                    <label><span>降权/休眠 Weight</span><input id="ppDegWeight" type="number" min="0" max="1000000"></label>
+                  </div>
+                  <div class="alert alert-warn" style="margin:12px 0 0;padding:8px 10px;">
+                    <label class="inline-check" style="margin:0;">
+                      <input id="ppClearAffinity" type="checkbox">
+                      <span style="font-size:12px;"><strong>高危：</strong>降权时强清粘性会话（易致半截对话跨号连坐，推荐保持关闭）</span>
+                    </label>
+                  </div>
+                </details>
               </div>
 
               <div class="policy-card">
                 <div class="policy-card-head">
-                  <strong>4. 深度降智巡检与告警通知</strong>
+                  <strong>4. 深度降智巡检与模型分流</strong>
                   <label class="toggle-wrap" for="ppHealthEnabled">
                     <input id="ppHealthEnabled" type="checkbox" class="toggle-input">
                     <span class="toggle-track"><span class="toggle-thumb"></span></span>
                   </label>
                 </div>
                 <div class="form-grid-2">
+                  <label><span>探测模型</span>
+                    <select id="ppHealthModel">
+                      <option value="gpt-6.3-astra">gpt-6.3-astra</option>
+                    </select>
+                  </label>
+                  <label><span>异常处理方式</span>
+                    <select id="ppDegradeAction">
+                      <option value="model_isolate">仅隔离探测模型，其余模型可用（推荐）</option>
+                      <option value="full_isolate">整号摘流（P:0 W:0）</option>
+                    </select>
+                  </label>
                   <label><span>定时巡检间隔（分钟）</span><input id="ppHealthInterval" type="number" min="10" max="1440"></label>
-                  <label><span>探测模型</span><input id="ppHealthModel" type="text"></label>
                   <label><span>推理强度</span>
                     <select id="ppHealthEffort">
                       <option value="none">none</option><option value="low">low</option><option value="medium">medium</option>
                       <option value="high">high</option><option value="xhigh">xhigh</option><option value="max">max</option>
                     </select>
                   </label>
-                  <label><span>探测并发数</span><input id="ppHealthConc" type="number" min="1" max="10"></label>
-                  <label><span>糖果恢复等待（秒）</span><input id="ppHealthDelay" type="number" min="0" max="1800"></label>
-                  <div style="display:flex;flex-direction:column;gap:6px;justify-content:center;">
-                    <label class="inline-check"><input id="ppHealthAudio" type="checkbox"><span>启用音频探针</span></label>
-                    <label class="inline-check"><input id="ppHealthCandy" type="checkbox"><span>启用糖果 1+2</span></label>
-                    <label class="inline-check"><input id="ppHealthSkipFree" type="checkbox"><span>跳过 Free 账号</span></label>
+                  <div style="display:flex;flex-direction:column;gap:6px;justify-content:center;grid-column:1 / -1;">
+                    <div style="display:flex;gap:14px;flex-wrap:wrap;">
+                      <label class="inline-check"><input id="ppHealthAudio" type="checkbox"><span>启用音频探针</span></label>
+                      <label class="inline-check"><input id="ppHealthCandy" type="checkbox"><span>启用糖果 1+2</span></label>
+                      <label class="inline-check"><input id="ppHealthSkipFree" type="checkbox"><span>跳过 Free 账号</span></label>
+                    </div>
                   </div>
                 </div>
-                <div class="form-grid-2" style="margin-top:8px;">
-                  <label><span>包含匹配（每行一条）</span><textarea id="ppHealthInclude" rows="2" placeholder="留空表示全部"></textarea></label>
-                  <label><span>排除匹配（每行一条）</span><textarea id="ppHealthExclude" rows="2" placeholder="*free*"></textarea></label>
-                </div>
+                <details class="adv-accordion" style="margin-top:10px;">
+                  <summary>⚙️ 高级微调：模型隔离降权 / 并发 / 匹配过滤</summary>
+                  <div class="form-grid-2" style="margin-top:8px;">
+                    <label><span>隔离后其余模型 Priority</span><input id="ppDegradeFallbackPrio" type="number" min="-1000" max="100000"></label>
+                    <label><span>隔离后其余模型 Weight</span><input id="ppDegradeFallbackWeight" type="number" min="0" max="1000000"></label>
+                    <label><span>探测并发数</span><input id="ppHealthConc" type="number" min="1" max="10"></label>
+                    <label><span>糖果恢复等待（秒）</span><input id="ppHealthDelay" type="number" min="0" max="1800"></label>
+                    <label><span>包含匹配（每行一条）</span><textarea id="ppHealthInclude" rows="2" placeholder="留空表示全部"></textarea></label>
+                    <label><span>排除匹配（每行一条）</span><textarea id="ppHealthExclude" rows="2" placeholder="*free*"></textarea></label>
+                  </div>
+                </details>
                 <div class="settings-section-label" style="margin-top:12px;">告警通道（ntfy / Bark）</div>
                 <div class="form-grid-2">
                   <label><span>ntfy Server</span><input id="ppNtfyServer" type="url" placeholder="https://ntfy.sh"></label>
@@ -494,7 +531,9 @@
             </div>
             <div class="eval-params">
               <input id="evalSearchInput" type="search" class="search-input" style="width:170px;" placeholder="搜索账号…">
-              <input id="candyModelInput" type="text" value="gpt-6.3-astra" title="评测模型" style="width:136px;padding:5px 8px;font-size:12px;">
+              <select id="candyModelInput" title="评测模型" style="width:154px;padding:5px 8px;font-size:12px;">
+                <option value="gpt-6.3-astra">gpt-6.3-astra</option>
+              </select>
               <select id="candyEffortSelect" title="推理强度" style="width:86px;padding:5px 7px;font-size:12px;">
                 <option value="none">none</option>
                 <option value="low" selected>low</option>

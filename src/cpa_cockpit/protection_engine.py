@@ -17,7 +17,7 @@ import random
 import re
 import time
 from collections import deque
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Callable
 
@@ -512,6 +512,7 @@ class ArbiterDecision:
     window_529_hits: int
     in_cooldown: bool
     quota_throttled: bool
+    managed_excluded_models: list[str] = field(default_factory=list)
 
 
 def compute_account_verdict(
@@ -617,10 +618,42 @@ def compute_account_verdict(
             h_reasons.append("音频拒收")
         if rec.candy_status == "degraded":
             h_reasons.append("糖果降智")
+        base_reason = " + ".join(h_reasons) or "健康巡检异常"
+
+        if policy.health_probe.degrade_action == "model_isolate":
+            target_model = (policy.health_probe.model or "gpt-6.3-astra").strip()
+            p_val = min(norm_p, policy.health_probe.degrade_fallback_priority)
+            w_val = min(norm_w, policy.health_probe.degrade_fallback_weight) if norm_w is not None else None
+            extra_notes: list[str] = []
+            if window_hits > 0:
+                tier = resolve_tier(window_hits, policy.overload_529.tiers)
+                p_val = min(p_val, tier.priority)
+                if w_val is not None:
+                    w_val = min(w_val, tier.weight)
+                extra_notes.append(f"529×{window_hits}")
+            if is_account_five_hour_soft_yield(rec, policy, now_ts):
+                p_val = min(p_val, policy.quota_guard.five_hour_warn_priority)
+                if w_val is not None:
+                    w_val = min(w_val, policy.quota_guard.five_hour_warn_weight)
+                extra_notes.append("5h预警分流")
+            suffix = f"（叠加 {' / '.join(extra_notes)}）" if extra_notes else ""
+            return ArbiterDecision(
+                state="health_degraded",
+                label=f"已隔离 {target_model}",
+                reason=f"{base_reason} → 仅屏蔽 {target_model}，其余模型正常分流{suffix}",
+                target_priority=p_val,
+                target_weight=w_val,
+                controllable=True,
+                window_529_hits=window_hits,
+                in_cooldown=False,
+                quota_throttled=False,
+                managed_excluded_models=[target_model],
+            )
+
         return ArbiterDecision(
             state="health_degraded",
             label=VERDICT_LABELS["health_degraded"],
-            reason=" + ".join(h_reasons) or "健康巡检异常",
+            reason=base_reason,
             target_priority=deg_p,
             target_weight=deg_w,
             controllable=True,
@@ -936,20 +969,40 @@ class ProtectionEngine:
         target_p = decision.target_priority
         target_w = decision.target_weight
 
+        cur_excl = [str(m).strip() for m in (cred.get("excluded_models") or []) if str(m).strip()]
+        prev_managed = set(rec.isolated_models or [])
+        want_managed = [m for m in (decision.managed_excluded_models or []) if m]
+        desired_excl = [m for m in cur_excl if (m not in prev_managed) or (m in want_managed)]
+        for m in want_managed:
+            if m not in desired_excl:
+                desired_excl.append(m)
+
         need_p = cur_prio != target_p
         need_w = target_w is not None and cur_weight != target_w
-        if not (need_p or need_w):
+        need_excl = desired_excl != cur_excl
+        if not (need_p or need_w or need_excl):
             return None
 
-        await cpa.patch_credential_routing(cpa_name, priority=target_p, weight=target_w)
-        # Keep in-memory cred synced for subsequent callers in the same batch
-        cred["priority"] = target_p
-        if target_w is not None:
-            cred["weight"] = target_w
+        if need_p or need_w:
+            await cpa.patch_credential_routing(cpa_name, priority=target_p, weight=target_w)
+            # Keep in-memory cred synced for subsequent callers in the same batch
+            cred["priority"] = target_p
+            if target_w is not None:
+                cred["weight"] = target_w
+
+        excl_note = ""
+        if need_excl:
+            try:
+                await cpa.patch_credential_excluded_models(cpa_name, desired_excl)
+                cred["excluded_models"] = list(desired_excl)
+                rec.isolated_models = list(want_managed)
+                excl_note = f"，模型屏蔽={desired_excl or '无'}"
+            except Exception as excl_exc:
+                excl_note = f"，模型屏蔽同步失败({excl_exc})"
 
         is_degrade = target_p < cur_prio or (
             target_p == cur_prio and target_w is not None and target_w < cur_weight
-        )
+        ) or len(want_managed) > len(prev_managed)
         affinity_note = ""
         if is_degrade and policy.routing.clear_affinity_on_degrade:
             try:
@@ -966,7 +1019,7 @@ class ProtectionEngine:
 
         reason_text = reason_override or decision.reason
         w_note = f", W {cur_weight}→{target_w}" if target_w is not None else ""
-        line = f"{cpa_name}：P {cur_prio}→{target_p}{w_note}（{reason_text}）{affinity_note}"
+        line = f"{cpa_name}：P {cur_prio}→{target_p}{w_note}{excl_note}（{reason_text}）{affinity_note}"
         self._append_event(
             st,
             ProtectionEvent(

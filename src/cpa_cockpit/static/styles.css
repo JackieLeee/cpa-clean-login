@@ -2023,6 +2023,256 @@ input[type="checkbox"] { accent-color: var(--accent); }
   font-weight: 600;
 }
 
+/* ---- Auto-Refresh Pill ---- */
+#autoRefreshBtn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+.ar-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--muted);
+  display: inline-block;
+  transition: background-color 0.2s ease, box-shadow 0.2s ease;
+}
+#autoRefreshBtn.auto-refresh-on .ar-dot {
+  background: var(--ok);
+  box-shadow: 0 0 0 0 rgba(34, 197, 94, 0.55);
+  animation: wfPulse 2s ease-out infinite;
+}
+#autoRefreshBtn.auto-refresh-off {
+  opacity: 0.7;
+}
+
+/* ---- Expert Accordion (Simplified Policy UI) ---- */
+.adv-accordion {
+  border: 1px dashed var(--border);
+  border-radius: 10px;
+  padding: 8px 12px;
+  background: rgba(148, 163, 184, 0.04);
+  transition: border-color 0.16s ease, background 0.16s ease;
+}
+.adv-accordion[open] {
+  border-style: solid;
+  border-color: rgba(56, 189, 248, 0.35);
+  background: rgba(56, 189, 248, 0.03);
+}
+.adv-accordion summary {
+  cursor: pointer;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--muted);
+  list-style: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  user-select: none;
+}
+.adv-accordion summary::-webkit-details-marker { display: none; }
+.adv-accordion summary::after {
+  content: '展开';
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--accent);
+}
+.adv-accordion[open] summary::after {
+  content: '收起';
+}
+
+/* ---- Per-account Excluded Models Checkbox Grid ---- */
+.model-check-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px 10px;
+  margin-top: 6px;
+  padding: 9px 10px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--bg);
+  max-height: 170px;
+  overflow-y: auto;
+}
+.model-check-item {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 12px;
+  cursor: pointer;
+  padding: 3px 5px;
+  border-radius: 6px;
+  transition: background-color 0.12s ease;
+}
+.model-check-item:hover { background: var(--surface-2); }
+.model-check-item input { width: auto; }
+.model-check-item code { font-size: 11.5px; }
+
+/* ---- Live Animated Workflow Pipeline ---- */
+@keyframes wfFlowDash {
+  to { stroke-dashoffset: -28; }
+}
+@keyframes wfPulse {
+  0% { box-shadow: 0 0 0 0 rgba(34, 197, 94, 0.5); }
+  70% { box-shadow: 0 0 0 6px rgba(34, 197, 94, 0); }
+  100% { box-shadow: 0 0 0 0 rgba(34, 197, 94, 0); }
+}
+@keyframes wfPacketGlow {
+  0%, 100% { box-shadow: 0 0 0 1px var(--accent), 0 0 18px rgba(56, 189, 248, 0.28); }
+  50% { box-shadow: 0 0 0 2px var(--accent), 0 0 26px rgba(56, 189, 248, 0.48); }
+}
+
+.workflow-stage-card {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  padding: 14px 16px;
+  margin-bottom: 14px;
+  position: relative;
+  overflow: hidden;
+}
+.wf-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin-bottom: 12px;
+}
+.wf-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13.5px;
+  font-weight: 700;
+}
+.wf-live-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 10.5px;
+  font-weight: 700;
+  color: var(--ok);
+  background: rgba(34, 197, 94, 0.12);
+  border: 1px solid rgba(34, 197, 94, 0.3);
+  border-radius: 999px;
+  padding: 2px 8px;
+}
+.wf-live-pill .ar-dot {
+  background: var(--ok);
+  animation: wfPulse 1.8s ease-out infinite;
+}
+.wf-canvas {
+  display: flex;
+  align-items: stretch;
+  gap: 0;
+  overflow-x: auto;
+  padding: 4px 2px 8px;
+}
+.wf-node {
+  flex: 1 0 148px;
+  min-width: 142px;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  padding: 10px 11px;
+  text-align: left;
+  color: var(--text);
+  cursor: pointer;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  transition: transform 0.16s ease, border-color 0.16s ease, box-shadow 0.2s ease, background 0.16s ease;
+}
+.wf-node:hover {
+  transform: translateY(-2px);
+  border-color: var(--accent);
+}
+.wf-node.wf-ok { border-top: 3px solid var(--ok); }
+.wf-node.wf-cyan { border-top: 3px solid #38bdf8; }
+.wf-node.wf-warn { border-top: 3px solid var(--warn); }
+.wf-node.wf-purple { border-top: 3px solid #a855f7; }
+.wf-node.wf-danger { border-top: 3px solid var(--danger); }
+.wf-node.wf-active-sim {
+  transform: translateY(-3px) scale(1.02);
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  animation: wfPacketGlow 0.9s ease-in-out infinite;
+}
+.wf-node-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+.wf-icon {
+  font-size: 16px;
+  line-height: 1;
+}
+.wf-count {
+  font-size: 13px;
+  font-weight: 800;
+  font-variant-numeric: tabular-nums;
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: var(--surface-2);
+}
+.wf-node-title {
+  font-size: 12.5px;
+  font-weight: 700;
+}
+.wf-node-desc {
+  font-size: 11px;
+  color: var(--muted);
+  line-height: 1.38;
+}
+.wf-connector {
+  flex: 0 0 34px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+.wf-connector svg {
+  width: 34px;
+  height: 24px;
+  overflow: visible;
+}
+.wf-flow-line {
+  stroke: var(--accent);
+  stroke-width: 2;
+  stroke-dasharray: 6 8;
+  stroke-linecap: round;
+  opacity: 0.72;
+  animation: wfFlowDash 1.2s linear infinite;
+}
+.wf-flow-line.active-sim {
+  stroke: #34d399;
+  stroke-width: 3;
+  opacity: 1;
+  animation-duration: 0.45s;
+}
+.wf-sim-bar {
+  margin-top: 8px;
+  padding: 7px 11px;
+  border-radius: 9px;
+  border: 1px solid var(--border);
+  background: var(--bg);
+  font-size: 12px;
+  color: var(--muted);
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 32px;
+  transition: border-color 0.2s ease, color 0.2s ease, background 0.2s ease;
+}
+.wf-sim-bar.running {
+  border-color: rgba(56, 189, 248, 0.45);
+  background: var(--accent-soft);
+  color: var(--text);
+}
+
 input:-webkit-autofill,
 input:-webkit-autofill:hover,
 input:-webkit-autofill:focus,

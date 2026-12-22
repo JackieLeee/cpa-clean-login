@@ -603,6 +603,7 @@ async def test_priority_guard_does_not_clobber_health_degraded_accounts(tmp_stor
 
     pst = tmp_store.get_protection_state()
     pst.policy.routing.adjust_priority = True
+    pst.policy.health_probe.degrade_action = "full_isolate"
     pst.accounts["codex-audio-bad+1@icloud.com-plus.json"] = ProtectionAccountRecord(
         cpa_name="codex-audio-bad+1@icloud.com-plus.json",
         audio_status="unavailable",

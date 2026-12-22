@@ -113,6 +113,20 @@ def _infer_requires_sign_in(item: dict[str, Any]) -> bool:
     return False
 
 
+DEFAULT_CODEX_MODELS: list[str] = [
+    "gpt-6.3-astra",
+    "gpt-5.4",
+    "gpt-5.3-codex",
+    "gpt-5.2-codex",
+    "gpt-5.1-codex-max",
+    "gpt-5.1-codex",
+    "gpt-5.1-codex-mini",
+    "gpt-5-codex",
+    "o4-mini",
+    "o3",
+]
+
+
 def _normalize_credential_item(item: dict[str, Any]) -> dict[str, Any]:
     id_token = item.get("id_token") if isinstance(item.get("id_token"), dict) else {}
     name = str(item.get("name") or item.get("id") or "").strip()
@@ -155,6 +169,11 @@ def _normalize_credential_item(item: dict[str, Any]) -> dict[str, Any]:
         "status_message": item.get("status_message"),
         "last_error": item.get("last_error"),
         "model_states": model_states,
+        "excluded_models": [
+            str(m).strip()
+            for m in (item.get("excluded_models") or item.get("excluded-models") or [])
+            if str(m).strip()
+        ],
         "requires_sign_in": _infer_requires_sign_in(item),
         "last_refresh": item.get("last_refresh"),
         "created_at": item.get("created_at"),
@@ -426,6 +445,56 @@ class CPAClient:
         if not fields:
             raise CPAClientError("Either priority or weight must be provided")
         return await self.patch_credential_fields(name, fields)
+
+    async def patch_credential_excluded_models(
+        self,
+        name: str,
+        excluded_models: list[str],
+    ) -> dict[str, Any]:
+        """Update per-credential excluded_models list via PATCH /v8/management/credentials/fields."""
+        clean_list: list[str] = []
+        seen: set[str] = set()
+        for m in excluded_models or []:
+            cm = str(m).strip()
+            if cm and cm not in seen:
+                seen.add(cm)
+                clean_list.append(cm)
+        return await self.patch_credential_fields(name, {"excluded_models": clean_list})
+
+    async def list_codex_models(self) -> list[str]:
+        """Fetch Codex model IDs from CPA v8 runtime definitions merged with curated defaults."""
+        discovered: list[str] = []
+        try:
+            async with self._client() as client:
+                resp = await client.get("/v8/management/routing/model-definitions/codex")
+                if resp.status_code < 400 and resp.content:
+                    data = resp.json()
+                    raw_items: list[Any] = []
+                    if isinstance(data, list):
+                        raw_items = data
+                    elif isinstance(data, dict):
+                        for key in ("models", "definitions", "data", "items"):
+                            val = data.get(key)
+                            if isinstance(val, list):
+                                raw_items = val
+                                break
+                    for item in raw_items:
+                        if isinstance(item, str) and item.strip():
+                            discovered.append(item.strip())
+                        elif isinstance(item, dict):
+                            mid = str(item.get("id") or item.get("name") or item.get("model") or "").strip()
+                            if mid:
+                                discovered.append(mid)
+        except Exception:
+            pass
+
+        merged: list[str] = []
+        seen: set[str] = set()
+        for m in [*DEFAULT_CODEX_MODELS, *discovered]:
+            if m and m not in seen:
+                seen.add(m)
+                merged.append(m)
+        return merged
 
     async def fetch_observability_logs(
         self,

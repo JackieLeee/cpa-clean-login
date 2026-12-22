@@ -29,6 +29,7 @@ from .credentials_vault import (
 )
 from .models import (
     AccountBindRequest,
+    AccountExcludedModelsRequest,
     AccountRoutingUpdateRequest,
     ClashYamlImportRequest,
     EmailCodeFetchRequest,
@@ -399,6 +400,22 @@ def create_app(
         if not deleted:
             raise HTTPException(status_code=404, detail="Account isolation record not found")
         return {"deleted": True}
+
+    @app.get("/api/models/codex", dependencies=[Depends(require_admin)])
+    async def api_list_codex_models() -> dict[str, Any]:
+        models = await manager.get_cpa_client().list_codex_models()
+        return {"models": models}
+
+    @app.post("/api/accounts/{cpa_name}/excluded-models", dependencies=[Depends(require_admin)])
+    async def api_account_excluded_models(
+        cpa_name: str,
+        body: AccountExcludedModelsRequest,
+    ) -> dict[str, Any]:
+        clean = [str(m).strip() for m in (body.excluded_models or []) if str(m).strip()]
+        dedup = list(dict.fromkeys(clean))
+        await manager.get_cpa_client().patch_credential_excluded_models(cpa_name, dedup)
+        manager.invalidate_cpa_cache()
+        return {"ok": True, "cpa_name": cpa_name, "excluded_models": dedup}
 
     @app.post("/api/accounts/{cpa_name}/routing", dependencies=[Depends(require_admin)])
     async def api_set_account_routing(cpa_name: str, body: AccountRoutingUpdateRequest) -> dict[str, Any]:

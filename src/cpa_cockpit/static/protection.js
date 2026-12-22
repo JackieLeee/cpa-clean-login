@@ -4,7 +4,9 @@
 // dynamic 529 tier editor, and filterable event timeline.
 
 export function createProtectionController(ctx) {
-  const { $, api, escapeHtml, showToast, openModal, closeModal, onReloadAccounts } = ctx;
+  const { $, api, escapeHtml, showToast, openModal, closeModal, onReloadAccounts, onSwitchTab } = ctx;
+  let wfSimTimer = null;
+  let wfSimRound = 0;
 
   let subTab = 'overview';
   let eventCategory = 'all';
@@ -334,9 +336,159 @@ export function createProtectionController(ctx) {
     );
   }
 
+  function renderWorkflowStage() {
+    const stage = $('protWorkflowStage');
+    const snap = localState.snapshot;
+    if (!stage || !snap) return;
+    const pol = snap.policy || {};
+    const qg = pol.quota_guard || {};
+    const hp = pol.health_probe || {};
+    const counts = snap.counts || {};
+    const accts = Object.values(snap.accounts || {});
+    const total = accts.length;
+    const modelName = hp.model || 'gpt-6.3-astra';
+    const isModelIso = (hp.degrade_action || 'model_isolate') === 'model_isolate';
+
+    let fiveHourYield = 0;
+    let modelIsolated = 0;
+    for (const a of accts) {
+      if (a.protection_label === '5h 预警分流') fiveHourYield += 1;
+      if ((a.isolated_models || []).length > 0) modelIsolated += 1;
+    }
+    const healthyFull = Math.max(0, (counts.healthy || 0) - fiveHourYield);
+    const overloadCnt = counts.overload_529 || 0;
+    const quarantineCnt = (counts.cooldown || 0) + (counts.quota_brake || 0);
+    const healthBadCnt = counts.health_degraded || 0;
+
+    const arrowSvg = (idx) => `<div class="wf-connector" data-wf-edge="${idx}">
+      <svg viewBox="0 0 34 24" aria-hidden="true">
+        <line x1="2" y1="12" x2="26" y2="12" class="wf-flow-line" data-wf-line="${idx}"></line>
+        <polyline points="21,7 28,12 21,17" fill="none" stroke="var(--accent)" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" opacity="0.85"></polyline>
+      </svg>
+    </div>`;
+
+    stage.innerHTML = `
+      <div class="wf-header">
+        <div class="wf-title">
+          <span>智能风控与分流实时流水线</span>
+          <span class="wf-live-pill"><span class="ar-dot"></span>LIVE</span>
+        </div>
+        <div class="btn-row">
+          <button type="button" class="btn btn-secondary btn-sm" id="protWfSimBtn">▶ 模拟请求流转</button>
+        </div>
+      </div>
+      <div class="wf-canvas">
+        <button type="button" class="wf-node wf-cyan" data-wf-step="0" data-wf-jump="accounts">
+          <div class="wf-node-head"><span class="wf-icon">🚪</span><span class="wf-count">${total}</span></div>
+          <div class="wf-node-title">1. CPA 网关入口</div>
+          <div class="wf-node-desc">会话粘性锁定 · 防跨号连坐</div>
+        </button>
+        ${arrowSvg(0)}
+        <button type="button" class="wf-node wf-warn" data-wf-step="1" data-wf-jump="policy">
+          <div class="wf-node-head"><span class="wf-icon">🛡️</span><span class="wf-count">${fiveHourYield + overloadCnt}</span></div>
+          <div class="wf-node-title">2. 5h / 529 闸门</div>
+          <div class="wf-node-desc">5h ${qg.five_hour_warn_pct ?? 65}%→${qg.five_hour_limit_pct ?? 80}% · 活跃增量探测</div>
+        </button>
+        ${arrowSvg(1)}
+        <button type="button" class="wf-node wf-cyan" data-wf-step="2" data-wf-jump="policy">
+          <div class="wf-node-head"><span class="wf-icon">🩺</span><span class="wf-count">${healthBadCnt}</span></div>
+          <div class="wf-node-title">3. 音频/糖果分诊</div>
+          <div class="wf-node-desc">探测 <code>${escapeHtml(modelName)}</code></div>
+        </button>
+        ${arrowSvg(2)}
+        <button type="button" class="wf-node wf-ok" data-wf-step="3" data-wf-jump="accounts">
+          <div class="wf-node-head"><span class="wf-icon">🔀</span><span class="wf-count">${healthyFull}${modelIsolated ? ` / ${modelIsolated}分流` : ''}</span></div>
+          <div class="wf-node-title">4. 模型分流器</div>
+          <div class="wf-node-desc">${isModelIso ? `异常仅屏蔽旗舰，其余模型继续服务` : '异常整号摘流（P:0 W:0）'}</div>
+        </button>
+        ${arrowSvg(3)}
+        <button type="button" class="wf-node wf-purple" data-wf-step="4" data-wf-jump="quarantine">
+          <div class="wf-node-head"><span class="wf-icon">🌙</span><span class="wf-count">${quarantineCnt}</span></div>
+          <div class="wf-node-title">5. 静置恢复池</div>
+          <div class="wf-node-desc">触顶/过载休眠，到期自动回归</div>
+        </button>
+      </div>
+      <div id="protWfSimBar" class="wf-sim-bar">
+        <span>💡 点击任意节点快速跳转，或点右上角 <strong>「模拟请求流转」</strong> 观看请求如何避开异常与耗尽账号。</span>
+      </div>`;
+
+    stage.querySelectorAll('.wf-node[data-wf-jump]').forEach((node) => {
+      node.addEventListener('click', () => {
+        const target = node.dataset.wfJump;
+        if (target === 'policy') setSubTab('policy');
+        else if (target === 'accounts' && onSwitchTab) onSwitchTab('accounts');
+        else if (target === 'quarantine') {
+          document.getElementById('protQuarantineBody')?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        }
+      });
+    });
+
+    stage.querySelector('#protWfSimBtn')?.addEventListener('click', () => runWorkflowSimulation(modelName, isModelIso));
+  }
+
+  function runWorkflowSimulation(modelName, isModelIso) {
+    const stage = $('protWorkflowStage');
+    const bar = $('protWfSimBar');
+    if (!stage || !bar) return;
+    if (wfSimTimer) {
+      clearInterval(wfSimTimer);
+      wfSimTimer = null;
+    }
+    const isFallbackScenario = wfSimRound % 2 === 1;
+    wfSimRound += 1;
+
+    const steps = isFallbackScenario
+      ? [
+          { node: 0, edge: -1, text: `📥 收到新请求（模型 ${modelName}），正在按会话粘性挑选账号…` },
+          { node: 1, edge: 0, text: `🛡️ 账号 A 的 5h 已用 72% 触发预警分流（自动降权），新会话平滑转向空闲账号 B！` },
+          { node: 2, edge: 1, text: `🩺 发现账号 B 对 ${modelName} 音频探针拒收…` },
+          {
+            node: 3,
+            edge: 2,
+            text: isModelIso
+              ? `🔀 模型分流生效：账号 B 仅屏蔽 ${modelName}（仍可跑 gpt-5.4 / codex），本次请求自动路由至健康旗舰账号 C ✓`
+              : `🔀 整号摘流生效：账号 B 已切 P:0 W:0，请求切换至健康账号 C ✓`,
+          },
+          { node: 4, edge: 3, text: `🌙 模拟完成：满额/多次 529 账号留在静置池养号，窗口重置后自动满血回归！` },
+        ]
+      : [
+          { node: 0, edge: -1, text: `📥 收到新 Codex 会话请求，CPA 网关绑定粘性账号，严防跨号连坐…` },
+          { node: 1, edge: 0, text: `🛡️ 5h / 周额度余量充裕，近窗口 529 = 0，绿灯放行！` },
+          { node: 2, edge: 1, text: `🩺 音频探针 + 糖果推理全部通过，状态满血！` },
+          { node: 3, edge: 2, text: `🔀 直达旗舰通道（P:100 W:10），高速响应并持续复用会话缓存 ✓` },
+        ];
+
+    const clearHighlights = () => {
+      stage.querySelectorAll('.wf-node').forEach((n) => n.classList.remove('wf-active-sim'));
+      stage.querySelectorAll('.wf-flow-line').forEach((l) => l.classList.remove('active-sim'));
+    };
+
+    let idx = 0;
+    const tick = () => {
+      clearHighlights();
+      if (idx >= steps.length) {
+        clearInterval(wfSimTimer);
+        wfSimTimer = null;
+        bar.classList.remove('running');
+        return;
+      }
+      const cur = steps[idx];
+      stage.querySelector(`.wf-node[data-wf-step="${cur.node}"]`)?.classList.add('wf-active-sim');
+      if (cur.edge >= 0) {
+        stage.querySelector(`.wf-flow-line[data-wf-line="${cur.edge}"]`)?.classList.add('active-sim');
+      }
+      bar.classList.add('running');
+      bar.textContent = cur.text;
+      idx += 1;
+    };
+    tick();
+    wfSimTimer = setInterval(tick, 1450);
+  }
+
   function renderOverview() {
     const snap = localState.snapshot;
     if (!snap) return;
+    renderWorkflowStage();
     const pol = snap.policy || {};
     const sc = snap.schedulers || {};
 
@@ -601,7 +753,18 @@ export function createProtectionController(ctx) {
     const hp = pol.health_probe || {};
     setChk('ppHealthEnabled', hp.enabled);
     setVal('ppHealthInterval', hp.interval_minutes ?? 180);
-    setVal('ppHealthModel', hp.model || 'gpt-6.3-astra');
+    const modelSel = $('ppHealthModel');
+    const desiredModel = hp.model || 'gpt-6.3-astra';
+    if (modelSel && !Array.from(modelSel.options).some((o) => o.value === desiredModel)) {
+      const opt = document.createElement('option');
+      opt.value = desiredModel;
+      opt.textContent = desiredModel;
+      modelSel.prepend(opt);
+    }
+    setVal('ppHealthModel', desiredModel);
+    setVal('ppDegradeAction', hp.degrade_action || 'model_isolate');
+    setVal('ppDegradeFallbackPrio', hp.degrade_fallback_priority ?? 80);
+    setVal('ppDegradeFallbackWeight', hp.degrade_fallback_weight ?? 6);
     setVal('ppHealthEffort', hp.effort || 'low');
     setChk('ppHealthAudio', hp.enable_audio_probe !== false);
     setChk('ppHealthCandy', hp.enable_candy_eval !== false);
@@ -677,6 +840,9 @@ export function createProtectionController(ctx) {
           enabled: $('ppHealthEnabled').checked,
           interval_minutes: Number($('ppHealthInterval').value),
           model: $('ppHealthModel').value.trim() || 'gpt-6.3-astra',
+          degrade_action: $('ppDegradeAction')?.value || 'model_isolate',
+          degrade_fallback_priority: Number($('ppDegradeFallbackPrio')?.value ?? 80),
+          degrade_fallback_weight: Number($('ppDegradeFallbackWeight')?.value ?? 6),
           effort: $('ppHealthEffort').value,
           enable_audio_probe: $('ppHealthAudio').checked,
           enable_candy_eval: $('ppHealthCandy').checked,

@@ -53,6 +53,10 @@ const state = {
   token: storageGet(TOKEN_STORAGE_KEY, ''),
   accounts: [],
   proxies: [],
+  codexModels: ['gpt-6.3-astra', 'gpt-5.4', 'gpt-5.3-codex', 'gpt-5.2-codex', 'gpt-5.1-codex-max', 'gpt-5.1-codex', 'gpt-5.1-codex-mini', 'gpt-5-codex', 'o4-mini', 'o3'],
+  autoRefresh: storageGet('cpa_cockpit_auto_refresh', 'on') !== 'off',
+  autoRefreshTimer: null,
+  lastAutoRefreshAt: 0,
   recommendedProxyId: null,
   vaultList: [],
   activeVault: null,
@@ -342,7 +346,69 @@ function initProtectionController() {
     openModal,
     closeModal,
     onReloadAccounts: () => loadAccounts({ refreshProtection: false }),
+    onSwitchTab: (tabName) => switchTab(tabName),
   });
+}
+
+function populateModelSelect(selectEl, models, preferred = '') {
+  if (!selectEl) return;
+  const keepVal = preferred || selectEl.value || models[0] || 'gpt-6.3-astra';
+  const merged = [...models];
+  if (keepVal && !merged.includes(keepVal)) merged.unshift(keepVal);
+  selectEl.innerHTML = merged
+    .map((m) => `<option value="${escapeHtml(m)}" ${m === keepVal ? 'selected' : ''}>${escapeHtml(m)}</option>`)
+    .join('');
+}
+
+async function loadCodexModels() {
+  try {
+    const data = await api('/api/models/codex');
+    if (Array.isArray(data.models) && data.models.length) {
+      state.codexModels = data.models;
+    }
+  } catch {}
+  populateModelSelect($('candyModelInput'), state.codexModels);
+  const policyModel = state.protection?.policy?.health_probe?.model || $('ppHealthModel')?.value || '';
+  populateModelSelect($('ppHealthModel'), state.codexModels, policyModel);
+}
+
+function updateAutoRefreshBtn() {
+  const btn = $('autoRefreshBtn');
+  const lbl = $('autoRefreshLabel');
+  if (!btn) return;
+  btn.classList.toggle('auto-refresh-on', state.autoRefresh);
+  btn.classList.toggle('auto-refresh-off', !state.autoRefresh);
+  if (lbl) lbl.textContent = state.autoRefresh ? '15s 自动' : '已暂停';
+}
+
+async function triggerActiveTabRefresh() {
+  if (!state.token || !state.autoRefresh || document.visibilityState !== 'visible') return;
+  const modalOpen = !$('modalBackdrop')?.classList.contains('hidden');
+  const drawerOpen = Boolean(state.drawer?.cpaName);
+  const tag = (document.activeElement?.tagName || '').toUpperCase();
+  if (modalOpen || drawerOpen || ['INPUT', 'TEXTAREA', 'SELECT'].includes(tag)) return;
+  const activePanel = document.querySelector('.tab-panel.active');
+  if (!activePanel) return;
+  state.lastAutoRefreshAt = Date.now();
+  try {
+    if (activePanel.id === 'tab-accounts') {
+      await loadAccounts({ refreshProtection: true });
+    } else if (activePanel.id === 'tab-protection') {
+      await protectionCtrl?.load({ includeAudit: false });
+    } else if (activePanel.id === 'tab-proxies') {
+      await loadProxies();
+    } else if (activePanel.id === 'tab-eval') {
+      await loadCandyEval();
+    }
+  } catch {}
+}
+
+function startAutoRefreshLoop() {
+  clearInterval(state.autoRefreshTimer);
+  updateAutoRefreshBtn();
+  state.autoRefreshTimer = setInterval(() => {
+    triggerActiveTabRefresh();
+  }, 15000);
 }
 
 // ---- Render Accounts ----
@@ -857,6 +923,10 @@ function renderAccounts() {
         : a.candy_status === 'degraded'
         ? `<span class="pill pill-danger pill-xs" title="${escapeHtml(a.candy_message || '糖果三次答错')}">降智</span>`
         : '';
+      const exclList = Array.isArray(a.excluded_models) ? a.excluded_models : [];
+      const exclBadge = exclList.length
+        ? `<span class="pill pill-warn pill-xs" title="已屏蔽模型：${escapeHtml(exclList.join(', '))}">屏蔽${exclList.length}模型</span>`
+        : '';
       const routingHtml = `
         <div class="routing-inline">
           <div class="routing-row">
@@ -865,7 +935,7 @@ function renderAccounts() {
           </div>
           <div class="routing-row">
             <span class="pill ${hitsCls} pill-xs" title="${escapeHtml(lastHitTitle)}">529:${hitsW}</span>
-            ${healthBadge}${lockBadge}
+            ${healthBadge}${lockBadge}${exclBadge}
           </div>
         </div>`;
 
@@ -1675,8 +1745,19 @@ function proxyOptionsHtml(selectedId = '') {
 }
 
 function openRoutingModal(acct) {
+  const curExcl = new Set((acct.excluded_models || []).map((m) => String(m).trim()).filter(Boolean));
+  const modelChoices = Array.from(new Set([...(state.codexModels || []), ...curExcl]));
+  const modelChecksHtml = modelChoices
+    .map((m) => {
+      const checked = curExcl.has(m) ? 'checked' : '';
+      return `<label class="model-check-item">
+        <input type="checkbox" class="rt-excl-cb" value="${escapeHtml(m)}" ${checked}>
+        <code>${escapeHtml(m)}</code>
+      </label>`;
+    })
+    .join('');
   openModal(
-    `调度优先级 / 权重 — ${acct.email || acct.cpa_name}`,
+    `调度优先级 / 模型分流 — ${acct.email || acct.cpa_name}`,
     `<form id="routingForm">
       <div class="muted" style="font-size:12px;">
         近窗口 529：<strong>${acct.hits_529_window ?? 0}</strong> 次 · 近 24h：<strong>${acct.hits_529_24h ?? 0}</strong> 次
@@ -1693,6 +1774,10 @@ function openRoutingModal(acct) {
         <input id="rtLocked" type="checkbox" ${acct.routing_locked ? 'checked' : ''}>
         <span>锁定该账号（不参与 529 自动降权/恢复）</span>
       </label>
+      <div style="margin-top:12px;">
+        <span style="font-size:12px;font-weight:600;color:var(--muted);">按模型屏蔽分流（勾选 = 此账号不接该模型流量）</span>
+        <div class="model-check-grid">${modelChecksHtml}</div>
+      </div>
       <div class="btn-row" style="justify-content:space-between;margin-top:14px;">
         <button type="button" class="btn btn-secondary btn-sm" id="rtResetBtn">清零 529 并恢复满分</button>
         <div class="btn-row">
@@ -1720,6 +1805,7 @@ function openRoutingModal(acct) {
       });
       root.querySelector('#routingForm').addEventListener('submit', async (e) => {
         e.preventDefault();
+        const excludedModels = Array.from(root.querySelectorAll('.rt-excl-cb:checked')).map((el) => el.value);
         try {
           const snap = await api(`/api/accounts/${encodeURIComponent(acct.cpa_name)}/routing`, {
             method: 'POST',
@@ -1729,10 +1815,14 @@ function openRoutingModal(acct) {
               locked: root.querySelector('#rtLocked').checked,
             },
           });
+          await api(`/api/accounts/${encodeURIComponent(acct.cpa_name)}/excluded-models`, {
+            method: 'POST',
+            body: { excluded_models: excludedModels },
+          }).catch(() => {});
           state.protection = snap;
           protectionCtrl?.updateFromExternalSnapshot(snap);
           closeModal();
-          showToast('优先级与权重已热更新到 CPA');
+          showToast('优先级、权重与模型分流已热更新到 CPA');
           await loadAccounts({ refreshProtection: false });
         } catch (err) {
           showToast(err.message, true);
@@ -3498,7 +3588,9 @@ async function bootstrapApp() {
     loadVaultList(),
     loadHealthAndSettings(),
     api('/api/login/active'),
+    loadCodexModels(),
   ]);
+  startAutoRefreshLoop();
   protectionCtrl?.loadAudit().catch(() => {});
   loadCandyEval().catch(() => {});
   if (activeRes.session) {
@@ -3541,10 +3633,26 @@ function bindEvents() {
     }
   });
 
+  $('autoRefreshBtn')?.addEventListener('click', () => {
+    state.autoRefresh = !state.autoRefresh;
+    storageSet('cpa_cockpit_auto_refresh', state.autoRefresh ? 'on' : 'off');
+    updateAutoRefreshBtn();
+    showToast(state.autoRefresh ? '已恢复每 15 秒自动刷新' : '已暂停自动刷新');
+    if (state.autoRefresh) triggerActiveTabRefresh();
+  });
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible' && state.autoRefresh) {
+      if (Date.now() - state.lastAutoRefreshAt >= 10000) {
+        triggerActiveTabRefresh();
+      }
+    }
+  });
+
   $('logoutBtn').addEventListener('click', () => {
     storageRemove(TOKEN_STORAGE_KEY);
     state.token = '';
     clearInterval(state.pollTimer);
+    clearInterval(state.autoRefreshTimer);
     stopTotpTimer();
     disconnectVnc();
     showAuthGate();
