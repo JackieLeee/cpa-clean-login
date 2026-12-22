@@ -23,21 +23,30 @@ class DotBridgeError(Exception):
         self.status_code = status_code
 
 
+def _format_bridge_error(msg: str) -> str:
+    text = str(msg or "").strip()
+    if "fetch failed" in text.lower():
+        hint = "（Dot 桥接服务访问 OpenAI/ChatGPT 上游网络不通，请为 chatgpt-dot-bridge.service 配置 HTTPS_PROXY 与 NODE_USE_ENV_PROXY=1 后重启）"
+        if hint not in text:
+            return f"{text}{hint}"
+    return text
+
+
 def _extract_error(resp: httpx.Response) -> str:
     try:
         data = resp.json()
         if isinstance(data, dict):
             err = data.get("error")
             if isinstance(err, dict):
-                return str(err.get("message") or err)
+                return _format_bridge_error(str(err.get("message") or err))
             if err:
-                return str(err)
+                return _format_bridge_error(str(err))
             if data.get("message"):
-                return str(data["message"])
+                return _format_bridge_error(str(data["message"]))
     except Exception:
         pass
     txt = resp.text.strip()
-    return txt[:300] if txt else f"HTTP {resp.status_code}"
+    return _format_bridge_error(txt[:300] if txt else f"HTTP {resp.status_code}")
 
 
 def mask_api_key(key: str | None) -> str:

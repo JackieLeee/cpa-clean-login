@@ -345,3 +345,23 @@ def test_dot_bridge_status_and_test_endpoint(tmp_store: StateStore) -> None:
         assert len(body["status"]["live"]["usage_history"]) == 1
         assert body["status"]["live"]["usage_history"][0]["effective_model"] == "gpt-6.3-astra"
         assert body["status"]["live"]["usage_history"][0]["input_tokens"] == 9
+
+
+def test_dot_bridge_fetch_failed_hint() -> None:
+    def handler(req: httpx.Request) -> httpx.Response:
+        if req.url.path == "/":
+            return httpx.Response(200, text='<script>const UI_TOKEN = "tok_err_123456789"</script>')
+        if req.url.path == "/api/ui/auth/manual":
+            return httpx.Response(502, json={"error": "fetch failed"})
+        return httpx.Response(404)
+
+    cl = DotBridgeClient("http://127.0.0.1:14326", transport=httpx.MockTransport(handler))
+    try:
+        asyncio.run(cl.set_manual_credential(access_token="at_demo"))
+    except Exception as exc:
+        msg = str(exc)
+        assert "fetch failed" in msg
+        assert "NODE_USE_ENV_PROXY=1" in msg
+        assert "HTTPS_PROXY" in msg
+    else:
+        raise AssertionError("Expected DotBridgeError for fetch failed response")

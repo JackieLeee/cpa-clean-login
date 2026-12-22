@@ -7,6 +7,7 @@ Type=simple
 WorkingDirectory=__DOT_DIR__
 Environment=PORT=14326
 Environment=HOST=127.0.0.1
+__PROXY_ENV_LINES__
 ExecStart=__NODE_BIN__ __DOT_DIR__/server.mjs
 Restart=on-failure
 RestartSec=3
