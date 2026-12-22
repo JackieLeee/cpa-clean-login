@@ -21,7 +21,7 @@ from .cpa_config_editor import (
     read_local_cpa_routing,
     resolve_cpa_config_path,
 )
-from .identity import generate_pinned_identity, summarize_identity
+from .identity import generate_pinned_identity, is_firefox_fingerprint, summarize_identity
 from .native_eval import NativeEvalService
 from .models import (
     AccountBindRequest,
@@ -1191,7 +1191,7 @@ class SessionManager:
             # Prepare identity + profile dir BEFORE starting OAuth / worker
             if mode in ("relogin", "siwc_bind") and target_rec is not None:
                 identity = self.store.get_identity(target_rec.account_key)
-                if identity is None:
+                if identity is None or not is_firefox_fingerprint(identity):
                     identity = self._identity_generator(
                         os_family=target_os,
                         window=(cfg.display_width, cfg.display_height),
@@ -2115,8 +2115,15 @@ class SessionManager:
         if not proxy:
             raise SessionError("Bound proxy not found", status_code=404, code="proxy_not_found")
         identity = self.store.get_identity(account_key)
-        if not identity:
+        if identity is None:
             raise SessionError("Account has no pinned identity.json", status_code=400, code="identity_missing")
+        if not is_firefox_fingerprint(identity):
+            cfg = self.store.get_config()
+            identity = self._identity_generator(
+                os_family=rec.os_family,
+                window=(cfg.display_width, cfg.display_height),
+            )
+            await self.store.save_identity(account_key, identity)
         if self._bg_active or self._bg_lock.locked():
             raise SessionError("Another background browser check is already running", status_code=409, code="bg_busy")
 

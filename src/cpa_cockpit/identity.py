@@ -8,12 +8,38 @@ from typing import Any
 from .models import OsFamily, utc_now_iso
 
 
+_NON_FIREFOX_UA_TOKENS = ("chrome/", "chromium", "edg/", "opr/", "safari/")
+
+
+def is_firefox_fingerprint(identity: dict[str, Any] | None) -> bool:
+    """Return False when an identity carries a non-Firefox browser fingerprint (e.g. Chrome)."""
+    if not isinstance(identity, dict):
+        return False
+    fp = identity.get("fingerprint")
+    if not isinstance(fp, dict):
+        return False
+
+    browser_name = ((fp.get("client") or {}).get("browser") or {}).get("name")
+    if not browser_name and isinstance(fp.get("browser"), str):
+        browser_name = fp.get("browser")
+    if browser_name is not None and str(browser_name).strip():
+        if str(browser_name).strip().lower() != "firefox":
+            return False
+
+    ua = str(((fp.get("navigator") or {}).get("userAgent")) or "").lower()
+    if "firefox" in ua:
+        return True
+    if any(tok in ua for tok in _NON_FIREFOX_UA_TOKENS):
+        return False
+    return True
+
+
 def generate_pinned_identity(
     *,
     os_family: OsFamily = "macos",
     window: tuple[int, int] = (1280, 820),
 ) -> dict[str, Any]:
-    """Generate a single pinned Camoucat/fpgen hardware fingerprint."""
+    """Generate a single pinned Firefox-only Camoucat/fpgen hardware fingerprint."""
     try:
         import fpgen
     except ImportError as exc:
@@ -21,9 +47,14 @@ def generate_pinned_identity(
             "fpgen is not installed. Install camoucat[geoip] before generating identities."
         ) from exc
 
-    fp = fpgen.generate(os=os_family)
+    try:
+        fp = fpgen.generate(browser="Firefox", os=os_family)
+    except (ValueError, KeyError):
+        fp = fpgen.generate(browser="firefox", os=os_family)
     if not isinstance(fp, dict):
         raise RuntimeError(f"Expected fpgen.generate() dict, got {type(fp).__name__}")
+    if not is_firefox_fingerprint({"fingerprint": fp}):
+        raise RuntimeError("fpgen returned a non-Firefox fingerprint; refusing to feed it into Camoucat")
     # Verify JSON serializability immediately
     json.dumps(fp)
 

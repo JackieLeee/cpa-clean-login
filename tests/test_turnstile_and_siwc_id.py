@@ -3,20 +3,27 @@
 from __future__ import annotations
 
 import asyncio
+import sys
+import types
 import urllib.request
 from pathlib import Path
 
+import httpx
 import pytest
 import yaml
 from fastapi.testclient import TestClient
 
 from cpa_cockpit.app import create_app
 from cpa_cockpit.browser_adapter import build_camoucat_launch_kwargs
+from cpa_cockpit.cpa_client import CPAClient
 from cpa_cockpit.cpa_config_editor import (
     DEFAULT_SAFE_SIWC_IDENTIFIER,
     apply_cpa_siwc_identifier,
     read_local_cpa_siwc_identifier,
 )
+from cpa_cockpit.identity import generate_pinned_identity, is_firefox_fingerprint
+from cpa_cockpit.models import AccountRecord, ProxyEntry
+from cpa_cockpit.session_manager import SessionManager
 from cpa_cockpit.storage import StateStore
 from cpa_cockpit.worker import start_local_callback_server, write_openbox_maximize_rc
 
@@ -187,3 +194,111 @@ def test_cpa_siwc_identifier_api_endpoints(tmp_store: StateStore, tmp_path: Path
         g1 = client.get("/api/settings/cpa-siwc-identifier", headers=_headers()).json()
         assert g1["is_default_cpa"] is False
         assert g1["effective"] == "Codex Desktop"
+
+
+def test_is_firefox_fingerprint_detects_chrome_and_allows_firefox() -> None:
+    assert is_firefox_fingerprint(None) is False
+    assert is_firefox_fingerprint({"fingerprint": {"client": {"browser": {"name": "Chrome"}}}}) is False
+    assert is_firefox_fingerprint({"fingerprint": {"navigator": {"userAgent": "Mozilla/5.0 Chrome/131.0.0.0 Safari/537.36"}}}) is False
+    assert is_firefox_fingerprint({"fingerprint": {"navigator": {"userAgent": "Mozilla/5.0 Edg/131.0.0.0"}}}) is False
+    assert is_firefox_fingerprint({"fingerprint": {"navigator": {"userAgent": "Mozilla/5.0 Version/18.0 Safari/605.1.15"}}}) is False
+    assert is_firefox_fingerprint(
+        {
+            "fingerprint": {
+                "client": {"browser": {"name": "Firefox"}},
+                "navigator": {"userAgent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10.15; rv:135.0) Gecko/20100101 Firefox/135.0"},
+            }
+        }
+    ) is True
+
+
+def test_generate_pinned_identity_passes_firefox_browser_filter(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: list[dict[str, object]] = []
+    fake_fpgen = types.ModuleType("fpgen")
+
+    def fake_generate(**kwargs: object) -> dict[str, object]:
+        calls.append(dict(kwargs))
+        return {
+            "client": {"browser": {"name": "Firefox"}},
+            "screen": {"width": 1440, "height": 900},
+            "navigator": {"userAgent": "Mozilla/5.0 Firefox/135.0"},
+        }
+
+    fake_fpgen.generate = fake_generate  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "fpgen", fake_fpgen)
+
+    identity = generate_pinned_identity(os_family="macos", window=(1920, 1200))
+    assert calls == [{"browser": "Firefox", "os": "macos"}]
+    assert identity["window"] == [1380, 800]
+    assert identity["canvas_noise"] is False
+    assert is_firefox_fingerprint(identity) is True
+
+
+def test_relogin_auto_heals_legacy_chrome_identity(
+    tmp_store: StateStore,
+    fake_worker_script: Path,
+    python_exe: str,
+) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v8/management/credentials":
+            return httpx.Response(
+                200,
+                json={
+                    "files": [
+                        {
+                            "name": "codex-legacy@example.com.json",
+                            "provider": "codex",
+                            "email": "legacy@example.com",
+                            "proxy_url": "http://127.0.0.1:7920",
+                        }
+                    ]
+                },
+            )
+        if request.url.path == "/v8/management/oauth/auth-url":
+            return httpx.Response(200, json={"status": "ok", "state": "st-heal", "url": "https://auth.openai.com/oauth?state=st-heal"})
+        return httpx.Response(404)
+
+    def ff_gen(*, os_family: str = "macos", window: tuple[int, int] = (1280, 820)) -> dict[str, object]:
+        return {
+            "schema_version": 1,
+            "os": os_family,
+            "window": [window[0], window[1]],
+            "canvas_noise": False,
+            "fingerprint": {
+                "client": {"browser": {"name": "Firefox"}},
+                "navigator": {"userAgent": "Mozilla/5.0 Gecko/20100101 Firefox/135.0"},
+            },
+        }
+
+    proxy = ProxyEntry(id="p-heal", label="heal-px", protocol="http", host="127.0.0.1", port=7920)
+    rec = AccountRecord(account_key="codex_legacy", cpa_name="codex-legacy@example.com.json", email="legacy@example.com", proxy_id="p-heal")
+    legacy_chrome_id = {
+        "schema_version": 1,
+        "os": "macos",
+        "window": [1280, 820],
+        "canvas_noise": True,
+        "fingerprint": {
+            "client": {"browser": {"name": "Chrome"}},
+            "navigator": {"userAgent": "Mozilla/5.0 Chrome/131.0.0.0 Safari/537.36"},
+        },
+    }
+
+    async def _run() -> None:
+        await tmp_store.save_proxies([proxy])
+        await tmp_store.save_account(rec)
+        await tmp_store.save_identity(rec.account_key, legacy_chrome_id)
+        manager = SessionManager(
+            tmp_store,
+            cpa_client_factory=lambda base_url, key: CPAClient(base_url, key, transport=httpx.MockTransport(handler)),
+            identity_generator=ff_gen,
+            worker_command=[python_exe, str(fake_worker_script)],
+            auto_probe_enabled=False,
+        )
+        sess = await manager.start_login(mode="relogin", cpa_name=rec.cpa_name, proxy_id=proxy.id)
+        try:
+            healed = tmp_store.get_identity(rec.account_key)
+            assert is_firefox_fingerprint(healed) is True
+        finally:
+            await manager.cancel_login(sess.session_id)
+
+    asyncio.run(_run())
