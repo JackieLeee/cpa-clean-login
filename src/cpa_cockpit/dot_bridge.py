@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import re
 from typing import Any
 
@@ -180,6 +181,134 @@ class DotBridgeClient:
             raise
         except Exception as exc:
             raise DotBridgeError(f"刷新 ChatGPT Dot 模型列表失败: {exc}") from exc
+
+    async def get_usage_history(self) -> list[dict[str, Any]]:
+        """Fetch recent requests handled by chatgpt-dot-bridge (newest first)."""
+        try:
+            async with self._client() as client:
+                token = await self._fetch_ui_token(client)
+                resp = await client.get("/api/ui/usage", headers={"X-Ui-Token": token})
+                if resp.status_code >= 400:
+                    raise DotBridgeError(_extract_error(resp), status_code=resp.status_code)
+                data = resp.json() if resp.content else {}
+                raw_history = data.get("history") if isinstance(data, dict) else []
+                items: list[dict[str, Any]] = []
+                for item in raw_history if isinstance(raw_history, list) else []:
+                    if not isinstance(item, dict):
+                        continue
+                    items.append(
+                        {
+                            "at": item.get("at"),
+                            "requested_model": str(item.get("requestedModel") or item.get("model") or ""),
+                            "effective_model": str(item.get("model") or item.get("requestedModel") or ""),
+                            "effort": str(item.get("requestedEffort") or ""),
+                            "status": str(item.get("reportedStatus") or "ok"),
+                            "duration_ms": item.get("durationMs"),
+                            "usage_source": str(item.get("usageSource") or "unknown"),
+                            "input_tokens": int(item.get("inputTokens") or 0),
+                            "cached_input_tokens": int(item.get("cachedInputTokens") or 0),
+                            "output_tokens": int(item.get("outputTokens") or 0),
+                            "reasoning_output_tokens": int(item.get("reasoningOutputTokens") or 0),
+                            "client_tool_calls": int(item.get("clientToolCalls") or 0),
+                        }
+                    )
+                return list(reversed(items))
+        except DotBridgeError:
+            raise
+        except Exception as exc:
+            raise DotBridgeError(f"读取 ChatGPT Dot 请求记录失败: {exc}") from exc
+
+    async def run_test_prompt(
+        self,
+        *,
+        model: str = "gpt-6.3-astra",
+        effort: str = "low",
+        prompt: str = "Reply with exactly: PONG",
+    ) -> dict[str, Any]:
+        """Run a live end-to-end test via chatgpt-dot-bridge's /api/ui/test-stream NDJSON endpoint."""
+        test_timeout = max(self.timeout, 60.0)
+        try:
+            async with httpx.AsyncClient(
+                base_url=self.base_url,
+                timeout=test_timeout,
+                transport=self._transport,
+            ) as client:
+                token = await self._fetch_ui_token(client)
+                resp = await client.post(
+                    "/api/ui/test-stream",
+                    headers={"X-Ui-Token": token},
+                    json={
+                        "model": str(model or "gpt-6.3-astra").strip(),
+                        "effort": str(effort or "low").strip(),
+                        "prompt": str(prompt or "Reply with exactly: PONG").strip(),
+                        "reasoningSummary": False,
+                    },
+                )
+                if resp.status_code >= 400:
+                    raise DotBridgeError(_extract_error(resp), status_code=resp.status_code)
+
+                summary: dict[str, Any] = {}
+                turn_completed: dict[str, Any] = {}
+                text_parts: list[str] = []
+                error_msg: str | None = None
+                for raw_line in (resp.text or "").splitlines():
+                    line = raw_line.strip()
+                    if not line:
+                        continue
+                    try:
+                        ev = json.loads(line)
+                    except ValueError:
+                        continue
+                    if not isinstance(ev, dict):
+                        continue
+                    ev_type = ev.get("type")
+                    if ev_type == "summary":
+                        summary = ev
+                    elif ev_type == "error":
+                        error_msg = str(ev.get("message") or ev.get("error") or "Dot 测试失败")
+                    elif ev_type == "turn_completed":
+                        turn_completed = ev
+                    elif ev_type == "text_delta" and ev.get("delta"):
+                        text_parts.append(str(ev["delta"]))
+
+                if error_msg:
+                    return {
+                        "ok": False,
+                        "requested_model": model,
+                        "effective_model": str(summary.get("model") or turn_completed.get("effectiveModel") or model),
+                        "effort": str(summary.get("effort") or effort),
+                        "service_tier": str(summary.get("serviceTier") or "default"),
+                        "ttft_ms": summary.get("ttftMs"),
+                        "latency_ms": summary.get("latencyMs"),
+                        "output_tokens": summary.get("outputTokens"),
+                        "tokens_per_sec": summary.get("tokensPerSec"),
+                        "usage": summary.get("usage") or turn_completed.get("usage"),
+                        "text": str(summary.get("text") or "".join(text_parts)).strip(),
+                        "error": error_msg,
+                    }
+
+                has_summary = bool(summary)
+                summary_ok = bool(summary.get("ok")) if has_summary else bool(turn_completed or text_parts)
+                if not summary_ok and not error_msg:
+                    error_msg = "Dot 测试未返回成功响应"
+                return {
+                    "ok": summary_ok,
+                    "requested_model": model,
+                    "effective_model": str(summary.get("model") or turn_completed.get("effectiveModel") or model),
+                    "effort": str(summary.get("effort") or effort),
+                    "service_tier": str(summary.get("serviceTier") or turn_completed.get("serviceTier") or "default"),
+                    "ttft_ms": summary.get("ttftMs"),
+                    "latency_ms": summary.get("latencyMs"),
+                    "output_tokens": summary.get("outputTokens"),
+                    "tokens_per_sec": summary.get("tokensPerSec"),
+                    "usage": summary.get("usage") or turn_completed.get("usage"),
+                    "text": str(summary.get("text") or "".join(text_parts)).strip(),
+                    "error": error_msg,
+                }
+        except DotBridgeError:
+            raise
+        except Exception as exc:
+            raise DotBridgeError(f"执行 ChatGPT Dot 连通性测试失败: {exc}") from exc
 
 
 def pick_best_dot_account(

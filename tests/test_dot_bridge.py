@@ -176,3 +176,172 @@ def test_dot_bridge_client_token_extraction() -> None:
     assert res["reachable"] is True
     assert res["models"] == ["gpt-6.3-astra"]
     assert res["api_key"] == "cae_xyz"
+
+
+def test_dot_bridge_usage_history_and_test_stream() -> None:
+    def handler(req: httpx.Request) -> httpx.Response:
+        if req.url.path == "/":
+            return httpx.Response(200, text='<script>const UI_TOKEN = "tok_usage_123456"</script>')
+        if req.url.path == "/api/ui/usage":
+            assert req.headers.get("x-ui-token") == "tok_usage_123456"
+            return httpx.Response(
+                200,
+                json={
+                    "history": [
+                        {
+                            "at": "2026-12-22T10:00:00.000Z",
+                            "model": "gpt-6.2-astra",
+                            "requestedModel": "gpt-6.3-astra",
+                            "requestedEffort": "medium",
+                            "reportedStatus": "completed",
+                            "durationMs": 2340,
+                            "usageSource": "upstream",
+                            "inputTokens": 120,
+                            "cachedInputTokens": 40,
+                            "outputTokens": 55,
+                            "reasoningOutputTokens": 12,
+                            "clientToolCalls": 1,
+                        },
+                        {
+                            "at": "2026-12-22T10:05:00.000Z",
+                            "model": "gpt-6.3-astra",
+                            "requestedModel": "gpt-6.3-astra",
+                            "requestedEffort": "low",
+                            "reportedStatus": "completed",
+                            "durationMs": 980,
+                            "usageSource": "estimated",
+                            "inputTokens": 10,
+                            "outputTokens": 2,
+                        },
+                    ]
+                },
+            )
+        if req.url.path == "/api/ui/test-stream":
+            assert req.headers.get("x-ui-token") == "tok_usage_123456"
+            payload = json.loads(req.content.decode("utf-8"))
+            if payload.get("model") == "fail-model":
+                ndjson = "\n".join(
+                    [
+                        json.dumps({"type": "error", "message": "upstream 401 unauthorized"}),
+                    ]
+                )
+                return httpx.Response(200, text=ndjson, headers={"content-type": "application/x-ndjson"})
+            ndjson = "\n".join(
+                [
+                    json.dumps({"type": "thread_ready", "appliedServiceTier": "default"}),
+                    json.dumps({"type": "text_delta", "delta": "PONG"}),
+                    json.dumps(
+                        {
+                            "type": "summary",
+                            "ok": True,
+                            "model": "gpt-6.3-astra",
+                            "effort": "low",
+                            "serviceTier": "priority",
+                            "ttftMs": 420,
+                            "latencyMs": 910,
+                            "outputTokens": 2,
+                            "tokensPerSec": 4.1,
+                            "usage": {"inputTokens": 12, "outputTokens": 2},
+                            "text": "PONG",
+                        }
+                    ),
+                ]
+            )
+            return httpx.Response(200, text=ndjson, headers={"content-type": "application/x-ndjson"})
+        return httpx.Response(404)
+
+    cl = DotBridgeClient("http://127.0.0.1:14326", transport=httpx.MockTransport(handler))
+    hist = asyncio.run(cl.get_usage_history())
+    assert len(hist) == 2
+    # Newest first
+    assert hist[0]["at"] == "2026-12-22T10:05:00.000Z"
+    assert hist[0]["usage_source"] == "estimated"
+    assert hist[1]["requested_model"] == "gpt-6.3-astra"
+    assert hist[1]["effective_model"] == "gpt-6.2-astra"
+    assert hist[1]["cached_input_tokens"] == 40
+    assert hist[1]["reasoning_output_tokens"] == 12
+    assert hist[1]["client_tool_calls"] == 1
+
+    ok_res = asyncio.run(cl.run_test_prompt(model="gpt-6.3-astra", effort="low"))
+    assert ok_res["ok"] is True
+    assert ok_res["effective_model"] == "gpt-6.3-astra"
+    assert ok_res["service_tier"] == "priority"
+    assert ok_res["ttft_ms"] == 420
+    assert ok_res["latency_ms"] == 910
+    assert ok_res["text"] == "PONG"
+    assert ok_res["error"] is None
+
+    err_res = asyncio.run(cl.run_test_prompt(model="fail-model", effort="low"))
+    assert err_res["ok"] is False
+    assert "401" in (err_res["error"] or "")
+
+
+def test_dot_bridge_status_and_test_endpoint(tmp_store: StateStore) -> None:
+    usage_records: list[dict[str, Any]] = []
+
+    def dot_handler(req: httpx.Request) -> httpx.Response:
+        if req.url.path == "/":
+            return httpx.Response(200, text='<script>const UI_TOKEN = "tok_ep_123456789"</script>')
+        if req.url.path == "/api/ui/state":
+            return httpx.Response(
+                200,
+                json={
+                    "state": {"models": [{"id": "gpt-6.3-astra"}], "callerApiKey": "cae_demo_123456789"},
+                    "upstream": {"connected": True, "email": "dot@example.com"},
+                    "rateLimits": {"primary": {"usedPercent": 15}, "secondary": {"usedPercent": 32}},
+                },
+            )
+        if req.url.path == "/api/ui/usage":
+            return httpx.Response(200, json={"history": list(usage_records)})
+        if req.url.path == "/api/ui/test-stream":
+            usage_records.append(
+                {
+                    "at": "2026-12-22T12:00:00.000Z",
+                    "model": "gpt-6.3-astra",
+                    "requestedModel": "gpt-6.3-astra",
+                    "requestedEffort": "low",
+                    "reportedStatus": "completed",
+                    "durationMs": 750,
+                    "usageSource": "upstream",
+                    "inputTokens": 9,
+                    "outputTokens": 2,
+                }
+            )
+            ndjson = json.dumps(
+                {
+                    "type": "summary",
+                    "ok": True,
+                    "model": "gpt-6.3-astra",
+                    "effort": "low",
+                    "serviceTier": "default",
+                    "ttftMs": 300,
+                    "latencyMs": 750,
+                    "outputTokens": 2,
+                    "tokensPerSec": 4.4,
+                    "text": "PONG",
+                }
+            )
+            return httpx.Response(200, text=ndjson, headers={"content-type": "application/x-ndjson"})
+        return httpx.Response(404)
+
+    manager = SessionManager(
+        tmp_store,
+        dot_bridge_transport=httpx.MockTransport(dot_handler),
+        enable_prewarm=False,
+        auto_probe_enabled=False,
+    )
+    app = create_app(store=tmp_store, session_manager=manager)
+    hdrs = _headers()
+    with TestClient(app) as client:
+        st0 = client.get("/api/dot-bridge/status", headers=hdrs).json()
+        assert st0["live"]["usage_history"] == []
+        assert st0["live"]["rate_limits"]["primary"]["usedPercent"] == 15
+
+        resp = client.post("/api/dot-bridge/test", headers=hdrs, json={"model": "gpt-6.3-astra", "effort": "low"})
+        assert resp.status_code == 200
+        body = resp.json()
+        assert body["result"]["ok"] is True
+        assert body["result"]["text"] == "PONG"
+        assert len(body["status"]["live"]["usage_history"]) == 1
+        assert body["status"]["live"]["usage_history"][0]["effective_model"] == "gpt-6.3-astra"
+        assert body["status"]["live"]["usage_history"][0]["input_tokens"] == 9

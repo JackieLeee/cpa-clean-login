@@ -1097,6 +1097,25 @@
             <button type="button" class="btn btn-ghost btn-sm" id="dotRemoveCpaBtn" style="color:var(--danger);">从 CPA 移除</button>
           </div>
           <div id="dotLiveInfo" class="muted" style="font-size:12px;margin-top:10px;"></div>
+          <div style="margin-top:12px;padding-top:12px;border-top:1px solid var(--border-subtle,rgba(148,163,184,0.16));">
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:8px;">
+              <strong style="font-size:12.5px;">实时验证 &amp; 近期 Dot 请求记录</strong>
+              <div class="inline-pair" style="gap:6px;flex-wrap:wrap;align-items:center;">
+                <select id="dotTestModelSelect" style="min-width:165px;">
+                  <option value="gpt-6.3-astra">gpt-6.3-astra</option>
+                </select>
+                <select id="dotTestEffortSelect" style="min-width:86px;">
+                  <option value="low">low</option>
+                  <option value="medium">medium</option>
+                  <option value="high">high</option>
+                </select>
+                <button type="button" class="btn btn-primary btn-sm" id="dotTestBtn">测试 Dot 连通性</button>
+                <button type="button" class="btn btn-secondary btn-sm" id="dotRefreshStatusBtn">刷新诊断与日志</button>
+              </div>
+            </div>
+            <div id="dotTestResult" class="dot-test-result hidden"></div>
+            <div id="dotUsageLogWrap" style="margin-top:8px;"></div>
+          </div>
         </div>
       </section>
     </main>

@@ -28,6 +28,7 @@ from .credentials_vault import (
     parse_credential_batch,
     summarize_vault_entry,
 )
+from .dot_bridge import DotBridgeError
 from .models import (
     AccountBindRequest,
     AccountDotToggleRequest,
@@ -470,6 +471,17 @@ def create_app(
         except Exception as exc:
             raise HTTPException(status_code=502, detail=str(exc)) from exc
         return await manager.get_dot_bridge_status()
+
+    @app.post("/api/dot-bridge/test", dependencies=[Depends(require_admin)])
+    async def api_dot_bridge_test(body: dict[str, Any] | None = None) -> dict[str, Any]:
+        payload = body if isinstance(body, dict) else {}
+        model = str(payload.get("model") or "").strip() or None
+        effort = str(payload.get("effort") or "low").strip() or "low"
+        prompt = str(payload.get("prompt") or "").strip() or None
+        try:
+            return await manager.test_dot_bridge(model=model, effort=effort, prompt=prompt)
+        except DotBridgeError as exc:
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
 
     @app.post("/api/dot-bridge/apply-cpa", dependencies=[Depends(require_admin)])
     async def api_dot_bridge_apply_cpa(body: DotBridgeApplyCpaRequest) -> dict[str, Any]:

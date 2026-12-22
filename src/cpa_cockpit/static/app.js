@@ -3737,6 +3737,39 @@ async function loadHealthAndSettings() {
   renderDotBridgeCard(dotInfo);
 }
 
+function formatDotRateLimits(rl) {
+  if (!rl || typeof rl !== 'object') return '';
+  const fmtWin = (label, w) => {
+    if (!w || typeof w !== 'object') return '';
+    const used = w.usedPercent ?? w.used_percent ?? w.usedPct ?? w.used_pct;
+    const rem = w.remainingPercent ?? w.remaining_percent ?? w.remainingPct ?? w.remaining_pct;
+    if (used !== undefined && used !== null && Number.isFinite(Number(used))) {
+      return `${label} 已用 ${Math.round(Number(used))}%`;
+    }
+    if (rem !== undefined && rem !== null && Number.isFinite(Number(rem))) {
+      return `${label} 剩 ${Math.round(Number(rem))}%`;
+    }
+    return '';
+  };
+  const parts = [];
+  const p = fmtWin('5h', rl.primary || rl.five_hour || rl.fiveHour);
+  const s = fmtWin('7d', rl.secondary || rl.weekly || rl.sevenDay);
+  if (p) parts.push(p);
+  if (s) parts.push(s);
+  if (!parts.length && (rl.usedPercent !== undefined || rl.used_percent !== undefined)) {
+    const pOnly = fmtWin('额度', rl);
+    if (pOnly) parts.push(pOnly);
+  }
+  return parts.join(' · ');
+}
+
+function formatDotTime(iso) {
+  if (!iso) return '-';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return String(iso).slice(11, 19) || String(iso);
+  return d.toLocaleTimeString('zh-CN', { hour12: false });
+}
+
 function renderDotBridgeCard(info) {
   const badge = $('dotStatusBadge');
   const toggle = $('dotEnabledToggle');
@@ -3745,6 +3778,8 @@ function renderDotBridgeCard(info) {
   const failCb = $('dotAutoFailover');
   const sel = $('dotActiveAccountSelect');
   const liveEl = $('dotLiveInfo');
+  const testModelSel = $('dotTestModelSelect');
+  const usageWrap = $('dotUsageLogWrap');
   if (!badge || !toggle) return;
   if (!info) {
     badge.textContent = '不可用';
@@ -3780,13 +3815,23 @@ function renderDotBridgeCard(info) {
     sel.innerHTML = opts.join('');
   }
 
+  const models = live.models || [];
+  if (testModelSel) {
+    const prevModel = testModelSel.value || '';
+    const modelList = models.length ? models : ['gpt-6.3-astra'];
+    const keepModel = modelList.includes(prevModel) ? prevModel : modelList[0];
+    testModelSel.innerHTML = modelList
+      .map((m) => `<option value="${escapeHtml(m)}" ${m === keepModel ? 'selected' : ''}>${escapeHtml(m)}</option>`)
+      .join('');
+  }
+
   if (liveEl) {
-    const models = live.models || [];
     const up = live.upstream || {};
+    const rlText = formatDotRateLimits(live.rate_limits);
     const parts = [];
     parts.push(`已授权账号：<strong>${authorized.length}</strong> 个${cfg.active_cpa_name ? ` · 当前绑定：<code>${escapeHtml(cfg.active_cpa_name)}</code>` : ''}`);
     if (live.reachable) {
-      parts.push(`上游：${up.connected ? `已连接（${escapeHtml(up.email || up.plan || 'ok')}）` : '未登录'}${live.api_key_masked ? ` · 密钥 <code>${escapeHtml(live.api_key_masked)}</code>` : ''}`);
+      parts.push(`上游：${up.connected ? `已连接（${escapeHtml(up.email || up.plan || 'ok')}）` : '未登录'}${live.api_key_masked ? ` · 密钥 <code>${escapeHtml(live.api_key_masked)}</code>` : ''}${rlText ? ` · 上游额度：<strong>${escapeHtml(rlText)}</strong>` : ''}`);
       if (models.length) {
         parts.push(`可用模型：${models.map((m) => `<span class="pill pill-dot pill-xs" style="margin-right:4px;">${escapeHtml(m)}</span>`).join('')}`);
       }
@@ -3794,6 +3839,47 @@ function renderDotBridgeCard(info) {
       parts.push(`提示：${escapeHtml(live.error)}（可在 Ubuntu 运行 <code>./scripts/install-dot-bridge.sh</code> 启动）`);
     }
     liveEl.innerHTML = parts.join('<br>');
+  }
+
+  if (usageWrap) {
+    const history = Array.isArray(live.usage_history) ? live.usage_history : [];
+    if (!history.length) {
+      usageWrap.innerHTML = '<div class="muted" style="font-size:11.5px;">暂无近期 Dot 请求记录（点击上方「测试 Dot 连通性」或通过 CPA 调用 <code>dot/&lt;模型&gt;</code> 后即可在此实时看到模型、耗时与 Token 用量）</div>';
+    } else {
+      const rowsHtml = history.map((item) => {
+        const reqM = item.requested_model || '';
+        const effM = item.effective_model || reqM || '-';
+        const modelText = (reqM && effM && reqM !== effM) ? `${reqM} → ${effM}` : effM;
+        const dur = item.duration_ms != null && Number.isFinite(Number(item.duration_ms))
+          ? `${(Number(item.duration_ms) / 1000).toFixed(2)}s`
+          : '-';
+        const inTok = Number(item.input_tokens || 0);
+        const cacheTok = Number(item.cached_input_tokens || 0);
+        const outTok = Number(item.output_tokens || 0);
+        const reasonTok = Number(item.reasoning_output_tokens || 0);
+        const tokExtras = [];
+        if (cacheTok > 0) tokExtras.push(`缓存${cacheTok}`);
+        if (reasonTok > 0) tokExtras.push(`推理${reasonTok}`);
+        const srcTag = item.usage_source === 'estimated'
+          ? ' <span class="pill pill-warn pill-xs">估</span>'
+          : (item.usage_source === 'upstream' ? ' <span class="pill pill-ok pill-xs">实</span>' : '');
+        const tokCell = `${inTok}/${outTok}${tokExtras.length ? ` <span class="muted">(${tokExtras.join(' ')})</span>` : ''}${srcTag}`;
+        const statusStr = String(item.status || 'ok');
+        const stCls = /err|fail/i.test(statusStr) ? 'pill-danger' : (/warn|partial/i.test(statusStr) ? 'pill-warn' : 'pill-ok');
+        return `<tr>
+          <td>${escapeHtml(formatDotTime(item.at))}</td>
+          <td><code>${escapeHtml(modelText)}</code></td>
+          <td>${escapeHtml(item.effort || '-')}</td>
+          <td>${escapeHtml(dur)}</td>
+          <td>${tokCell}</td>
+          <td><span class="pill ${stCls} pill-xs">${escapeHtml(statusStr)}</span></td>
+        </tr>`;
+      }).join('');
+      usageWrap.innerHTML = `<div class="dot-usage-table-wrap"><table class="dot-usage-table">
+        <thead><tr><th>时间</th><th>请求 → 实际模型</th><th>档位</th><th>耗时</th><th>Tokens (入/出)</th><th>状态</th></tr></thead>
+        <tbody>${rowsHtml}</tbody>
+      </table></div>`;
+    }
   }
 }
 
@@ -4668,6 +4754,69 @@ function bindEvents() {
       showToast('已从 CPA config.yaml 移除 chatgpt-dot，请重启 cliproxyapi.service');
     } catch (err) {
       showToast(`移除失败：${err.message}`, true);
+    }
+  });
+  $('dotRefreshStatusBtn')?.addEventListener('click', async () => {
+    const btn = $('dotRefreshStatusBtn');
+    if (btn) btn.disabled = true;
+    try {
+      const info = await api('/api/dot-bridge/status');
+      renderDotBridgeCard(info);
+      showToast('已刷新 ChatGPT Dot 状态与近期请求记录');
+    } catch (err) {
+      showToast(`刷新失败：${err.message}`, true);
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  });
+  $('dotTestBtn')?.addEventListener('click', async () => {
+    const btn = $('dotTestBtn');
+    const resBox = $('dotTestResult');
+    const model = $('dotTestModelSelect')?.value || 'gpt-6.3-astra';
+    const effort = $('dotTestEffortSelect')?.value || 'low';
+    if (btn) {
+      btn.disabled = true;
+      btn.textContent = '测试中...';
+    }
+    if (resBox) {
+      resBox.className = 'dot-test-result';
+      resBox.textContent = `正在向 Dot 发送实测请求（${model} / ${effort}）...`;
+    }
+    try {
+      const payload = await api('/api/dot-bridge/test', {
+        method: 'POST',
+        body: { model, effort },
+      });
+      const r = payload.result || {};
+      if (payload.status) renderDotBridgeCard(payload.status);
+      if (resBox) {
+        if (r.ok) {
+          const stats = [];
+          stats.push(`生效模型：<code>${escapeHtml(r.effective_model || model)}</code>`);
+          if (r.ttft_ms != null) stats.push(`TTFT ${Math.round(Number(r.ttft_ms))}ms`);
+          if (r.latency_ms != null) stats.push(`总耗时 ${(Number(r.latency_ms) / 1000).toFixed(2)}s`);
+          if (r.tokens_per_sec != null) stats.push(`${r.tokens_per_sec} tok/s`);
+          if (r.service_tier && r.service_tier !== 'default') stats.push(`tier=${escapeHtml(r.service_tier)}`);
+          const reply = r.text ? `<br>返回：<code>${escapeHtml(r.text.slice(0, 120))}</code>` : '';
+          resBox.className = 'dot-test-result ok';
+          resBox.innerHTML = `<strong>✅ Dot 实测通过</strong> · ${stats.join(' · ')}${reply}`;
+        } else {
+          resBox.className = 'dot-test-result err';
+          resBox.innerHTML = `<strong>❌ Dot 实测失败</strong>：${escapeHtml(r.error || '未知错误')}`;
+        }
+      }
+      showToast(r.ok ? 'Dot 连通性实测通过' : `Dot 实测失败：${r.error || '未知错误'}`, !r.ok);
+    } catch (err) {
+      if (resBox) {
+        resBox.className = 'dot-test-result err';
+        resBox.innerHTML = `<strong>❌ Dot 实测请求异常</strong>：${escapeHtml(err.message)}`;
+      }
+      showToast(`测试失败：${err.message}`, true);
+    } finally {
+      if (btn) {
+        btn.disabled = false;
+        btn.textContent = '测试 Dot 连通性';
+      }
     }
   });
   $('siwcIdPresetRow')?.querySelectorAll('button[data-siwc-preset]').forEach((btn) => {

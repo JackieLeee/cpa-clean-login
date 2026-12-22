@@ -492,6 +492,7 @@ class SessionManager:
             "rate_limits": None,
             "has_api_key": False,
             "api_key_masked": "",
+            "usage_history": [],
             "error": None,
         }
         client = self._get_dot_bridge_client(cfg.bridge_url)
@@ -499,6 +500,11 @@ class SessionManager:
             st = await client.get_state()
             up = st.get("upstream") or {}
             key = st.get("api_key") or ""
+            usage_history: list[dict[str, Any]] = []
+            try:
+                usage_history = await client.get_usage_history()
+            except DotBridgeError:
+                usage_history = []
             live.update(
                 {
                     "reachable": True,
@@ -514,6 +520,7 @@ class SessionManager:
                     "rate_limits": st.get("rate_limits"),
                     "has_api_key": bool(key),
                     "api_key_masked": mask_api_key(key),
+                    "usage_history": usage_history,
                 }
             )
         except DotBridgeError as exc:
@@ -523,6 +530,34 @@ class SessionManager:
             "enabled_accounts": enabled_accounts,
             "live": live,
         }
+
+    async def test_dot_bridge(
+        self,
+        *,
+        model: str | None = None,
+        effort: str = "low",
+        prompt: str | None = None,
+    ) -> dict[str, Any]:
+        """Run a live connectivity test against chatgpt-dot-bridge and return result + refreshed status."""
+        client = self._get_dot_bridge_client()
+        target_model = str(model or "").strip()
+        if not target_model:
+            try:
+                st = await client.get_state()
+                models = st.get("models") or []
+                if models:
+                    target_model = str(models[0]).strip()
+            except DotBridgeError:
+                pass
+        if not target_model:
+            target_model = "gpt-6.3-astra"
+        result = await client.run_test_prompt(
+            model=target_model,
+            effort=str(effort or "low").strip() or "low",
+            prompt=str(prompt or "Reply with exactly: PONG").strip() or "Reply with exactly: PONG",
+        )
+        status = await self.get_dot_bridge_status()
+        return {"result": result, "status": status}
 
     async def sync_dot_bridge_account(self, cpa_name: str | None = None) -> dict[str, Any]:
         """Push an explicitly dot_enabled account's in-memory OAuth token to chatgpt-dot-bridge."""
