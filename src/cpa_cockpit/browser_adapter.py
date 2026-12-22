@@ -85,7 +85,8 @@ def build_camoucat_launch_kwargs(
         "headless": headless,
         "fingerprint": identity["fingerprint"],
         "canvas_noise": bool(identity.get("canvas_noise", False)),
-        "disable_coop": True,
+        "exclude_addons": ["UBO"],
+        "enable_cache": True,
         "geoip": True,
         "proxy": proxy_dict,
         "proxy_dns": "exit",
@@ -95,16 +96,17 @@ def build_camoucat_launch_kwargs(
             "network.proxy.no_proxies_on": "localhost, 127.0.0.1",
             "network.proxy.allow_hijacking_localhost": False,
         },
-        "i_know_what_im_doing": True,
     }
 
     # Disable telemetry if supported by launch_options / NewBrowser
     kwargs["telemetry"] = False
 
+    supports_virtual_display = False
     if launch_options_fn is not None:
         try:
             sig = inspect.signature(launch_options_fn)
             params = sig.parameters
+            supports_virtual_display = "virtual_display" in params
             accepts_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
             if not accepts_var_kw:
                 # Preserve persistent_context, user_data_dir, telemetry which NewBrowser consumes directly
@@ -114,11 +116,14 @@ def build_camoucat_launch_kwargs(
             pass
 
     if display and not headless:
-        merged_env = dict(os.environ)
-        merged_env["DISPLAY"] = display
-        if extra_env:
-            merged_env.update(extra_env)
-        kwargs["env"] = merged_env
+        if supports_virtual_display and not extra_env:
+            kwargs["virtual_display"] = display
+        else:
+            merged_env = dict(os.environ)
+            merged_env["DISPLAY"] = display
+            if extra_env:
+                merged_env.update(extra_env)
+            kwargs["env"] = merged_env
 
     return kwargs
 

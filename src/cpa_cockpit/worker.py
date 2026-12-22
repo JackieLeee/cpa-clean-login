@@ -20,6 +20,8 @@ import sys
 import tempfile
 import threading
 import time
+from collections.abc import Callable
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
@@ -67,6 +69,46 @@ def is_codex_callback_url(url: str) -> bool:
         and parsed.port == 1455
         and parsed.path.startswith("/auth/callback")
     )
+
+
+class _ReusableCallbackServer(ThreadingHTTPServer):
+    allow_reuse_address = True
+
+
+def start_local_callback_server(
+    on_callback: Callable[[str], None],
+    *,
+    host: str = "127.0.0.1",
+    port: int = 1455,
+) -> tuple[ThreadingHTTPServer, threading.Thread] | None:
+    """Start a minimal loopback HTTP server to capture OAuth callbacks without Playwright .route()."""
+    html_bytes = CALLBACK_CAPTURED_HTML.encode("utf-8")
+
+    class _Handler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:  # noqa: N802
+            actual_port = int(self.server.server_address[1])
+            full_url = f"http://localhost:{actual_port}{self.path}"
+            if is_codex_callback_url(full_url) or self.path.startswith("/auth/callback"):
+                try:
+                    on_callback(full_url)
+                except Exception:
+                    pass
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(html_bytes)))
+            self.end_headers()
+            self.wfile.write(html_bytes)
+
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            return
+
+    try:
+        srv = _ReusableCallbackServer((host, port), _Handler)
+    except OSError:
+        return None
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    return srv, t
 
 
 def find_free_display(start: int = 100, end: int = 199) -> int:
@@ -242,6 +284,7 @@ def _run_login_mode(
     openbox_proc: subprocess.Popen[bytes] | None = None
     vnc_proc: subprocess.Popen[bytes] | None = None
     openbox_rc: Path | None = None
+    cb_server_pair: tuple[ThreadingHTTPServer, threading.Thread] | None = None
 
     try:
         if prewarmed is not None:
@@ -293,6 +336,7 @@ def _run_login_mode(
             pages_ref: list[Any] = list(context.pages)
             active_idx = 0
             callback_sent = False
+            callback_lock = threading.Lock()
 
             def publish_pages() -> None:
                 summary = []
@@ -308,23 +352,23 @@ def _run_login_mode(
                     summary.append({"index": idx, "title": title[:80], "url": url[:160]})
                 emit_event("pages_updated", pages=summary)
 
-            def handle_route(route: Any) -> None:
+            def trigger_callback(req_url: str) -> None:
                 nonlocal callback_sent
-                req_url = route.request.url
-                if is_codex_callback_url(req_url):
-                    if not callback_sent:
-                        callback_sent = True
-                        emit_event("callback_captured", redirect_url=req_url)
-                    route.fulfill(
-                        status=200,
-                        content_type="text/html; charset=utf-8",
-                        body=CALLBACK_CAPTURED_HTML,
-                    )
+                if not is_codex_callback_url(req_url):
                     return
-                route.continue_()
+                with callback_lock:
+                    if callback_sent:
+                        return
+                    callback_sent = True
+                emit_event("callback_captured", redirect_url=req_url)
 
-            context.route("http://localhost:1455/**", handle_route)
-            context.route("http://127.0.0.1:1455/**", handle_route)
+            # Use a real loopback HTTP listener instead of Playwright route interception, which
+            # globally disables Firefox HTTP cache and routes Cloudflare assets via Juggler.
+            cb_server_pair = start_local_callback_server(trigger_callback, host="127.0.0.1", port=1455)
+            if cb_server_pair is None:
+                # Port 1455 already busy: fall back to read-only listeners (still zero .route() interception)
+                context.on("request", lambda req: trigger_callback(req.url))
+                context.on("requestfailed", lambda req: trigger_callback(req.url))
 
             def on_new_page(new_page: Any) -> None:
                 nonlocal active_idx
@@ -419,7 +463,8 @@ def _run_login_mode(
                                 url, wait_until="domcontentloaded", timeout=60_000
                             )
                     elif action == "continue_oauth":
-                        callback_sent = False
+                        with callback_lock:
+                            callback_sent = False
                         url = str(cmd.get("url") or "")
                         if url:
                             try:
@@ -446,6 +491,12 @@ def _run_login_mode(
                 else:
                     time.sleep(0.15)
     finally:
+        if cb_server_pair is not None:
+            try:
+                cb_server_pair[0].shutdown()
+                cb_server_pair[0].server_close()
+            except Exception:
+                pass
         terminate_process(vnc_proc)
         terminate_process(openbox_proc)
         terminate_process(xvfb_proc)

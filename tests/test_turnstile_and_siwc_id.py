@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import urllib.request
 from pathlib import Path
 
 import pytest
@@ -17,7 +18,7 @@ from cpa_cockpit.cpa_config_editor import (
     read_local_cpa_siwc_identifier,
 )
 from cpa_cockpit.storage import StateStore
-from cpa_cockpit.worker import write_openbox_maximize_rc
+from cpa_cockpit.worker import start_local_callback_server, write_openbox_maximize_rc
 
 
 def _headers(token: str = "test-admin-token-123") -> dict[str, str]:
@@ -35,7 +36,7 @@ def test_openbox_rc_does_not_maximize_past_spoofed_screen() -> None:
         rc_path.unlink(missing_ok=True)
 
 
-def test_launch_kwargs_clamp_window_default_no_canvas_noise_and_disable_coop(tmp_path: Path) -> None:
+def test_launch_kwargs_turnstile_hygiene_and_virtual_display(tmp_path: Path) -> None:
     identity = {
         "window": [1920, 1200],
         "fingerprint": {
@@ -43,18 +44,62 @@ def test_launch_kwargs_clamp_window_default_no_canvas_noise_and_disable_coop(tmp
             "gpu": {"vendor": "Apple Inc.", "renderer": "Apple M2"},
         },
     }
+
+    def fake_launch_options(
+        *,
+        headless=False,
+        fingerprint=None,
+        canvas_noise=False,
+        exclude_addons=None,
+        enable_cache=False,
+        geoip=False,
+        proxy=None,
+        proxy_dns=None,
+        window=None,
+        firefox_user_prefs=None,
+        virtual_display=None,
+    ):
+        return {}
+
     kwargs = build_camoucat_launch_kwargs(
         identity=identity,
         proxy_url="http://127.0.0.1:7890",
         user_data_dir=tmp_path / "profile",
         headless=False,
         display=":101",
+        launch_options_fn=fake_launch_options,
     )
     w, h = kwargs["window"]
     assert w <= 1440 and h <= 900
     assert (w, h) == (1380, 800)
     assert kwargs["canvas_noise"] is False
-    assert kwargs["disable_coop"] is True
+    assert kwargs["exclude_addons"] == ["UBO"]
+    assert kwargs["enable_cache"] is True
+    assert "disable_coop" not in kwargs
+    assert "i_know_what_im_doing" not in kwargs
+    assert kwargs["virtual_display"] == ":101"
+    assert "env" not in kwargs
+
+
+def test_worker_no_context_route_and_local_callback_server() -> None:
+    worker_src = Path(__file__).resolve().parent.parent / "src" / "cpa_cockpit" / "worker.py"
+    assert "context.route(" not in worker_src.read_text(encoding="utf-8")
+
+    captured: list[str] = []
+    pair = start_local_callback_server(captured.append, host="127.0.0.1", port=0)
+    assert pair is not None
+    srv, _ = pair
+    try:
+        port = int(srv.server_address[1])
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/auth/callback?code=c1&state=s1", timeout=3) as resp:
+            assert resp.status == 200
+            body = resp.read().decode("utf-8")
+            assert "授权回调已捕获" in body
+        assert len(captured) == 1
+        assert "code=c1&state=s1" in captured[0]
+    finally:
+        srv.shutdown()
+        srv.server_close()
 
 
 def test_siwc_identifier_read_and_apply_modes(tmp_path: Path) -> None:

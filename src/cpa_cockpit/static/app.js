@@ -1816,6 +1816,7 @@ function openBindOrLoginModal(mode, acct = null) {
           <option value="linux" ${defaultOs === 'linux' ? 'selected' : ''}>Linux（宿主机原生，过盾最稳）</option>
           <option value="windows" ${defaultOs === 'windows' ? 'selected' : ''}>Windows</option>
         </select>
+        <span class="muted" style="font-size:11px;margin-top:3px;display:block;">Linux 宿主机遇到 Cloudflare 循环时，建议切换为 Linux 原生指纹（字体与渲染一致性最高）。</span>
       </label>
       <label style="display:flex;align-items:center;gap:8px;">
         <input id="loginForceShared" type="checkbox" style="width:auto;">
