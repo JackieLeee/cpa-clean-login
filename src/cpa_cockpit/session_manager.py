@@ -111,6 +111,8 @@ class SessionManager:
         self._standby_ready: bool = False
         self._standby_task: asyncio.Task[None] | None = None
         self._shutting_down: bool = False
+        self._cpa_creds_cache: tuple[float, bool, list[dict[str, Any]]] | None = None
+        self._cpa_creds_inflight: dict[bool, asyncio.Task[list[dict[str, Any]]]] = {}
         self.native_eval = native_eval or NativeEvalService(store, self.get_cpa_client)
         self.protection = protection or ProtectionEngine(
             store,
@@ -121,6 +123,42 @@ class SessionManager:
     def get_cpa_client(self) -> CPAClient:
         cfg = self.store.get_config()
         return self._cpa_client_factory(cfg.cpa_base_url, cfg.cpa_management_key)
+
+    def invalidate_cpa_cache(self) -> None:
+        self._cpa_creds_cache = None
+
+    async def get_cached_codex_credentials(
+        self,
+        *,
+        include_proxy_url: bool = True,
+        force: bool = False,
+        ttl_sec: float = 3.0,
+    ) -> list[dict[str, Any]]:
+        """3s TTL + singleflight coalescing cache to avoid redundant CPA credential hydrations."""
+        now_m = time.monotonic()
+        if not force and self._cpa_creds_cache is not None:
+            cached_ts, cached_with_proxy, cached_list = self._cpa_creds_cache
+            if (now_m - cached_ts) < ttl_sec and (cached_with_proxy or not include_proxy_url):
+                return [dict(c) for c in cached_list]
+
+        existing_task = self._cpa_creds_inflight.get(include_proxy_url)
+        if existing_task is not None and not existing_task.done():
+            res = await existing_task
+            return [dict(c) for c in res]
+
+        async def _fetch() -> list[dict[str, Any]]:
+            creds = await self.get_cpa_client().list_codex_credentials(include_proxy_url=include_proxy_url)
+            self._cpa_creds_cache = (time.monotonic(), include_proxy_url, [dict(c) for c in creds])
+            return creds
+
+        task = asyncio.create_task(_fetch())
+        self._cpa_creds_inflight[include_proxy_url] = task
+        try:
+            res = await task
+            return [dict(c) for c in res]
+        finally:
+            if self._cpa_creds_inflight.get(include_proxy_url) is task:
+                self._cpa_creds_inflight.pop(include_proxy_url, None)
 
     async def _kill_process_group(self, proc: asyncio.subprocess.Process | None) -> None:
         if proc is None or proc.returncode is not None:
@@ -374,7 +412,7 @@ class SessionManager:
         cpa_error: str | None = None
         cpa_creds: list[dict[str, Any]] = []
         try:
-            cpa_creds = await self.get_cpa_client().list_codex_credentials(include_proxy_url=True)
+            cpa_creds = await self.get_cached_codex_credentials(include_proxy_url=True)
         except Exception as exc:
             cpa_error = str(exc)
 
@@ -698,6 +736,8 @@ class SessionManager:
                     errors.append(f"{name}: {exc}")
 
         await asyncio.gather(*(_patch_one(n) for n in targets))
+        if updated_names:
+            self.invalidate_cpa_cache()
         return {
             "total": len(creds),
             "already_enabled": already_enabled,
@@ -718,7 +758,7 @@ class SessionManager:
 
         ws_missing_count = 0
         try:
-            creds = await cpa.list_codex_credentials(include_proxy_url=True)
+            creds = await self.get_cached_codex_credentials(include_proxy_url=True)
             ws_missing_count = sum(1 for c in creds if c.get("websockets") is not True)
         except Exception:
             ws_missing_count = 0
@@ -884,6 +924,7 @@ class SessionManager:
                 ws_res = await self.enable_websockets_batch()
             except Exception as exc:
                 ws_res["errors"] = [str(exc)]
+        self.invalidate_cpa_cache()
 
         cpa_write_res: dict[str, Any] | None = None
         if req.write_cpa_config:
@@ -987,6 +1028,7 @@ class SessionManager:
         await cpa.patch_credential_proxy(cpa_name, proxy.build_url(redact=False))
         saved = await self.store.save_account(record)
         await self.store.record_proxy_binding(proxy.id, saved.email or saved.cpa_name)
+        self.invalidate_cpa_cache()
         return saved
 
     async def sync_proxy_to_bound_accounts(self, proxy_id: str) -> dict[str, Any]:
@@ -1008,6 +1050,8 @@ class SessionManager:
                 synced.append(acct.cpa_name)
             except Exception as exc:
                 failed.append({"cpa_name": acct.cpa_name, "error": redact_proxy_secrets(str(exc), [proxy])})
+        if synced:
+            self.invalidate_cpa_cache()
         return {"synced": synced, "failed": failed}
 
     async def rotate_fingerprint(
@@ -1631,6 +1675,7 @@ class SessionManager:
 
                 if rt.timeout_task:
                     rt.timeout_task.cancel()
+                self.invalidate_cpa_cache()
                 await self._kill_process_group(rt.process)
                 if rt.state.mode == "new" and rt.state.status == "done" and rt.state.result_account_key:
                     rt.state.auto_check_job_id = await self._maybe_trigger_auto_identity_check(

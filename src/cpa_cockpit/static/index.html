@@ -599,8 +599,9 @@
             <button type="button" class="filter-pill" data-pfilter="unscored">未评分 <span id="pfcUnscored">0</span></button>
           </div>
           <div class="toolbar-right">
-            <input id="proxySearchInput" type="search" class="search-input" placeholder="搜索标签 / 端口 / IP / 账号…">
+            <input id="proxySearchInput" type="search" class="search-input" placeholder="搜索标签 / 端口 / IP / 账号… (按 / 聚焦)">
             <select id="proxySortSelect" class="sort-select" title="排序方式">
+              <option value="cleanliness_desc" selected>综合干净度 ↓（推荐）</option>
               <option value="default">默认顺序</option>
               <option value="latency_asc">延迟 ↑</option>
               <option value="score_desc">纯净度 ↓</option>
@@ -615,11 +616,12 @@
             <thead>
               <tr>
                 <th>标签 / 代理地址</th>
-                <th style="width:305px;">地区 / 出口 IP / 延迟</th>
-                <th style="width:74px;">OpenAI</th>
-                <th style="width:118px;">纯净度</th>
-                <th style="width:228px;">已绑定账号</th>
-                <th style="width:164px;text-align:right;">操作</th>
+                <th style="width:270px;">地区 / 出口 IP / 延迟</th>
+                <th style="width:68px;">OpenAI</th>
+                <th style="width:106px;">纯净度</th>
+                <th style="width:118px;">综合干净度</th>
+                <th style="width:206px;">已绑定账号</th>
+                <th style="width:154px;text-align:right;">操作</th>
               </tr>
             </thead>
             <tbody id="proxiesTbody"></tbody>

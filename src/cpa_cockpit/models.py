@@ -201,6 +201,52 @@ class ProxyScoreResult(BaseModel):
     checked_at: str = Field(default_factory=utc_now_iso)
 
 
+class ProxyAccountHistoryEntry(BaseModel):
+    """Permanent per-proxy history entry tracking an account's tenure and risk outcomes."""
+
+    identifier: str
+    cpa_name: str | None = None
+    first_bound_at: str = Field(default_factory=utc_now_iso)
+    last_seen_at: str = Field(default_factory=utc_now_iso)
+    unbound_at: str | None = None
+    active: bool = True
+    ever_degraded: bool = False
+    ever_audio_bad: bool = False
+    ever_529_cooldown: bool = False
+    degraded_at: str | None = None
+    max_continuous_days: float = 0.0
+
+
+class ProxyCleanlinessBreakdown(BaseModel):
+    """5-dimension score components (sum before penalties = 0..100)."""
+
+    degrade_score: float = 0.0
+    purity_score: float = 0.0
+    history_score: float = 0.0
+    stability_score: float = 0.0
+    latency_score: float = 0.0
+    penalties: float = 0.0
+
+
+class ProxyCleanlinessScore(BaseModel):
+    """Computed 5-dimension cleanliness score for node recommendation."""
+
+    total: float
+    grade: Literal["S", "A", "B", "C", "D"]
+    recommended: bool = False
+    reachable: bool = True
+    ip_collision: bool = False
+    ip_collision_with: list[str] = Field(default_factory=list)
+    history_count: int = 0
+    degraded_count: int = 0
+    degrade_rate: float | None = None
+    avg_continuous_days: float | None = None
+    max_continuous_days: float | None = None
+    recent_degrade_7d: bool = False
+    flags: list[str] = Field(default_factory=list)
+    breakdown: ProxyCleanlinessBreakdown
+
+
 class ProxyEntry(BaseModel):
     """Stored proxy definition (internal; may contain raw password)."""
 
@@ -217,6 +263,7 @@ class ProxyEntry(BaseModel):
     last_probe: ProxyProbeResult | None = None
     last_score: ProxyScoreResult | None = None
     bound_history: list[str] = Field(default_factory=list)
+    account_ledger: dict[str, ProxyAccountHistoryEntry] = Field(default_factory=dict)
 
     def build_url(self, *, redact: bool = False) -> str:
         return format_proxy_url(
@@ -228,8 +275,16 @@ class ProxyEntry(BaseModel):
             redact=redact,
         )
 
-    def to_public(self, bound_accounts: list[dict[str, Any]] | None = None) -> ProxyPublic:
+    def to_public(
+        self,
+        bound_accounts: list[dict[str, Any]] | None = None,
+        cleanliness: ProxyCleanlinessScore | None = None,
+    ) -> ProxyPublic:
         history = list(self.bound_history)
+        ledger_list = sorted(
+            self.account_ledger.values(),
+            key=lambda e: (not e.active, e.first_bound_at),
+        )
         return ProxyPublic(
             id=self.id,
             label=self.label,
@@ -246,7 +301,9 @@ class ProxyEntry(BaseModel):
             last_score=self.last_score,
             bound_accounts=bound_accounts or [],
             bound_history=history,
-            bound_history_count=len(history),
+            bound_history_count=max(len(history), len(ledger_list)),
+            account_ledger=ledger_list,
+            cleanliness=cleanliness,
         )
 
 
@@ -269,6 +326,8 @@ class ProxyPublic(BaseModel):
     bound_accounts: list[dict[str, Any]] = Field(default_factory=list)
     bound_history: list[str] = Field(default_factory=list)
     bound_history_count: int = 0
+    account_ledger: list[ProxyAccountHistoryEntry] = Field(default_factory=list)
+    cleanliness: ProxyCleanlinessScore | None = None
 
 
 class ProxyCreateRequest(BaseModel):

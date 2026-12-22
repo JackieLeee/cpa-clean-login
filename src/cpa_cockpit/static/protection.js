@@ -940,9 +940,14 @@ export function createProtectionController(ctx) {
         renderEvents();
       });
     });
+    let eventSearchTimer = null;
     $('protEventSearchInput')?.addEventListener('input', (e) => {
-      eventSearch = e.target.value || '';
-      renderEvents();
+      const val = e.target.value || '';
+      clearTimeout(eventSearchTimer);
+      eventSearchTimer = setTimeout(() => {
+        eventSearch = val;
+        renderEvents();
+      }, 120);
     });
   }
 

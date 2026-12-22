@@ -62,6 +62,7 @@ from .proxies import (
     probe_proxies_batch,
     update_proxy_entry,
 )
+from .proxy_scoring import score_all_proxies, sync_proxy_account_ledger
 from .session_manager import SessionError, SessionManager
 from .storage import StateStore
 from .totp import generate_totp
@@ -191,13 +192,21 @@ def create_app(
         accounts = state_store.list_accounts()
         cpa_creds: list[dict[str, Any]] = []
         try:
-            cpa_creds = await manager.get_cpa_client().list_codex_credentials(include_proxy_url=True)
+            cpa_creds = await manager.get_cached_codex_credentials(include_proxy_url=True)
         except Exception:
             pass
         occ = compute_proxy_occupancy(proxies, accounts, cpa_creds)
-        proxies = await state_store.sync_proxy_binding_history(occ)
+        p_state = state_store.get_protection_state()
+        proxies, ledger_changed = sync_proxy_account_ledger(proxies, occ, accounts, cpa_creds, p_state)
+        if ledger_changed:
+            await state_store.save_proxies(proxies)
+        scores, recommended_id = score_all_proxies(proxies, occ)
         return {
-            "proxies": [p.to_public(bound_accounts=occ.get(p.id, [])).model_dump(mode="json") for p in proxies]
+            "proxies": [
+                p.to_public(bound_accounts=occ.get(p.id, []), cleanliness=scores.get(p.id)).model_dump(mode="json")
+                for p in proxies
+            ],
+            "recommended_proxy_id": recommended_id,
         }
 
     @app.get("/api/proxies/{proxy_id}/latency", dependencies=[Depends(require_admin)])
@@ -351,7 +360,9 @@ def create_app(
 
     @app.post("/api/accounts/{cpa_name}/routing", dependencies=[Depends(require_admin)])
     async def api_set_account_routing(cpa_name: str, body: AccountRoutingUpdateRequest) -> dict[str, Any]:
-        return await manager.protection.set_account_routing(cpa_name, body)
+        res = await manager.protection.set_account_routing(cpa_name, body)
+        manager.invalidate_cpa_cache()
+        return res
 
     @app.post("/api/accounts/{cpa_name}/clear-affinity", dependencies=[Depends(require_admin)])
     async def api_clear_account_affinity(cpa_name: str) -> dict[str, Any]:
@@ -384,16 +395,22 @@ def create_app(
         if isinstance(body, dict) and isinstance(body.get("cpa_names"), list):
             names = [str(n) for n in body["cpa_names"] if n]
         local_created_map = {a.cpa_name: a.created_at for a in state_store.list_accounts()}
-        return await manager.protection.sync_quotas(cpa_names=names, local_created_map=local_created_map)
+        res = await manager.protection.sync_quotas(cpa_names=names, local_created_map=local_created_map)
+        manager.invalidate_cpa_cache()
+        return res
 
     @app.post("/api/protection/scan-529", dependencies=[Depends(require_admin)])
     async def api_protection_scan_529() -> dict[str, Any]:
-        return await manager.protection.scan_529_once()
+        res = await manager.protection.scan_529_once()
+        manager.invalidate_cpa_cache()
+        return res
 
     @app.post("/api/protection/reset-529", dependencies=[Depends(require_admin)])
     async def api_protection_reset_529(body: ProtectionReset529Request | None = None) -> dict[str, Any]:
         target = body.cpa_name if body else None
-        return await manager.protection.reset_529(cpa_name=target)
+        res = await manager.protection.reset_529(cpa_name=target)
+        manager.invalidate_cpa_cache()
+        return res
 
     @app.post("/api/protection/inspect", dependencies=[Depends(require_admin)])
     async def api_protection_inspect(
@@ -410,12 +427,14 @@ def create_app(
 
     @app.post("/api/protection/cooldown", dependencies=[Depends(require_admin)])
     async def api_protection_cooldown(body: ProtectionCooldownBatchRequest) -> dict[str, Any]:
-        return await manager.protection.set_cooldown_batch(
+        res = await manager.protection.set_cooldown_batch(
             body.cpa_names,
             hours=body.hours,
             reason=body.reason,
             restore_routing=body.restore_routing,
         )
+        manager.invalidate_cpa_cache()
+        return res
 
     @app.post("/api/protection/test-notification", dependencies=[Depends(require_admin)])
     async def api_protection_test_notification(body: NotificationTestRequest | None = None) -> dict[str, Any]:

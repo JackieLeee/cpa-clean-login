@@ -53,6 +53,7 @@ const state = {
   token: storageGet(TOKEN_STORAGE_KEY, ''),
   accounts: [],
   proxies: [],
+  recommendedProxyId: null,
   vaultList: [],
   activeVault: null,
   lastEmailCode: '',
@@ -78,7 +79,7 @@ const state = {
   accountSort: 'default',
   proxyFilter: 'all',
   proxySearch: '',
-  proxySort: 'default',
+  proxySort: 'cleanliness_desc',
   openMenuFor: null,
   drawer: {
     cpaName: null,
@@ -216,6 +217,36 @@ function openModal(title, htmlContent, onMount) {
 function closeModal() {
   $('modalBackdrop').classList.add('hidden');
   $('modalBody').innerHTML = '';
+}
+
+function debounce(fn, wait = 120) {
+  let timer = null;
+  return (...args) => {
+    clearTimeout(timer);
+    timer = setTimeout(() => fn(...args), wait);
+  };
+}
+
+function renderSkeletonRows(tbody, cols, count = 5) {
+  if (!tbody) return;
+  const widths = [74, 56, 82, 64, 48, 70, 62, 58];
+  tbody.innerHTML = Array.from({ length: count }, (_, r) => {
+    const tds = Array.from({ length: cols }, (__, c) => {
+      const w = widths[(r + c) % widths.length];
+      return `<td><span class="skeleton-bar" style="width:${w}%;"></span></td>`;
+    }).join('');
+    return `<tr>${tds}</tr>`;
+  }).join('');
+}
+
+function formatShortDate(iso) {
+  if (!iso) return '-';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return '-';
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, '0');
+  const day = String(d.getDate()).padStart(2, '0');
+  return `${y}-${m}-${day}`;
 }
 
 function isFpWarnAccount(a) {
@@ -933,60 +964,6 @@ function renderAccounts() {
     })
     .join('');
 
-  tbody.querySelectorAll('.acct-select-cb').forEach((cb) => {
-    cb.addEventListener('change', (ev) => {
-      ev.stopPropagation();
-      const name = cb.dataset.cname;
-      if (cb.checked) state.selectedAccounts.add(name);
-      else state.selectedAccounts.delete(name);
-      updateAccountsBatchBar();
-    });
-  });
-  tbody.querySelectorAll('[data-act]').forEach((el) => {
-    el.addEventListener('click', (ev) => {
-      ev.stopPropagation();
-      const act = el.dataset.act;
-      if (act === 'menu') {
-        openRowMenu(el, el.dataset.name);
-        return;
-      }
-      if (act === 'drawer') {
-        openAccountDrawer(el.dataset.name, 'overview');
-        return;
-      }
-      handleAccountAction(act, el.dataset.name, el.dataset.key);
-    });
-  });
-  tbody.querySelectorAll('[data-vonly-login]').forEach((btn) => {
-    btn.addEventListener('click', async (ev) => {
-      ev.stopPropagation();
-      const em = btn.dataset.vonlyLogin;
-      try {
-        await loadVaultEntryIntoWorkspace(em);
-      } catch {}
-      openBindOrLoginModal('new');
-    });
-  });
-  tbody.querySelectorAll('[data-vonly-edit]').forEach((el) => {
-    el.addEventListener('click', (ev) => {
-      ev.stopPropagation();
-      openVaultEditModal(el.dataset.vonlyEdit);
-    });
-  });
-  tbody.querySelectorAll('[data-vonly-del]').forEach((btn) => {
-    btn.addEventListener('click', async (ev) => {
-      ev.stopPropagation();
-      const em = btn.dataset.vonlyDel;
-      if (!confirm(`确认从凭据库删除待首登账号 ${em}？`)) return;
-      try {
-        await api(`/api/vault/${encodeURIComponent(em)}`, { method: 'DELETE' });
-        showToast(`已删除凭据 ${em}`);
-        await Promise.all([loadVaultList(), loadAccounts()]);
-      } catch (err) {
-        showToast(err.message, true);
-      }
-    });
-  });
 }
 
 function closeRowMenu() {
@@ -1597,16 +1574,102 @@ async function handleAccountAction(act, cpaName, accountKey) {
   }
 }
 
+function sortProxiesForPicker(proxies) {
+  return [...(proxies || [])].sort((a, b) => {
+    const aFree = (a.bound_accounts || []).length === 0 ? 1 : 0;
+    const bFree = (b.bound_accounts || []).length === 0 ? 1 : 0;
+    if (aFree !== bFree) return bFree - aFree;
+    const aReach = a.cleanliness?.reachable !== false ? 1 : 0;
+    const bReach = b.cleanliness?.reachable !== false ? 1 : 0;
+    if (aReach !== bReach) return bReach - aReach;
+    const aNoCol = a.cleanliness?.ip_collision ? 0 : 1;
+    const bNoCol = b.cleanliness?.ip_collision ? 0 : 1;
+    if (aNoCol !== bNoCol) return bNoCol - aNoCol;
+    const aScore = a.cleanliness?.total ?? -1;
+    const bScore = b.cleanliness?.total ?? -1;
+    if (aScore !== bScore) return bScore - aScore;
+    return (a.last_probe?.latency_ms ?? 999999) - (b.last_probe?.latency_ms ?? 999999);
+  });
+}
+
+function renderRecommendedProxyCards(selectedId = '') {
+  const candidates = sortProxiesForPicker(state.proxies).filter((p) => (p.bound_accounts || []).length === 0);
+  const top3 = candidates.slice(0, 3);
+  if (!top3.length) return '';
+  const ranks = ['#1 首选', '#2 推荐', '#3 备选'];
+  const cards = top3
+    .map((p, idx) => {
+      const c = p.cleanliness || {};
+      const g = c.grade || 'B';
+      const total = c.total != null ? `${c.total}分` : '-';
+      const probe = p.last_probe;
+      const lat = probe?.latency_ms != null ? `${probe.latency_ms}ms` : '未测活';
+      const geo = probe?.ok ? `${probe.country || '?'} · ${lat}` : (probe ? '不可达' : '未测活');
+      const purity = p.last_score?.status === 'done' && p.last_score.score != null
+        ? `纯净度 ${p.last_score.score}`
+        : '未测纯净度';
+      const histCnt = c.history_count ?? (p.bound_history_count ?? 0);
+      const tenure = histCnt === 0
+        ? '全新'
+        : `历史${histCnt}${c.max_continuous_days != null ? `·${c.max_continuous_days}d` : ''}`;
+      const degTxt = histCnt > 0 && c.degraded_count > 0 ? ` · 降智${c.degraded_count}` : '';
+      const riskFlags = (c.flags || []).filter((f) => ['同IP已占用', '近7天有降智', '不可达'].includes(f));
+      const riskHtml = riskFlags.length
+        ? `<div class="rec-proxy-meta" style="color:var(--danger);font-weight:600;">${escapeHtml(riskFlags.join(' · '))}</div>`
+        : '';
+      return `<button type="button" class="rec-proxy-card ${p.id === selectedId ? 'selected' : ''}" data-rec-proxy="${escapeHtml(p.id)}">
+        <div class="rec-proxy-top">
+          <span class="rec-rank">${ranks[idx] || `#${idx + 1}`}</span>
+          <span class="clean-score-btn grade-${escapeHtml(g)}" style="padding:1px 6px;font-size:10.5px;pointer-events:none;">
+            <span class="clean-score-grade" style="width:14px;height:14px;font-size:9px;">${escapeHtml(g)}</span>${escapeHtml(total)}
+          </span>
+        </div>
+        <div class="rec-proxy-label" title="${escapeHtml(p.label)}">${escapeHtml(p.label)}</div>
+        <div class="rec-proxy-meta">${escapeHtml(geo)}</div>
+        <div class="rec-proxy-meta">${escapeHtml(purity)} · ${escapeHtml(tenure)}${escapeHtml(degTxt)}</div>
+        ${riskHtml}
+      </button>`;
+    })
+    .join('');
+  return `<div class="rec-proxy-section">
+    <div class="rec-proxy-title">
+      <span>智能推荐干净节点（Top ${top3.length}）</span>
+      <span class="muted" style="font-weight:400;font-size:11px;">点击卡片快速选中</span>
+    </div>
+    <div class="rec-proxy-grid">${cards}</div>
+  </div>`;
+}
+
+function wireRecProxyCards(root, selectEl) {
+  if (!selectEl) return;
+  const syncActive = (val) => {
+    root.querySelectorAll('.rec-proxy-card').forEach((card) => {
+      card.classList.toggle('selected', card.dataset.recProxy === val);
+    });
+  };
+  root.querySelectorAll('.rec-proxy-card').forEach((card) => {
+    card.addEventListener('click', () => {
+      const pid = card.dataset.recProxy || '';
+      selectEl.value = pid;
+      syncActive(pid);
+    });
+  });
+  selectEl.addEventListener('change', () => syncActive(selectEl.value));
+}
+
 function proxyOptionsHtml(selectedId = '') {
   if (!state.proxies.length) {
     return '<option value="">请先导入 Clash 代理</option>';
   }
-  return state.proxies
+  return sortProxiesForPicker(state.proxies)
     .map((p) => {
       const occ = (p.bound_accounts || []).length;
-      const tag = occ > 0 ? ` [已占 ${occ}]` : ' [空闲]';
+      const c = p.cleanliness;
+      const statusTag = occ > 0 ? `已占 ${occ}` : '空闲';
+      const prefix = c ? `[${c.grade} ${c.total}分 · ${statusTag}] ` : `[${statusTag}] `;
       const ipInfo = p.last_probe?.exit_ip ? ` · ${p.last_probe.exit_ip} (${p.last_probe.country || '?'})` : '';
-      return `<option value="${escapeHtml(p.id)}" ${p.id === selectedId ? 'selected' : ''}>${escapeHtml(p.label)}${escapeHtml(ipInfo)}${tag}</option>`;
+      const warn = c?.ip_collision ? ' · ⚠同IP已占' : (c && !c.reachable ? ' · ⚠不可达' : '');
+      return `<option value="${escapeHtml(p.id)}" ${p.id === selectedId ? 'selected' : ''}>${escapeHtml(prefix + p.label + ipInfo + warn)}</option>`;
     })
     .join('');
 }
@@ -1680,11 +1743,17 @@ function openRoutingModal(acct) {
 }
 
 function openBindModal(acct) {
+  const defaultProxy =
+    acct.proxy_id ||
+    state.recommendedProxyId ||
+    sortProxiesForPicker(state.proxies).find((p) => (p.bound_accounts || []).length === 0)?.id ||
+    '';
   openModal(
     `绑定 / 同步代理 — ${acct.cpa_name}`,
     `<form id="bindForm">
+      ${renderRecommendedProxyCards(defaultProxy)}
       <label><span>选择 Clash 出口端口</span>
-        <select id="bindProxySelect" required>${proxyOptionsHtml(acct.proxy_id || '')}</select>
+        <select id="bindProxySelect" required>${proxyOptionsHtml(defaultProxy)}</select>
       </label>
       <label style="display:flex;align-items:center;gap:8px;margin-top:8px;">
         <input id="bindForceShared" type="checkbox" style="width:auto;">
@@ -1696,6 +1765,7 @@ function openBindModal(acct) {
       </div>
     </form>`,
     (root) => {
+      wireRecProxyCards(root, root.querySelector('#bindProxySelect'));
       root.querySelector('#bindCancel').addEventListener('click', closeModal);
       root.querySelector('#bindForm').addEventListener('submit', async (e) => {
         e.preventDefault();
@@ -1720,7 +1790,11 @@ function openBindModal(acct) {
 
 function openBindOrLoginModal(mode, acct = null) {
   const title = mode === 'relogin' ? `定向续登 — ${acct.cpa_name}` : '新增 Codex 干净登录';
-  const defaultProxy = acct?.proxy_id || (state.proxies.find((p) => (p.bound_accounts || []).length === 0)?.id || '');
+  const defaultProxy =
+    acct?.proxy_id ||
+    state.recommendedProxyId ||
+    sortProxiesForPicker(state.proxies).find((p) => (p.bound_accounts || []).length === 0)?.id ||
+    '';
   const defaultOs = acct?.identity?.os || state.settings?.default_os || 'macos';
   const emptyProxyBanner = !state.proxies.length
     ? `<div class="alert alert-warn" style="margin-bottom:4px;">
@@ -1732,7 +1806,8 @@ function openBindOrLoginModal(mode, acct = null) {
     title,
     `<form id="startLoginForm">
       ${emptyProxyBanner}
-      <label><span>选择专属 Clash 出口端口（优先选 [空闲]）</span>
+      ${renderRecommendedProxyCards(defaultProxy)}
+      <label><span>选择专属 Clash 出口端口（按综合干净度排序）</span>
         <select id="loginProxySelect" required>${proxyOptionsHtml(defaultProxy)}</select>
       </label>
       <label><span>模拟浏览器系统指纹</span>
@@ -1751,6 +1826,7 @@ function openBindOrLoginModal(mode, acct = null) {
       </div>
     </form>`,
     (root) => {
+      wireRecProxyCards(root, root.querySelector('#loginProxySelect'));
       const gotoBtn = root.querySelector('#gotoClashDiscoverBtn');
       if (gotoBtn) {
         gotoBtn.addEventListener('click', () => {
@@ -1786,6 +1862,7 @@ function openBindOrLoginModal(mode, acct = null) {
 async function loadProxies() {
   const data = await api('/api/proxies');
   state.proxies = data.proxies || [];
+  state.recommendedProxyId = data.recommended_proxy_id || null;
   renderProxies();
 }
 
@@ -1815,8 +1892,18 @@ function getFilteredSortedProxies() {
       .toLowerCase();
     return hay.includes(q);
   });
-  const sort = state.proxySort || 'default';
-  if (sort === 'latency_asc') {
+  const sort = state.proxySort || 'cleanliness_desc';
+  if (sort === 'cleanliness_desc') {
+    list.sort((a, b) => {
+      const aReach = a.cleanliness?.reachable !== false ? 1 : 0;
+      const bReach = b.cleanliness?.reachable !== false ? 1 : 0;
+      if (aReach !== bReach) return bReach - aReach;
+      const aScore = a.cleanliness?.total ?? -1;
+      const bScore = b.cleanliness?.total ?? -1;
+      if (aScore !== bScore) return bScore - aScore;
+      return (a.last_probe?.latency_ms ?? 999999) - (b.last_probe?.latency_ms ?? 999999);
+    });
+  } else if (sort === 'latency_asc') {
     list.sort((a, b) => (a.last_probe?.latency_ms ?? 999999) - (b.last_probe?.latency_ms ?? 999999));
   } else if (sort === 'score_desc') {
     list.sort((a, b) => (b.last_score?.score ?? -1) - (a.last_score?.score ?? -1));
@@ -1849,7 +1936,7 @@ function renderProxies() {
   setTxt('pfcUnscored', unscoredCnt);
 
   if (!state.proxies.length) {
-    tbody.innerHTML = `<tr><td colspan="6" class="muted">暂无代理。点击上方「一键识别本机 Clash」或「端口段导入」。</td></tr>`;
+    tbody.innerHTML = `<tr><td colspan="7" class="muted">暂无代理。点击上方「一键识别本机 Clash」或「端口段导入」。</td></tr>`;
     return;
   }
 
@@ -1870,7 +1957,7 @@ function renderProxies() {
 
   const rows = getFilteredSortedProxies();
   if (!rows.length) {
-    tbody.innerHTML = `<tr><td colspan="6" class="muted">当前筛选或搜索条件下没有匹配的代理端口。</td></tr>`;
+    tbody.innerHTML = `<tr><td colspan="7" class="muted">当前筛选或搜索条件下没有匹配的代理端口。</td></tr>`;
     return;
   }
 
@@ -1938,6 +2025,27 @@ function renderProxies() {
         : `<span class="pill pill-danger pill-xs">多号共用 (${bound.length})</span>`;
       const boundHtml = `<div class="cell-main">${mainBound}${histChip}</div>`;
 
+      const c = p.cleanliness;
+      let cleanHtml = '<span class="muted">-</span>';
+      if (c) {
+        const g = c.grade || 'D';
+        const hasRisk = Boolean(c.ip_collision || c.recent_degrade_7d || !c.reachable);
+        const riskDot = hasRisk ? '<span class="clean-risk-dot" title="存在风险标记，点击查看详情"></span>' : '';
+        const flagTip = (c.flags || []).length ? `标记：${c.flags.join(' / ')}\n点击查看 5 维拆解与历史台账` : '点击查看 5 维拆解与历史台账';
+        const subParts = [];
+        if (c.ip_collision) subParts.push('同IP占用');
+        else if (!c.reachable) subParts.push('不可达');
+        else if (c.recent_degrade_7d) subParts.push('近7天降智');
+        else if (c.history_count === 0) subParts.push('全新');
+        else if (c.max_continuous_days != null) subParts.push(`${c.max_continuous_days}d · 降智${c.degraded_count}`);
+        const subText = subParts.join(' · ') || (c.recommended ? '推荐' : '');
+        const subColor = hasRisk ? 'color:var(--danger);' : (c.recommended ? 'color:var(--ok);' : '');
+        cleanHtml = `<button type="button" class="clean-score-btn grade-${escapeHtml(g)}" data-pact="clean_detail" data-id="${escapeHtml(p.id)}" title="${escapeHtml(flagTip)}">
+            <span class="clean-score-grade">${escapeHtml(g)}</span>${escapeHtml(c.total)}${riskDot}
+          </button>
+          <div class="cell-sub" style="${subColor}">${escapeHtml(subText || '-')}</div>`;
+      }
+
       return `
         <tr>
           <td>
@@ -1949,6 +2057,7 @@ function renderProxies() {
           <td>${probeHtml}</td>
           <td>${openaiHtml}</td>
           <td>${scoreHtml}</td>
+          <td>${cleanHtml}</td>
           <td>${boundHtml}</td>
           <td style="text-align:right;">
             <div class="row-actions">
@@ -1962,15 +2071,135 @@ function renderProxies() {
         </tr>`;
     })
     .join('');
+}
 
-  tbody.querySelectorAll('button[data-pact]').forEach((btn) => {
-    btn.addEventListener('click', () => handleProxyAction(btn.dataset.pact, btn.dataset.id));
+function openProxyCleanlinessModal(proxy) {
+  const c = proxy.cleanliness || {};
+  const bd = c.breakdown || {};
+  const g = c.grade || 'D';
+  const dimBar = (label, val, maxVal) => {
+    const v = Number(val ?? 0);
+    const pct = Math.max(0, Math.min(100, (v / maxVal) * 100));
+    const cls = pct >= 75 ? 'ok' : pct >= 45 ? 'warn' : 'danger';
+    return `<div class="breakdown-item">
+      <span class="muted">${escapeHtml(label)}</span>
+      <div class="breakdown-track"><div class="breakdown-fill ${cls}" style="width:${pct.toFixed(1)}%;"></div></div>
+      <span class="breakdown-val">${v.toFixed(1)} / ${maxVal}</span>
+    </div>`;
+  };
+  const penaltyRow = (bd.penalties ?? 0) < 0
+    ? `<div class="breakdown-item">
+        <span style="color:var(--danger);font-weight:600;">风险扣分</span>
+        <div class="breakdown-track"><div class="breakdown-fill danger" style="width:100%;"></div></div>
+        <span class="breakdown-val" style="color:var(--danger);">${Number(bd.penalties).toFixed(1)}</span>
+      </div>`
+    : '';
+  const flagsHtml = (c.flags || []).length
+    ? (c.flags || [])
+        .map((f) => {
+          const isBad = ['同IP已占用', '近7天有降智', '不可达'].includes(f) || f.startsWith('高频轮换');
+          const isGood = ['实战0降智', '全新未用'].includes(f);
+          const cls = isBad ? 'pill-danger' : isGood ? 'pill-ok' : 'pill-warn';
+          return `<span class="pill ${cls} pill-xs">${escapeHtml(f)}</span>`;
+        })
+        .join(' ')
+    : '<span class="muted" style="font-size:12px;">无风险标记</span>';
+  const collisionHtml = c.ip_collision && (c.ip_collision_with || []).length
+    ? `<div class="alert alert-danger" style="margin:8px 0;padding:8px 10px;font-size:12px;">当前空闲节点出口 IP 与以下在用节点相同：<strong>${escapeHtml(c.ip_collision_with.join('、'))}</strong>（已扣 25 分）。</div>`
+    : '';
+  const ledgerMap = proxy.account_ledger || {};
+  const ledgerRows = Object.values(ledgerMap).sort((a, b) => {
+    if (a.active !== b.active) return a.active ? -1 : 1;
+    return String(b.last_seen_at || '').localeCompare(String(a.last_seen_at || ''));
   });
+  const ledgerHtml = ledgerRows.length
+    ? `<div class="table-wrap" style="max-height:220px;overflow:auto;margin-top:8px;">
+        <table class="accounts-table" style="font-size:12px;">
+          <thead>
+            <tr>
+              <th>账号</th>
+              <th style="width:66px;">状态</th>
+              <th style="width:74px;">连续在线</th>
+              <th style="width:126px;">风险记录</th>
+              <th style="width:94px;">首次绑定</th>
+              <th style="width:94px;">解绑时间</th>
+            </tr>
+          </thead>
+          <tbody>
+            ${ledgerRows.map((entry) => {
+              const tags = [];
+              if (entry.ever_degraded) tags.push('<span class="pill pill-danger pill-xs">降智</span>');
+              if (entry.ever_audio_bad) tags.push('<span class="pill pill-danger pill-xs">无音频</span>');
+              if (entry.ever_529_cooldown) tags.push('<span class="pill pill-warn pill-xs">529静置</span>');
+              const riskCell = tags.length ? tags.join(' ') : '<span class="pill pill-ok pill-xs">健康</span>';
+              const stCell = entry.active
+                ? '<span class="pill pill-info pill-xs">在用</span>'
+                : '<span class="pill pill-muted pill-xs">已解绑</span>';
+              return `<tr>
+                <td class="cell-ellipsis" title="${escapeHtml(entry.identifier)}" style="max-width:170px;">${escapeHtml(entry.identifier)}</td>
+                <td>${stCell}</td>
+                <td style="font-variant-numeric:tabular-nums;">${Number(entry.max_continuous_days ?? 0).toFixed(1)} 天</td>
+                <td>${riskCell}</td>
+                <td class="muted">${escapeHtml(formatShortDate(entry.first_bound_at))}</td>
+                <td class="muted">${escapeHtml(entry.active ? '-' : formatShortDate(entry.unbound_at))}</td>
+              </tr>`;
+            }).join('')}
+          </tbody>
+        </table>
+      </div>`
+    : '<div class="muted" style="font-size:12px;padding:10px 0;">该节点暂无历史绑定记录（全新节点）。</div>';
+
+  openModal(
+    `节点综合干净度 — ${proxy.label}`,
+    `<div style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;margin-bottom:10px;">
+      <div style="display:flex;align-items:center;gap:10px;">
+        <span class="clean-score-btn grade-${escapeHtml(g)}" style="font-size:16px;padding:5px 12px;cursor:default;">
+          <span class="clean-score-grade" style="width:22px;height:22px;font-size:13px;">${escapeHtml(g)}</span>${escapeHtml(c.total ?? '-')} 分
+        </span>
+        <span class="pill ${c.recommended ? 'pill-ok' : 'pill-muted'} pill-xs">${c.recommended ? '可推荐给新号' : '不作为首选推荐'}</span>
+      </div>
+      <div style="display:flex;gap:4px;flex-wrap:wrap;">${flagsHtml}</div>
+    </div>
+    ${collisionHtml}
+    <div class="breakdown-grid">
+      ${dimBar('降智与风控', bd.degrade_score, 30)}
+      ${dimBar('IP 纯净度', bd.purity_score, 25)}
+      ${dimBar('历史账号数', bd.history_score, 20)}
+      ${dimBar('连续在线', bd.stability_score, 15)}
+      ${dimBar('延迟与可达', bd.latency_score, 10)}
+      ${penaltyRow}
+    </div>
+    <div class="muted" style="font-size:11.5px;margin-top:8px;">
+      历史账号 <strong>${c.history_count ?? 0}</strong> 个 · 曾降智/风控 <strong>${c.degraded_count ?? 0}</strong> 个 · 降智率 <strong>${c.degrade_rate != null ? `${(c.degrade_rate * 100).toFixed(1)}%` : '-'}</strong> · 均值/最长在线 <strong>${c.avg_continuous_days ?? '-'} / ${c.max_continuous_days ?? '-'} 天</strong>
+    </div>
+    <div class="settings-section-label" style="margin-top:14px;">永久账号历史台账（${ledgerRows.length}）</div>
+    ${ledgerHtml}
+    <div class="btn-row" style="justify-content:flex-end;margin-top:12px;">
+      <button type="button" class="btn btn-secondary btn-sm" id="cleanModalProbeBtn">重新测活</button>
+      <button type="button" class="btn btn-secondary btn-sm" id="cleanModalScoreBtn">重测纯净度</button>
+      <button type="button" class="btn btn-primary btn-sm" id="cleanModalCloseBtn">关闭</button>
+    </div>`,
+    (root) => {
+      root.querySelector('#cleanModalCloseBtn').addEventListener('click', closeModal);
+      root.querySelector('#cleanModalProbeBtn').addEventListener('click', () => {
+        closeModal();
+        handleProxyAction('probe', proxy.id);
+      });
+      root.querySelector('#cleanModalScoreBtn').addEventListener('click', () => {
+        closeModal();
+        handleProxyAction('score', proxy.id);
+      });
+    }
+  );
 }
 
 async function handleProxyAction(act, proxyId) {
   const proxy = state.proxies.find((p) => p.id === proxyId);
   if (!proxy) return;
+  if (act === 'clean_detail') {
+    openProxyCleanlinessModal(proxy);
+    return;
+  }
   if (act === 'probe') {
     state.busy.probingIds.add(proxyId);
     renderProxies();
@@ -3201,6 +3430,8 @@ async function loadHealthAndSettings() {
 
 async function bootstrapApp() {
   showAppShell();
+  renderSkeletonRows($('accountsTbody'), 8, 6);
+  renderSkeletonRows($('proxiesTbody'), 7, 5);
   const [, , , , activeRes] = await Promise.all([
     loadProxies(),
     loadAccounts(),
@@ -3278,10 +3509,10 @@ function bindEvents() {
       renderAccounts();
     });
   });
-  $('accountSearchInput')?.addEventListener('input', (e) => {
+  $('accountSearchInput')?.addEventListener('input', debounce((e) => {
     state.accountSearch = e.target.value || '';
     renderAccounts();
-  });
+  }, 120));
   $('accountSortSelect')?.addEventListener('change', (e) => {
     state.accountSort = e.target.value || 'default';
     renderAccounts();
@@ -3305,13 +3536,78 @@ function bindEvents() {
       renderProxies();
     });
   });
-  $('proxySearchInput')?.addEventListener('input', (e) => {
+  $('proxySearchInput')?.addEventListener('input', debounce((e) => {
     state.proxySearch = e.target.value || '';
     renderProxies();
-  });
+  }, 120));
   $('proxySortSelect')?.addEventListener('change', (e) => {
-    state.proxySort = e.target.value || 'default';
+    state.proxySort = e.target.value || 'cleanliness_desc';
     renderProxies();
+  });
+  $('proxiesTbody')?.addEventListener('click', (e) => {
+    const btn = e.target.closest('button[data-pact]');
+    if (!btn || btn.disabled) return;
+    handleProxyAction(btn.dataset.pact, btn.dataset.id);
+  });
+  $('accountsTbody')?.addEventListener('change', (e) => {
+    const cb = e.target.closest('.acct-select-cb');
+    if (!cb) return;
+    e.stopPropagation();
+    const name = cb.dataset.cname;
+    if (cb.checked) state.selectedAccounts.add(name);
+    else state.selectedAccounts.delete(name);
+    updateAccountsBatchBar();
+  });
+  $('accountsTbody')?.addEventListener('click', async (e) => {
+    const cb = e.target.closest('.acct-select-cb');
+    if (cb) {
+      e.stopPropagation();
+      return;
+    }
+    const actEl = e.target.closest('[data-act]');
+    if (actEl) {
+      e.stopPropagation();
+      const act = actEl.dataset.act;
+      if (act === 'menu') {
+        openRowMenu(actEl, actEl.dataset.name);
+        return;
+      }
+      if (act === 'drawer') {
+        openAccountDrawer(actEl.dataset.name, 'overview');
+        return;
+      }
+      handleAccountAction(act, actEl.dataset.name, actEl.dataset.key);
+      return;
+    }
+    const vonlyLogin = e.target.closest('[data-vonly-login]');
+    if (vonlyLogin) {
+      e.stopPropagation();
+      const em = vonlyLogin.dataset.vonlyLogin;
+      try {
+        await loadVaultEntryIntoWorkspace(em);
+      } catch {}
+      openBindOrLoginModal('new');
+      return;
+    }
+    const vonlyEdit = e.target.closest('[data-vonly-edit]');
+    if (vonlyEdit) {
+      e.stopPropagation();
+      openVaultEditModal(vonlyEdit.dataset.vonlyEdit);
+      return;
+    }
+    const vonlyDel = e.target.closest('[data-vonly-del]');
+    if (vonlyDel) {
+      e.stopPropagation();
+      const em = vonlyDel.dataset.vonlyDel;
+      if (!confirm(`确认从凭据库删除待首登账号 ${em}？`)) return;
+      try {
+        await api(`/api/vault/${encodeURIComponent(em)}`, { method: 'DELETE' });
+        showToast(`已删除凭据 ${em}`);
+        await Promise.all([loadVaultList(), loadAccounts()]);
+      } catch (err) {
+        showToast(err.message, true);
+      }
+    }
   });
   $('proxyKpiGrid')?.querySelectorAll('.health-kpi[data-pkpi]').forEach((card) => {
     card.addEventListener('click', () => {
@@ -3339,13 +3635,33 @@ function bindEvents() {
   window.addEventListener('resize', () => closeRowMenu());
   window.addEventListener('scroll', () => closeRowMenu(), true);
   document.addEventListener('keydown', (e) => {
-    if (e.key !== 'Escape') return;
-    if (state.openMenuFor) {
-      closeRowMenu();
-    } else if (!$('modalBackdrop').classList.contains('hidden')) {
-      closeModal();
-    } else if (state.drawer.cpaName) {
-      closeAccountDrawer();
+    if (e.key === 'Escape') {
+      if (state.openMenuFor) {
+        closeRowMenu();
+      } else if (!$('modalBackdrop').classList.contains('hidden')) {
+        closeModal();
+      } else if (state.drawer.cpaName) {
+        closeAccountDrawer();
+      }
+      return;
+    }
+    if (e.key === '/' && !e.ctrlKey && !e.metaKey && !e.altKey) {
+      const tag = (document.activeElement?.tagName || '').toUpperCase();
+      if (['INPUT', 'TEXTAREA', 'SELECT'].includes(tag) || document.activeElement?.isContentEditable) return;
+      const activePanel = document.querySelector('.tab-panel.active');
+      const searchMap = {
+        'tab-accounts': 'accountSearchInput',
+        'tab-proxies': 'proxySearchInput',
+        'tab-eval': 'evalSearchInput',
+        'tab-protection': 'protEventSearchInput',
+      };
+      const targetId = activePanel ? searchMap[activePanel.id] : null;
+      const input = targetId ? $(targetId) : null;
+      if (input && input.offsetParent !== null) {
+        e.preventDefault();
+        input.focus();
+        input.select?.();
+      }
     }
   });
 
@@ -3578,10 +3894,10 @@ function bindEvents() {
       renderCandyEval();
     });
   });
-  $('evalSearchInput')?.addEventListener('input', (e) => {
+  $('evalSearchInput')?.addEventListener('input', debounce((e) => {
     state.evalSearch = e.target.value || '';
     renderCandyEval();
-  });
+  }, 120));
   document.querySelectorAll('.health-kpi[data-hkpi]').forEach((card) => {
     card.addEventListener('click', () => {
       const f = card.dataset.hkpi || 'all';
