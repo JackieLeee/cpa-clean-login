@@ -867,7 +867,14 @@ const ACCOUNT_GROUP_DEFS = [
 function classifyAccountGroup(a) {
   if (a.live_work?.is_working) return 'working';
   if (a.vault_only) return 'pending';
-  if (a.requires_sign_in || a.missing_in_cpa || a.proxy_drift || a.unavailable) return 'action';
+  if (a.requires_sign_in || a.missing_in_cpa || a.proxy_drift) return 'action';
+  const isQuotaExhausted = Boolean(
+    a.quota_throttled
+    || a.quota_blocked
+    || String(a.cpa_status_message || '').trim().toLowerCase() === 'credential_quota'
+  );
+  if (a.in_cooldown || isQuotaExhausted || a.disabled) return 'sleeping';
+  if (a.unavailable) return 'action';
   if (a.protection_state === 'healthy' && a.protection_label !== '5h 预警分流') return 'ready';
   if (
     a.protection_label === '5h 预警分流'

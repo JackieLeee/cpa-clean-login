@@ -124,6 +124,80 @@ DEFAULT_CODEX_MODELS: list[str] = [
 ]
 
 
+def _parse_pct_val(val: Any) -> float | None:
+    if val is None or isinstance(val, bool):
+        return None
+    try:
+        num = float(val)
+    except (TypeError, ValueError):
+        return None
+    if num != num:  # NaN
+        return None
+    return max(0.0, min(100.0, num))
+
+
+def _extract_window_quota(obj: Any) -> tuple[float | None, str | None]:
+    if not isinstance(obj, dict):
+        return None, None
+    used = _parse_pct_val(obj.get("used_percent"))
+    if used is None:
+        used = _parse_pct_val(obj.get("used_pct"))
+    if used is None:
+        rem = _parse_pct_val(obj.get("remaining_percent"))
+        if rem is None:
+            rem = _parse_pct_val(obj.get("remaining_pct"))
+        if rem is not None:
+            used = max(0.0, min(100.0, 100.0 - rem))
+    reset_at = obj.get("reset_at") or obj.get("resets_at")
+    return used, (str(reset_at) if reset_at else None)
+
+
+def _extract_cpa_quota_overlay(item: dict[str, Any]) -> dict[str, Any]:
+    """Extract live quota exhaustion/signal hints directly from CPA v8 credential item."""
+    status_msg = str(item.get("status_message") or "").strip().lower()
+    is_cred_quota = status_msg == "credential_quota"
+    quota_blocked = bool(item.get("quota_blocked", False)) or is_cred_quota
+
+    five_h_used: float | None = None
+    five_h_reset: str | None = None
+    weekly_used: float | None = None
+    weekly_reset: str | None = None
+    has_signal = False
+
+    quota_obj = item.get("quota")
+    if isinstance(quota_obj, dict):
+        sources: list[dict[str, Any]] = [quota_obj]
+        if isinstance(quota_obj.get("signals"), dict):
+            sources.append(quota_obj["signals"])
+        for src in sources:
+            if five_h_used is None:
+                for k in ("5h", "five_hour", "primary", "primary_window"):
+                    u, r = _extract_window_quota(src.get(k))
+                    if u is not None:
+                        five_h_used, five_h_reset = u, r
+                        has_signal = True
+                        break
+            if weekly_used is None:
+                for k in ("weekly", "7d", "secondary", "secondary_window"):
+                    u, r = _extract_window_quota(src.get(k))
+                    if u is not None:
+                        weekly_used, weekly_reset = u, r
+                        has_signal = True
+                        break
+
+    if quota_blocked and five_h_used is None:
+        five_h_used = 100.0
+
+    return {
+        "quota_blocked": quota_blocked,
+        "has_signal": has_signal,
+        "five_hour_used_pct": five_h_used,
+        "five_hour_reset_at": five_h_reset,
+        "weekly_used_pct": weekly_used,
+        "weekly_reset_at": weekly_reset,
+    }
+
+
 def _normalize_credential_item(item: dict[str, Any]) -> dict[str, Any]:
     id_token = item.get("id_token") if isinstance(item.get("id_token"), dict) else {}
     name = str(item.get("name") or item.get("id") or "").strip()
@@ -166,6 +240,8 @@ def _normalize_credential_item(item: dict[str, Any]) -> dict[str, Any]:
         "status": item.get("status"),
         "status_message": item.get("status_message"),
         "last_error": item.get("last_error"),
+        "quota_blocked": bool(item.get("quota_blocked", False)),
+        "cpa_quota": _extract_cpa_quota_overlay(item),
         "model_states": model_states,
         "excluded_models": [
             str(m).strip()

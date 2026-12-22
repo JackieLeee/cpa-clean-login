@@ -309,6 +309,74 @@ def test_offline_flowchart_playground_exists() -> None:
     assert "gpt-6.2" in content
 
 
+def test_cpa_quota_overlay_overrides_stale_five_hour_cache(tmp_store: StateStore) -> None:
+    import asyncio
+    from cpa_cockpit.cpa_client import CPAClient, _normalize_credential_item
+    from cpa_cockpit.session_manager import SessionManager
+
+    norm = _normalize_credential_item(
+        {
+            "name": "exhausted.json",
+            "provider": "codex",
+            "status": "error",
+            "status_message": "credential_quota",
+            "unavailable": True,
+            "quota_blocked": True,
+        }
+    )
+    assert norm["quota_blocked"] is True
+    assert norm["cpa_quota"]["five_hour_used_pct"] == 100.0
+
+    # Seed stale cached 5h=0% in protection state
+    p_st = tmp_store.get_protection_state()
+    p_st.accounts["exhausted.json"] = ProtectionAccountRecord(
+        cpa_name="exhausted.json",
+        five_hour_used_pct=0.0,
+        weekly_used_pct=18.0,
+    )
+    asyncio.run(tmp_store.save_protection_state(p_st))
+
+    cfg = tmp_store.get_config()
+    cfg.cpa_base_url = "http://cpa.test"
+    cfg.cpa_management_key = "k"
+    asyncio.run(tmp_store.save_config(cfg))
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        if req.url.path == "/v8/management/credentials":
+            return httpx.Response(
+                200,
+                json={
+                    "files": [
+                        {
+                            "name": "exhausted.json",
+                            "email": "exhausted@example.com",
+                            "provider": "codex",
+                            "status": "error",
+                            "status_message": "credential_quota",
+                            "unavailable": True,
+                            "quota_blocked": True,
+                            "quota": {"signals": {"weekly": {"used_percent": 54.0}}},
+                        }
+                    ]
+                },
+            )
+        return httpx.Response(404)
+
+    manager = SessionManager(
+        tmp_store,
+        cpa_client_factory=lambda base, key: CPAClient(base, key, transport=httpx.MockTransport(handler)),
+        enable_prewarm=False,
+        auto_probe_enabled=False,
+    )
+    merged = asyncio.run(manager.list_merged_accounts())
+    row = next(a for a in merged["accounts"] if a["cpa_name"] == "exhausted.json")
+    assert row["five_hour_used_pct"] == 100.0
+    assert row["weekly_used_pct"] == 54.0
+    assert row["quota_blocked"] is True
+    assert row["quota_throttled"] is True
+    assert row["protection_state"] == "quota_brake"
+
+
 def test_simulate_and_template_endpoints_do_not_persist(tmp_store: StateStore) -> None:
     import asyncio
     from cpa_cockpit.cpa_client import CPAClient

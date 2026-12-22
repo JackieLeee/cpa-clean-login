@@ -551,6 +551,37 @@ class SessionManager:
                 "sessions": [],
             }
             rf_plan = flow_accounts.get(cpa_name) or {}
+            cq = cred.get("cpa_quota") or {}
+            cpa_quota_blocked = bool(cred.get("quota_blocked") or cq.get("quota_blocked"))
+            eff_fh_used = vm.get("five_hour_used_pct")
+            eff_fh_reset = vm.get("five_hour_reset_at")
+            if cq.get("five_hour_used_pct") is not None and (
+                eff_fh_used is None
+                or cq.get("has_signal")
+                or cpa_quota_blocked
+                or float(cq["five_hour_used_pct"]) >= 100.0
+            ):
+                eff_fh_used = cq["five_hour_used_pct"]
+                if cq.get("five_hour_reset_at"):
+                    eff_fh_reset = cq["five_hour_reset_at"]
+            eff_wk_used = vm.get("weekly_used_pct")
+            eff_wk_reset = vm.get("weekly_reset_at")
+            if cq.get("weekly_used_pct") is not None and (
+                eff_wk_used is None or cq.get("has_signal")
+            ):
+                eff_wk_used = cq["weekly_used_pct"]
+                if cq.get("weekly_reset_at"):
+                    eff_wk_reset = cq["weekly_reset_at"]
+
+            eff_prot_state = vm.get("protection_state", "healthy")
+            eff_prot_label = vm.get("protection_label", "健康就绪")
+            eff_prot_reason = vm.get("protection_reason", "")
+            eff_quota_throttled = bool(vm.get("quota_throttled", False))
+            if cpa_quota_blocked and eff_prot_state == "healthy":
+                eff_prot_state = "quota_brake"
+                eff_prot_label = "5h 耗尽"
+                eff_prot_reason = "CPA 实时标记 quota_blocked / credential_quota"
+                eff_quota_throttled = True
 
             merged.append(
                 {
@@ -563,9 +594,9 @@ class SessionManager:
                     "created_at": cred.get("created_at") or (rec.created_at if rec else None),
                     "age_days": vm.get("age_days"),
                     "is_new_account": vm.get("is_new_account", True),
-                    "protection_state": vm.get("protection_state", "healthy"),
-                    "protection_label": vm.get("protection_label", "健康就绪"),
-                    "protection_reason": vm.get("protection_reason", ""),
+                    "protection_state": eff_prot_state,
+                    "protection_label": eff_prot_label,
+                    "protection_reason": eff_prot_reason,
                     "routing_lane": rf_plan.get("lane", "standard"),
                     "routing_lane_label": rf_plan.get("lane_label", "常规主力池"),
                     "routing_lane_reason": rf_plan.get("reason", ""),
@@ -594,13 +625,14 @@ class SessionManager:
                     "in_cooldown": vm.get("in_cooldown", False),
                     "cooldown_until": vm.get("cooldown_until"),
                     "cooldown_reason": vm.get("cooldown_reason"),
-                    "five_hour_used_pct": vm.get("five_hour_used_pct"),
-                    "five_hour_reset_at": vm.get("five_hour_reset_at"),
-                    "weekly_used_pct": vm.get("weekly_used_pct"),
-                    "weekly_reset_at": vm.get("weekly_reset_at"),
+                    "five_hour_used_pct": eff_fh_used,
+                    "five_hour_reset_at": eff_fh_reset,
+                    "weekly_used_pct": eff_wk_used,
+                    "weekly_reset_at": eff_wk_reset,
                     "quota_updated_at": vm.get("quota_updated_at"),
-                    "quota_throttled": vm.get("quota_throttled", False),
-                    "quota_throttle_reason": vm.get("quota_throttle_reason"),
+                    "quota_blocked": cpa_quota_blocked,
+                    "quota_throttled": eff_quota_throttled,
+                    "quota_throttle_reason": vm.get("quota_throttle_reason") or ("CPA 标记额度耗尽" if cpa_quota_blocked else None),
                     "health_verdict": vm.get("health_verdict", "unknown"),
                     "disabled": cred.get("disabled", False),
                     "unavailable": cred.get("unavailable", False),
