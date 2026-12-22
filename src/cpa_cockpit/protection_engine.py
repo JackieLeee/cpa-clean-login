@@ -13,6 +13,7 @@ from __future__ import annotations
 import asyncio
 import fnmatch
 import json
+import random
 import re
 import time
 from collections import deque
@@ -390,6 +391,51 @@ def is_account_quota_throttled(rec: ProtectionAccountRecord | dict[str, Any] | N
     return ts is None or ts > now_ts
 
 
+def _cred_request_total(cred: dict[str, Any]) -> int | None:
+    s = cred.get("request_success")
+    f = cred.get("request_failed")
+    if s is None and f is None:
+        return None
+    return int(s or 0) + int(f or 0)
+
+
+def _should_probe_quota_in_background(
+    cred: dict[str, Any],
+    rec: ProtectionAccountRecord | None,
+    policy: ProtectionPolicy,
+    now_ts: float,
+) -> tuple[bool, str]:
+    """Decide whether an account needs a wham/usage probe during scheduled background sync."""
+    if bool(cred.get("disabled")):
+        return False, "disabled"
+    if bool(cred.get("requires_sign_in")) or (rec is not None and rec.auth_status == "requires_sign_in"):
+        return False, "requires_sign_in"
+    if is_account_in_cooldown(rec, now_ts):
+        return False, "cooldown"
+    if rec is not None and rec.quota_throttled:
+        if is_account_quota_throttled(rec, now_ts):
+            return False, "throttled_waiting_reset"
+        return True, "reset_due"
+    if (
+        rec is not None
+        and rec.five_hour_used_pct is not None
+        and policy.quota_guard.five_hour_warn_pct > 0
+        and float(rec.five_hour_used_pct) >= float(policy.quota_guard.five_hour_warn_pct)
+        and rec.five_hour_reset_at
+    ):
+        reset_ts = parse_iso_ts(rec.five_hour_reset_at)
+        if reset_ts is not None and reset_ts <= now_ts:
+            return True, "5h_reset_due"
+    req_total = _cred_request_total(cred)
+    if req_total is None:
+        return True, "no_counter"
+    if rec is None or rec.last_seen_request_total is None:
+        return (True, "initial_active") if req_total > 0 else (False, "idle_zero")
+    if req_total != rec.last_seen_request_total:
+        return True, "active_traffic"
+    return False, "idle"
+
+
 def is_account_five_hour_soft_yield(
     rec: ProtectionAccountRecord | dict[str, Any] | None,
     policy: ProtectionPolicy,
@@ -742,15 +788,16 @@ class ProtectionEngine:
                         break
                     except asyncio.TimeoutError:
                         continue
-                interval_sec = max(300.0, float(pol.interval_minutes) * 60.0)
+                interval_sec = max(60.0, float(pol.interval_minutes) * 60.0)
                 now = self._now()
                 if self._quota_next_run_at is None:
                     last_ts = parse_iso_ts(st.last_quota_sync_at)
-                    self._quota_next_run_at = (last_ts + interval_sec) if (last_ts and last_ts + interval_sec > now) else (now + interval_sec)
+                    jittered = interval_sec * random.uniform(0.8, 1.2)
+                    self._quota_next_run_at = (last_ts + interval_sec) if (last_ts and last_ts + interval_sec > now) else (now + jittered)
                 wait_sec = max(1.0, min(30.0, self._quota_next_run_at - now))
                 if now >= self._quota_next_run_at:
-                    await self.sync_quotas()
-                    self._quota_next_run_at = self._now() + interval_sec
+                    await self.sync_quotas(active_only=pol.active_only_background, stagger=True)
+                    self._quota_next_run_at = self._now() + interval_sec * random.uniform(0.8, 1.2)
                     continue
             except asyncio.CancelledError:
                 raise
@@ -1342,9 +1389,11 @@ class ProtectionEngine:
         *,
         cpa_names: list[str] | None = None,
         local_created_map: dict[str, str | None] | None = None,
+        active_only: bool = False,
+        stagger: bool = False,
     ) -> dict[str, Any]:
         if self._lock_quota.locked():
-            return {"probed": 0, "counts": {}, "throttled_count": 0, "snapshot": self.get_snapshot()}
+            return {"probed": 0, "skipped": 0, "counts": {}, "throttled_count": 0, "snapshot": self.get_snapshot()}
 
         async with self._lock_quota:
             self._quota_running = True
@@ -1357,25 +1406,52 @@ class ProtectionEngine:
                 if local_created_map is None:
                     local_created_map = {a.cpa_name: a.created_at for a in self.store.list_accounts()}
 
-                sem = asyncio.Semaphore(6)
+                st = self.store.get_protection_state()
+                now_ts = self._now()
+                now_iso = datetime.fromtimestamp(now_ts, tz=timezone.utc).isoformat()
+                cred_by_name = {str(c.get("name")): c for c in creds if c.get("name")}
+
+                seeded_any = False
+                if active_only and not cpa_names:
+                    to_probe: list[dict[str, Any]] = []
+                    for c in creds:
+                        cname = str(c.get("name") or "")
+                        if not cname:
+                            continue
+                        rec_existing = st.accounts.get(cname)
+                        should_probe, _ = _should_probe_quota_in_background(c, rec_existing, st.policy, now_ts)
+                        if should_probe:
+                            to_probe.append(c)
+                        else:
+                            req_total = _cred_request_total(c)
+                            if req_total is not None and (rec_existing is None or rec_existing.last_seen_request_total is None):
+                                rec_seed = self._ensure_record(st, cname)
+                                rec_seed.last_seen_request_total = req_total
+                                seeded_any = True
+                else:
+                    to_probe = [c for c in creds if c.get("name")]
+
+                if stagger and len(to_probe) > 1:
+                    random.shuffle(to_probe)
+
+                sem = asyncio.Semaphore(2 if stagger else 4)
                 results: dict[str, dict[str, Any]] = {}
 
-                async def _probe_one(cred: dict[str, Any]) -> None:
+                async def _probe_one(idx: int, cred: dict[str, Any]) -> None:
                     name = str(cred.get("name") or "")
                     if not name:
                         return
                     async with sem:
+                        if stagger and idx > 0:
+                            await self._sleep(random.uniform(0.6, 1.8))
                         results[name] = await probe_credential_auth(cpa, cred)
 
-                await asyncio.gather(*(_probe_one(c) for c in creds))
+                await asyncio.gather(*(_probe_one(i, c) for i, c in enumerate(to_probe)))
 
-                now_ts = self._now()
-                now_iso = datetime.fromtimestamp(now_ts, tz=timezone.utc).isoformat()
-                st = self.store.get_protection_state()
-                cred_by_name = {str(c.get("name")): c for c in creds if c.get("name")}
                 counts = {"ok": 0, "requires_sign_in": 0, "error": 0, "unknown": 0}
                 throttled_count = 0
                 errors: list[str] = []
+                skipped_count = max(0, len([c for c in creds if c.get("name")]) - len(to_probe))
 
                 for name, res in results.items():
                     rec = self._ensure_record(st, name)
@@ -1387,8 +1463,11 @@ class ProtectionEngine:
                     rec.auth_message = str(res.get("message") or "")
                     rec.auth_checked_at = now_iso
 
-                    quota = res.get("quota")
                     cred = cred_by_name.get(name, {})
+                    req_total = _cred_request_total(cred)
+                    if req_total is not None:
+                        rec.last_seen_request_total = req_total
+                    quota = res.get("quota")
                     if isinstance(quota, dict):
                         rec.five_hour_used_pct = quota.get("five_hour_used_pct")
                         rec.five_hour_reset_at = quota.get("five_hour_reset_at")
@@ -1439,9 +1518,11 @@ class ProtectionEngine:
 
                 st.last_quota_sync_at = now_iso
                 st.last_error = "; ".join(errors) if errors else None
-                await self.store.save_protection_state(st)
+                if results or seeded_any or not active_only:
+                    await self.store.save_protection_state(st)
                 return {
                     "probed": len(results),
+                    "skipped": skipped_count,
                     "counts": counts,
                     "throttled_count": throttled_count,
                     "snapshot": self.get_snapshot(state=st),

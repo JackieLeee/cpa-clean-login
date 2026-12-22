@@ -681,6 +681,7 @@ class RoutingPolicyUpdate(BaseModel):
 class QuotaGuardConfig(BaseModel):
     enabled: bool = False
     interval_minutes: int = Field(default=5, ge=1, le=360)
+    active_only_background: bool = True
     new_account_days: int = Field(default=14, ge=1, le=365)
     new_account_weekly_limit_pct: int = Field(default=80, ge=10, le=100)
     old_account_weekly_limit_pct: int = Field(default=95, ge=10, le=100)
@@ -693,6 +694,7 @@ class QuotaGuardConfig(BaseModel):
 class QuotaGuardUpdate(BaseModel):
     enabled: bool | None = None
     interval_minutes: int | None = Field(default=None, ge=1, le=360)
+    active_only_background: bool | None = None
     new_account_days: int | None = Field(default=None, ge=1, le=365)
     new_account_weekly_limit_pct: int | None = Field(default=None, ge=10, le=100)
     old_account_weekly_limit_pct: int | None = Field(default=None, ge=10, le=100)
@@ -818,6 +820,7 @@ class ProtectionAccountRecord(BaseModel):
     quota_throttled: bool = False
     quota_throttle_reason: str | None = None
     quota_throttled_until: str | None = None
+    last_seen_request_total: int | None = None
     # Cooldown quarantine
     cooldown_started_at: str | None = None
     cooldown_until: str | None = None

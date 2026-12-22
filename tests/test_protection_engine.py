@@ -410,3 +410,88 @@ def test_five_hour_two_stage_soft_yield_and_brake(tmp_store: StateStore) -> None
     assert reason and "5h" in reason
     assert reset_at == future_iso
 
+
+def test_active_only_background_quota_sync_skips_idle_and_cooldown(tmp_store: StateStore) -> None:
+    import asyncio
+    import json
+    from datetime import datetime, timezone
+    import httpx
+
+    now = 1_800_000_000.0
+    future_iso = datetime.fromtimestamp(now + 3600, tz=timezone.utc).isoformat()
+    past_iso = datetime.fromtimestamp(now - 60, tz=timezone.utc).isoformat()
+
+    creds = [
+        {"name": "codex-idle.json", "provider": "codex", "auth_index": "idx-idle", "success": 5, "failed": 1, "disabled": False},
+        {"name": "codex-zero.json", "provider": "codex", "auth_index": "idx-zero", "success": 0, "failed": 0, "disabled": False},
+        {"name": "codex-disabled.json", "provider": "codex", "auth_index": "idx-dis", "success": 10, "failed": 0, "disabled": True},
+        {"name": "codex-cool.json", "provider": "codex", "auth_index": "idx-cool", "success": 12, "failed": 0, "disabled": False},
+        {"name": "codex-active.json", "provider": "codex", "auth_index": "idx-act", "success": 8, "failed": 0, "disabled": False},
+        {"name": "codex-reset.json", "provider": "codex", "auth_index": "idx-rst", "success": 4, "failed": 0, "disabled": False},
+    ]
+    probed_indexes: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v8/management/credentials":
+            return httpx.Response(200, json={"files": creds})
+        if request.url.path == "/v8/management/api-call":
+            body = json.loads(request.content.decode("utf-8"))
+            probed_indexes.append(body["auth_index"])
+            return httpx.Response(
+                200,
+                json={
+                    "status_code": 200,
+                    "body": json.dumps(
+                        {
+                            "rate_limit": {
+                                "primary_window": {"used_percent": 30, "reset_at": int(now + 3600)},
+                                "secondary_window": {"used_percent": 20, "reset_at": int(now + 86400)},
+                            }
+                        }
+                    ),
+                },
+            )
+        if request.url.path == "/v8/management/credentials/fields":
+            return httpx.Response(200, json={"status": "ok"})
+        return httpx.Response(404)
+
+    async def _run() -> None:
+        st = tmp_store.get_protection_state()
+        st.policy.quota_guard.enabled = True
+        st.policy.quota_guard.active_only_background = True
+        st.accounts["codex-idle.json"] = ProtectionAccountRecord(cpa_name="codex-idle.json", last_seen_request_total=6)
+        st.accounts["codex-cool.json"] = ProtectionAccountRecord(cpa_name="codex-cool.json", cooldown_until=future_iso, last_seen_request_total=1)
+        st.accounts["codex-active.json"] = ProtectionAccountRecord(cpa_name="codex-active.json", last_seen_request_total=5)
+        st.accounts["codex-reset.json"] = ProtectionAccountRecord(
+            cpa_name="codex-reset.json",
+            quota_throttled=True,
+            quota_throttled_until=past_iso,
+            last_seen_request_total=4,
+        )
+        await tmp_store.save_protection_state(st)
+
+        engine = ProtectionEngine(
+            tmp_store,
+            lambda: CPAClient("http://cpa.test", "k", transport=httpx.MockTransport(handler)),
+            now_fn=lambda: now,
+            sleep_fn=lambda _s: asyncio.sleep(0),
+        )
+
+        # Background active-only sync: probes ONLY idx-act and idx-rst
+        res_bg = await engine.sync_quotas(active_only=True, stagger=True)
+        assert res_bg["probed"] == 2
+        assert res_bg["skipped"] == 4
+        assert sorted(probed_indexes) == ["idx-act", "idx-rst"]
+        after = tmp_store.get_protection_state()
+        assert after.accounts["codex-active.json"].last_seen_request_total == 8
+        assert after.accounts["codex-zero.json"].last_seen_request_total == 0
+
+        # Manual full sync probes all 6 accounts
+        probed_indexes.clear()
+        res_manual = await engine.sync_quotas(active_only=False, stagger=False)
+        assert res_manual["probed"] == 6
+        assert res_manual["skipped"] == 0
+        assert len(probed_indexes) == 6
+
+    asyncio.run(_run())
+

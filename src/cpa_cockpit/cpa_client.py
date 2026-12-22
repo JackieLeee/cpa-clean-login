@@ -149,6 +149,8 @@ def _normalize_credential_item(item: dict[str, Any]) -> dict[str, Any]:
         "websockets": item.get("websockets") if isinstance(item.get("websockets"), bool) else None,
         "disabled": bool(item.get("disabled", False)),
         "unavailable": bool(item.get("unavailable", False)),
+        "request_success": _parse_optional_int(item.get("success")),
+        "request_failed": _parse_optional_int(item.get("failed")),
         "status": item.get("status"),
         "status_message": item.get("status_message"),
         "last_error": item.get("last_error"),

@@ -359,6 +359,7 @@ export function createProtectionController(ctx) {
           <span class="deck-chip chip-info">新号 ${qp.new_account_weekly_limit_pct ?? 80}%</span>
           <span class="deck-chip chip-cyan">老号 ${qp.old_account_weekly_limit_pct ?? 95}%</span>
           <span class="deck-chip chip-muted">${escapeHtml(fhLabel)}</span>
+          ${qp.active_only_background !== false ? '<span class="deck-chip chip-ok">仅活跃号</span>' : ''}
         </span>
         <span class="deck-group">
           <span id="protQuotaCountdown" class="deck-chip chip-muted">-</span>
@@ -566,6 +567,7 @@ export function createProtectionController(ctx) {
     const qg = pol.quota_guard || {};
     setChk('ppQuotaEnabled', qg.enabled);
     setVal('ppQuotaInterval', qg.interval_minutes ?? 5);
+    setChk('ppQuotaActiveOnly', qg.active_only_background !== false);
     setVal('ppNewDays', qg.new_account_days ?? 14);
     setVal('ppNewWeekly', qg.new_account_weekly_limit_pct ?? 80);
     setVal('ppOldWeekly', qg.old_account_weekly_limit_pct ?? 95);
@@ -636,6 +638,7 @@ export function createProtectionController(ctx) {
         quota_guard: {
           enabled: $('ppQuotaEnabled').checked,
           interval_minutes: Number($('ppQuotaInterval').value),
+          active_only_background: $('ppQuotaActiveOnly').checked,
           new_account_days: Number($('ppNewDays').value),
           new_account_weekly_limit_pct: Number($('ppNewWeekly').value),
           old_account_weekly_limit_pct: Number($('ppOldWeekly').value),

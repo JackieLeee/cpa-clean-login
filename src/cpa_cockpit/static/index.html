@@ -338,6 +338,10 @@
                   <label><span>5h 预警 Priority</span><input id="ppFiveHourWarnPrio" type="number" min="-1000" max="100000"></label>
                   <label><span>5h 预警 Weight</span><input id="ppFiveHourWarnWeight" type="number" min="0" max="1000000"></label>
                 </div>
+                <label class="inline-check" style="margin-top:10px;">
+                  <input id="ppQuotaActiveOnly" type="checkbox">
+                  <span>后台定时仅探测有新请求的活跃账号（错峰防齐步脉冲，闲置号零请求）</span>
+                </label>
               </div>
 
               <div class="policy-card">
