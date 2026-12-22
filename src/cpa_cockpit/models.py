@@ -680,19 +680,25 @@ class RoutingPolicyUpdate(BaseModel):
 
 class QuotaGuardConfig(BaseModel):
     enabled: bool = False
-    interval_minutes: int = Field(default=15, ge=5, le=360)
+    interval_minutes: int = Field(default=5, ge=1, le=360)
     new_account_days: int = Field(default=14, ge=1, le=365)
     new_account_weekly_limit_pct: int = Field(default=80, ge=10, le=100)
     old_account_weekly_limit_pct: int = Field(default=95, ge=10, le=100)
-    five_hour_limit_pct: int = Field(default=90, ge=10, le=100)
+    five_hour_warn_pct: int = Field(default=65, ge=0, le=100)
+    five_hour_warn_priority: int = Field(default=50, ge=-1000, le=100000)
+    five_hour_warn_weight: int = Field(default=3, ge=0, le=1000000)
+    five_hour_limit_pct: int = Field(default=80, ge=10, le=100)
 
 
 class QuotaGuardUpdate(BaseModel):
     enabled: bool | None = None
-    interval_minutes: int | None = Field(default=None, ge=5, le=360)
+    interval_minutes: int | None = Field(default=None, ge=1, le=360)
     new_account_days: int | None = Field(default=None, ge=1, le=365)
     new_account_weekly_limit_pct: int | None = Field(default=None, ge=10, le=100)
     old_account_weekly_limit_pct: int | None = Field(default=None, ge=10, le=100)
+    five_hour_warn_pct: int | None = Field(default=None, ge=0, le=100)
+    five_hour_warn_priority: int | None = Field(default=None, ge=-1000, le=100000)
+    five_hour_warn_weight: int | None = Field(default=None, ge=0, le=1000000)
     five_hour_limit_pct: int | None = Field(default=None, ge=10, le=100)
 
 

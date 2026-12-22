@@ -357,3 +357,56 @@ def test_notification_test_uses_unsaved_overrides_without_persisting(tmp_store: 
     # Unsaved override must not overwrite stored policy
     assert tmp_store.get_protection_state().policy.notifications.ntfy_topic == ""
 
+
+def test_five_hour_two_stage_soft_yield_and_brake(tmp_store: StateStore) -> None:
+    from datetime import datetime, timezone
+    from cpa_cockpit.models import QuotaGuardConfig
+
+    now = 1_800_000_000.0
+    future_iso = datetime.fromtimestamp(now + 3600, tz=timezone.utc).isoformat()
+    past_iso = datetime.fromtimestamp(now - 60, tz=timezone.utc).isoformat()
+
+    # Faster 1m polling is accepted
+    qg = QuotaGuardConfig(interval_minutes=1)
+    assert qg.interval_minutes == 1
+    assert qg.five_hour_warn_pct == 65
+    assert qg.five_hour_limit_pct == 80
+
+    pol = ProtectionPolicy()
+    cred = {"name": "codex-a.json", "disabled": False, "requires_sign_in": False}
+
+    # 1. Under warn threshold (40%) -> normal full routing
+    rec_low = ProtectionAccountRecord(cpa_name="codex-a.json", five_hour_used_pct=40.0, five_hour_reset_at=future_iso)
+    d_low = compute_account_verdict(cred, rec_low, pol, now)
+    assert d_low.state == "healthy"
+    assert d_low.target_priority == 100
+    assert d_low.target_weight == 10
+
+    # 2. Between warn (65%) and brake (80%) -> Stage-1 soft-yield
+    rec_warn = ProtectionAccountRecord(cpa_name="codex-a.json", five_hour_used_pct=70.0, five_hour_reset_at=future_iso)
+    d_warn = compute_account_verdict(cred, rec_warn, pol, now)
+    assert d_warn.state == "healthy"
+    assert d_warn.label == "5h 预警分流"
+    assert d_warn.quota_throttled is False
+    assert d_warn.target_priority == 50
+    assert d_warn.target_weight == 3
+
+    # 3. After 5h reset timestamp passes -> auto-recovers to full routing
+    rec_rst = ProtectionAccountRecord(cpa_name="codex-a.json", five_hour_used_pct=70.0, five_hour_reset_at=past_iso)
+    d_rst = compute_account_verdict(cred, rec_rst, pol, now)
+    assert d_rst.target_priority == 100
+    assert d_rst.target_weight == 10
+
+    # 4. At or above brake threshold (82% >= 80%) -> Stage-2 hard brake evaluation triggers
+    engine = ProtectionEngine(tmp_store, lambda: None)  # type: ignore[arg-type, return-value]
+    braked, reason, reset_at = engine._evaluate_quota_brake(
+        {"five_hour_used_pct": 82.0, "five_hour_reset_at": future_iso},
+        pol,
+        cred,
+        None,
+        now,
+    )
+    assert braked is True
+    assert reason and "5h" in reason
+    assert reset_at == future_iso
+

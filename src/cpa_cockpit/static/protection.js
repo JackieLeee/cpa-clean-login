@@ -349,13 +349,16 @@ export function createProtectionController(ctx) {
       const qp = pol.quota_guard || {};
       qToggle.checked = Boolean(qs.enabled);
       qBadge.className = qs.running || localState.busyQuota ? 'pill pill-info' : qs.enabled ? 'pill pill-ok' : 'pill pill-muted';
-      qBadge.textContent = qs.running || localState.busyQuota ? '同步中…' : qs.enabled ? `每 ${qp.interval_minutes ?? 15}m` : '已暂停';
+      qBadge.textContent = qs.running || localState.busyQuota ? '同步中…' : qs.enabled ? `每 ${qp.interval_minutes ?? 5}m` : '已暂停';
       const qLast = qs.last_run_at ? new Date(qs.last_run_at).toLocaleTimeString() : '未同步';
+      const fhLabel = (qp.five_hour_warn_pct ?? 65) > 0
+        ? `5h ${qp.five_hour_warn_pct ?? 65}%→${qp.five_hour_limit_pct ?? 80}%`
+        : `5h ${qp.five_hour_limit_pct ?? 80}%`;
       qSum.innerHTML = `
         <span class="deck-group">
           <span class="deck-chip chip-info">新号 ${qp.new_account_weekly_limit_pct ?? 80}%</span>
           <span class="deck-chip chip-cyan">老号 ${qp.old_account_weekly_limit_pct ?? 95}%</span>
-          <span class="deck-chip chip-muted">5h ${qp.five_hour_limit_pct ?? 90}%</span>
+          <span class="deck-chip chip-muted">${escapeHtml(fhLabel)}</span>
         </span>
         <span class="deck-group">
           <span id="protQuotaCountdown" class="deck-chip chip-muted">-</span>
@@ -562,11 +565,14 @@ export function createProtectionController(ctx) {
 
     const qg = pol.quota_guard || {};
     setChk('ppQuotaEnabled', qg.enabled);
-    setVal('ppQuotaInterval', qg.interval_minutes ?? 15);
+    setVal('ppQuotaInterval', qg.interval_minutes ?? 5);
     setVal('ppNewDays', qg.new_account_days ?? 14);
     setVal('ppNewWeekly', qg.new_account_weekly_limit_pct ?? 80);
     setVal('ppOldWeekly', qg.old_account_weekly_limit_pct ?? 95);
-    setVal('ppFiveHour', qg.five_hour_limit_pct ?? 90);
+    setVal('ppFiveHourWarn', qg.five_hour_warn_pct ?? 65);
+    setVal('ppFiveHour', qg.five_hour_limit_pct ?? 80);
+    setVal('ppFiveHourWarnPrio', qg.five_hour_warn_priority ?? 50);
+    setVal('ppFiveHourWarnWeight', qg.five_hour_warn_weight ?? 3);
 
     const ov = pol.overload_529 || {};
     setChk('pp529Enabled', ov.enabled);
@@ -633,7 +639,10 @@ export function createProtectionController(ctx) {
           new_account_days: Number($('ppNewDays').value),
           new_account_weekly_limit_pct: Number($('ppNewWeekly').value),
           old_account_weekly_limit_pct: Number($('ppOldWeekly').value),
+          five_hour_warn_pct: Number($('ppFiveHourWarn').value),
           five_hour_limit_pct: Number($('ppFiveHour').value),
+          five_hour_warn_priority: Number($('ppFiveHourWarnPrio').value),
+          five_hour_warn_weight: Number($('ppFiveHourWarnWeight').value),
         },
         overload_529: {
           enabled: $('pp529Enabled').checked,

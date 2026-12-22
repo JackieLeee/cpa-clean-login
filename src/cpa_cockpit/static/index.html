@@ -305,15 +305,15 @@
             <div class="preset-grid" id="protPresetGrid">
               <button type="button" class="preset-card" data-preset="conservative">
                 <div class="preset-head"><strong>保守防封</strong><span class="pill pill-ok pill-xs">最稳妥</span></div>
-                <span class="muted">10m 额度守护 · 新号75% / 老号90% · 3次529静置48h · 4h低频深检</span>
+                <span class="muted">3m 额度守护 · 新号75%/老号90% · 5h 50%→70% · 3次529静置48h</span>
               </button>
               <button type="button" class="preset-card" data-preset="balanced">
                 <div class="preset-head"><strong>均衡日常</strong><span class="pill pill-info pill-xs">推荐</span></div>
-                <span class="muted">15m 额度守护 · 新号80% / 老号95% · 4阶529梯队 · 静置48h</span>
+                <span class="muted">5m 额度守护 · 新号80%/老号95% · 5h 65%→80% · 4阶529梯队</span>
               </button>
               <button type="button" class="preset-card" data-preset="throughput">
                 <div class="preset-head"><strong>高吞吐</strong><span class="pill pill-warn pill-xs">激进</span></div>
-                <span class="muted">20m 额度守护 · 新号90% / 老号98% · 6次529静置24h · 低耗音频模式</span>
+                <span class="muted">10m 额度守护 · 新号90%/老号98% · 5h 75%→88% · 6次529静置24h</span>
               </button>
             </div>
           </div>
@@ -329,11 +329,14 @@
                   </label>
                 </div>
                 <div class="form-grid-2">
-                  <label><span>独立轮询间隔（分钟）</span><input id="ppQuotaInterval" type="number" min="5" max="360"></label>
+                  <label><span>独立轮询间隔（分钟）</span><input id="ppQuotaInterval" type="number" min="1" max="360"></label>
                   <label><span>新/老号分界天数</span><input id="ppNewDays" type="number" min="1" max="365"></label>
                   <label><span>新号周额度刹车（%）</span><input id="ppNewWeekly" type="number" min="10" max="100"></label>
                   <label><span>老号周额度刹车（%）</span><input id="ppOldWeekly" type="number" min="10" max="100"></label>
+                  <label><span>5h 预警分流（%，0=关）</span><input id="ppFiveHourWarn" type="number" min="0" max="100"></label>
                   <label><span>5h 窗口刹车（%）</span><input id="ppFiveHour" type="number" min="10" max="100"></label>
+                  <label><span>5h 预警 Priority</span><input id="ppFiveHourWarnPrio" type="number" min="-1000" max="100000"></label>
+                  <label><span>5h 预警 Weight</span><input id="ppFiveHourWarnWeight" type="number" min="0" max="1000000"></label>
                 </div>
               </div>
 

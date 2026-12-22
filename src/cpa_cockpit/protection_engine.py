@@ -129,11 +129,14 @@ def build_preset_policy(name: str, current: ProtectionPolicy) -> ProtectionPolic
             ),
             quota_guard=QuotaGuardConfig(
                 enabled=True,
-                interval_minutes=10,
+                interval_minutes=3,
                 new_account_days=14,
                 new_account_weekly_limit_pct=75,
                 old_account_weekly_limit_pct=90,
-                five_hour_limit_pct=85,
+                five_hour_warn_pct=50,
+                five_hour_warn_priority=40,
+                five_hour_warn_weight=2,
+                five_hour_limit_pct=70,
             ),
             overload_529=Overload529Config(
                 enabled=True,
@@ -180,11 +183,14 @@ def build_preset_policy(name: str, current: ProtectionPolicy) -> ProtectionPolic
             ),
             quota_guard=QuotaGuardConfig(
                 enabled=True,
-                interval_minutes=20,
+                interval_minutes=10,
                 new_account_days=14,
                 new_account_weekly_limit_pct=90,
                 old_account_weekly_limit_pct=98,
-                five_hour_limit_pct=95,
+                five_hour_warn_pct=75,
+                five_hour_warn_priority=60,
+                five_hour_warn_weight=4,
+                five_hour_limit_pct=88,
             ),
             overload_529=Overload529Config(
                 enabled=True,
@@ -232,11 +238,14 @@ def build_preset_policy(name: str, current: ProtectionPolicy) -> ProtectionPolic
         ),
         quota_guard=QuotaGuardConfig(
             enabled=True,
-            interval_minutes=15,
+            interval_minutes=5,
             new_account_days=14,
             new_account_weekly_limit_pct=80,
             old_account_weekly_limit_pct=95,
-            five_hour_limit_pct=90,
+            five_hour_warn_pct=65,
+            five_hour_warn_priority=50,
+            five_hour_warn_weight=3,
+            five_hour_limit_pct=80,
         ),
         overload_529=Overload529Config(
             enabled=True,
@@ -379,6 +388,28 @@ def is_account_quota_throttled(rec: ProtectionAccountRecord | dict[str, Any] | N
         return True
     ts = parse_iso_ts(until_raw)
     return ts is None or ts > now_ts
+
+
+def is_account_five_hour_soft_yield(
+    rec: ProtectionAccountRecord | dict[str, Any] | None,
+    policy: ProtectionPolicy,
+    now_ts: float,
+) -> bool:
+    """Stage-1 5h protection: lower priority early so new sessions prefer accounts with more headroom."""
+    if rec is None:
+        return False
+    warn_pct = policy.quota_guard.five_hour_warn_pct
+    if warn_pct <= 0:
+        return False
+    used = _get_field(rec, "five_hour_used_pct")
+    if used is None:
+        return False
+    reset_raw = _get_field(rec, "five_hour_reset_at")
+    if reset_raw is not None:
+        reset_ts = parse_iso_ts(reset_raw)
+        if reset_ts is not None and reset_ts <= now_ts:
+            return False
+    return float(used) >= float(warn_pct)
 
 
 def compute_account_age_days(
@@ -552,16 +583,40 @@ def compute_account_verdict(
             quota_throttled=False,
         )
 
+    fh_yield = is_account_five_hour_soft_yield(rec, policy, now_ts)
     if window_hits > 0:
         tier = resolve_tier(window_hits, policy.overload_529.tiers)
+        t_prio = tier.priority
+        t_weight = tier.weight if policy.routing.sync_weight else None
+        reason = f"窗口内 529 命中 {window_hits} 次"
+        if fh_yield:
+            t_prio = min(t_prio, policy.quota_guard.five_hour_warn_priority)
+            if t_weight is not None:
+                t_weight = min(t_weight, policy.quota_guard.five_hour_warn_weight)
+            reason += " + 5h 预警分流"
         return ArbiterDecision(
             state="overload_529",
             label=VERDICT_LABELS["overload_529"],
-            reason=f"窗口内 529 命中 {window_hits} 次",
-            target_priority=tier.priority,
-            target_weight=tier.weight if policy.routing.sync_weight else None,
+            reason=reason,
+            target_priority=t_prio,
+            target_weight=t_weight,
             controllable=True,
             window_529_hits=window_hits,
+            in_cooldown=False,
+            quota_throttled=False,
+        )
+
+    if fh_yield and rec is not None and rec.five_hour_used_pct is not None:
+        fh_used = float(rec.five_hour_used_pct)
+        fh_rem = max(0.0, 100.0 - fh_used)
+        return ArbiterDecision(
+            state="healthy",
+            label="5h 预警分流",
+            reason=f"5h 剩余 {fh_rem:.0f}%（已用 {fh_used:.0f}% ≥ {policy.quota_guard.five_hour_warn_pct}%），提前降权分流",
+            target_priority=min(norm_p, policy.quota_guard.five_hour_warn_priority),
+            target_weight=(min(norm_w, policy.quota_guard.five_hour_warn_weight) if norm_w is not None else None),
+            controllable=True,
+            window_529_hits=0,
             in_cooldown=False,
             quota_throttled=False,
         )
