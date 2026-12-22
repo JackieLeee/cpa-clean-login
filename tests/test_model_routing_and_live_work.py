@@ -259,6 +259,56 @@ def test_extract_live_work_by_account_usage_and_fallback() -> None:
     assert summary["usage_api_available"] is True
 
 
+def test_model_routing_templates_use_6_1_plus_only() -> None:
+    tpl_data = build_model_routing_template(
+        "flagship_30_exclusive",
+        available_models=["gpt-6.3-astra", "gpt-5.4", "gpt-5.1-codex-mini"],
+    )
+    assert tpl_data.rules[0].model == "gpt-6.3-astra"
+    assert all(not m.startswith("gpt-5.") for m in tpl_data.rules[0].exclusive_block_models)
+    assert "gpt-6.2" in tpl_data.rules[0].exclusive_block_models
+    assert "gpt-6.1" in tpl_data.rules[0].exclusive_block_models
+
+    age_tpl = build_model_routing_template("age_tiered", available_models=["gpt-6.3-astra", "gpt-5.4"])
+    assert all(not r.model.startswith("gpt-5.") for r in age_tpl.rules)
+
+
+def test_extract_live_work_by_account_recent_requests_without_usage_api() -> None:
+    now_ts = 1_800_000_000.0
+    creds = [
+        _make_cred(
+            "recent_only.json",
+            auth_index="ai-rec",
+            request_success=8,
+            request_failed=0,
+            recent_requests=[{"time": "15:40-15:50", "success": 3, "failed": 0}],
+        ),
+        _make_cred(
+            "quiet.json",
+            auth_index="ai-quiet",
+            request_success=2,
+            request_failed=0,
+            recent_requests=[{"time": "15:40-15:50", "success": 0, "failed": 0}],
+        ),
+    ]
+    per_acct, summary = extract_live_work_by_account(creds, None, {}, now_ts)
+    assert per_acct["recent_only.json"]["is_working"] is True
+    assert per_acct["recent_only.json"]["work_state"] == "recent"
+    assert per_acct["quiet.json"]["is_working"] is False
+    assert per_acct["quiet.json"]["work_state"] == "idle"
+    assert summary["working_accounts"] == 1
+    assert summary["usage_api_available"] is False
+
+
+def test_offline_flowchart_playground_exists() -> None:
+    playground = Path(__file__).resolve().parent.parent / "examples" / "flowchart-playground.html"
+    assert playground.is_file()
+    content = playground.read_text(encoding="utf-8")
+    assert "fcDashFlow" in content
+    assert "gpt-6.3-astra" in content
+    assert "gpt-6.2" in content
+
+
 def test_simulate_and_template_endpoints_do_not_persist(tmp_store: StateStore) -> None:
     import asyncio
     from cpa_cockpit.cpa_client import CPAClient

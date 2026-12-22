@@ -2328,9 +2328,13 @@ select:-webkit-autofill {
 .fc-edge-live {
   opacity: 0.85;
 }
+@keyframes fcDashFlow {
+  from { stroke-dashoffset: 0; }
+  to { stroke-dashoffset: -24; }
+}
 .fc-edge-dashed {
   stroke-dasharray: 6 6;
-  animation: wfFlowDash 1.4s linear infinite;
+  animation: fcDashFlow 1.4s linear infinite;
 }
 .fc-edge-sim {
   stroke: #34d399 !important;
@@ -2556,3 +2560,79 @@ select:-webkit-autofill {
   border-color: rgba(16, 185, 129, 0.4);
   background: rgba(16, 185, 129, 0.06);
 }
+
+/* ---- Accounts Overview v2: Working KPI & Collapsible Groups ---- */
+.stats-grid-6 {
+  display: grid;
+  grid-template-columns: repeat(6, minmax(0, 1fr));
+  gap: 10px;
+}
+@media (max-width: 1220px) {
+  .stats-grid-6 {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+}
+@media (max-width: 680px) {
+  .stats-grid-6 {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+.stat-kpi-working.stat-kpi-working-active {
+  border-color: rgba(16, 185, 129, 0.55);
+  background: linear-gradient(135deg, rgba(16, 185, 129, 0.14), rgba(16, 185, 129, 0.03));
+  box-shadow: 0 0 0 1px rgba(16, 185, 129, 0.18), 0 0 18px rgba(16, 185, 129, 0.12);
+}
+.stat-kpi-working.stat-kpi-working-active .kpi-dot {
+  animation: workPulse 1.5s ease-in-out infinite;
+}
+.acct-working-row td:first-child {
+  box-shadow: inset 3px 0 0 #10b981;
+}
+.acct-working-row {
+  background: rgba(16, 185, 129, 0.045);
+}
+.acct-group-row {
+  cursor: pointer;
+  user-select: none;
+  background: var(--surface-2, rgba(148, 163, 184, 0.06));
+}
+.acct-group-row:hover {
+  background: rgba(56, 189, 248, 0.08);
+}
+.acct-group-row td {
+  padding: 7px 12px !important;
+  border-top: 1px solid var(--border);
+  border-bottom: 1px solid var(--border);
+}
+.acct-group-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+}
+.acct-group-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  flex-shrink: 0;
+}
+.acct-group-title {
+  font-weight: 700;
+  color: var(--text);
+}
+.acct-group-sub {
+  color: var(--muted);
+  font-size: 11px;
+}
+.acct-group-caret {
+  margin-left: auto;
+  color: var(--muted);
+  font-size: 12px;
+}
+.grp-working .acct-group-dot { background: #10b981; animation: workPulse 1.5s ease-in-out infinite; }
+.grp-working .acct-group-head { color: #34d399; }
+.grp-pending .acct-group-dot { background: #38bdf8; }
+.grp-action .acct-group-dot { background: #f43f5e; }
+.grp-ready .acct-group-dot { background: #22c55e; }
+.grp-degraded .acct-group-dot { background: #f59e0b; }
+.grp-sleeping .acct-group-dot { background: #a855f7; }

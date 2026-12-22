@@ -1,0 +1,402 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>CPA Cockpit · 多分支分流流程图可玩示例（离线版）</title>
+  <style>
+    :root {
+      --bg: #0b1120;
+      --surface: #111827;
+      --surface-2: #172033;
+      --border: rgba(148, 163, 184, 0.22);
+      --text: #e2e8f0;
+      --muted: #94a3b8;
+      --accent: #38bdf8;
+    }
+    body.light {
+      --bg: #f1f5f9;
+      --surface: #ffffff;
+      --surface-2: #f8fafc;
+      --border: rgba(15, 23, 42, 0.14);
+      --text: #0f172a;
+      --muted: #64748b;
+      --accent: #0284c7;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      padding: 20px;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+    }
+    .page { max-width: 1240px; margin: 0 auto; display: flex; flex-direction: column; gap: 14px; }
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 14px 16px;
+    }
+    .head {
+      display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;
+    }
+    h1 { margin: 0; font-size: 18px; }
+    .sub { color: var(--muted); font-size: 12.5px; margin-top: 3px; }
+    .row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+    .btn {
+      border: 1px solid var(--border);
+      background: var(--surface-2);
+      color: var(--text);
+      border-radius: 8px;
+      padding: 6px 11px;
+      font-size: 12px;
+      cursor: pointer;
+      transition: all .15s ease;
+    }
+    .btn:hover { border-color: var(--accent); color: var(--accent); }
+    .btn.active {
+      border-color: rgba(16, 185, 129, 0.65);
+      background: rgba(16, 185, 129, 0.14);
+      color: #34d399;
+    }
+    .fc-wrap {
+      width: 100%; overflow-x: auto; border-radius: 12px; border: 1px solid var(--border);
+      background: radial-gradient(circle at 20% 20%, rgba(56,189,248,0.06), transparent 45%),
+                  radial-gradient(circle at 82% 75%, rgba(16,185,129,0.06), transparent 48%), var(--bg);
+    }
+    .fc-svg { display: block; width: 100%; min-width: 780px; height: auto; }
+    .fc-node { cursor: pointer; transition: filter .18s ease; }
+    .fc-node:hover { filter: brightness(1.12); }
+    .fc-node-active-sim rect, .fc-node-active-sim polygon {
+      stroke-width: 2.8 !important;
+      filter: drop-shadow(0 0 12px rgba(52,211,153,0.65));
+    }
+    .fc-edge-idle { opacity: 0.24; stroke-dasharray: 5 6; }
+    .fc-edge-live { opacity: 0.88; }
+    @keyframes fcDashFlow { from { stroke-dashoffset: 0; } to { stroke-dashoffset: -24; } }
+    .fc-edge-dashed { stroke-dasharray: 6 6; animation: fcDashFlow 1.4s linear infinite; }
+    .fc-edge-sim {
+      stroke: #34d399 !important; stroke-width: 3.2 !important; opacity: 1 !important;
+      filter: drop-shadow(0 0 6px rgba(52,211,153,0.7));
+    }
+    .sim-bar {
+      margin-top: 10px; padding: 8px 12px; border-radius: 9px; border: 1px solid var(--border);
+      background: var(--bg); font-size: 12.5px; color: var(--muted); min-height: 36px;
+      display: flex; align-items: center;
+    }
+    .sim-bar.running { border-color: rgba(56,189,248,0.45); color: var(--text); }
+    .sliders {
+      display: grid; grid-template-columns: repeat(auto-fit, minmax(175px, 1fr)); gap: 10px;
+    }
+    .slider-item {
+      background: var(--bg); border: 1px solid var(--border); border-radius: 10px; padding: 8px 10px;
+      font-size: 12px; display: flex; flex-direction: column; gap: 4px;
+    }
+    .slider-item input[type=range] { width: 100%; }
+    .canvases { display: grid; gap: 12px; grid-template-columns: 1fr; }
+    .canvases.compare { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    @media (max-width: 1120px) { .canvases.compare { grid-template-columns: 1fr; } }
+    .pane-title { font-size: 12px; color: var(--muted); margin: 0 0 6px 2px; font-weight: 600; }
+    .hidden { display: none !important; }
+  </style>
+</head>
+<body>
+  <div class="page">
+    <div class="card head">
+      <div>
+        <h1>CPA Cockpit · 多分支 SVG 分流流程图可玩示例（离线单文件版）</h1>
+        <div class="sub">无网络依赖、双击即玩：可拖动滑块观察粒子流密度变化、切换 6.1+ 场景模板、对比改动前后双图、播放 4 条演练路线。</div>
+      </div>
+      <div class="row">
+        <button class="btn" id="themeBtn" type="button">切换浅色/深色</button>
+        <button class="btn" id="compareBtn" type="button">开启改动前后对比</button>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="head" style="margin-bottom:10px;">
+        <div class="row">
+          <strong style="font-size:13px;">6.1+ 分流预设：</strong>
+          <button class="btn active" data-preset="flagship30" type="button">旗舰 Top 30% 专池</button>
+          <button class="btn" data-preset="balanced" type="button">全池均衡共享</button>
+          <button class="btn" data-preset="age" type="button">新老分层养号</button>
+        </div>
+        <div class="row">
+          <span class="sub" style="margin:0;">演练场景：</span>
+          <button class="btn" data-sc="flagship" type="button">▶ 旗舰直通</button>
+          <button class="btn" data-sc="warn_5h" type="button">▶ 5h 预警分流</button>
+          <button class="btn" data-sc="audio_fallback" type="button">▶ 音频降智保底</button>
+          <button class="btn" data-sc="cooldown_loop" type="button">▶ 529 静置恢复</button>
+        </div>
+      </div>
+      <div class="canvases" id="canvases">
+        <div id="beforePane" class="hidden">
+          <div class="pane-title">当前生效基线</div>
+          <div id="beforeSvg"></div>
+        </div>
+        <div>
+          <div class="pane-title" id="afterTitle">实时交互画布（原位更新不抽搐）</div>
+          <div id="afterSvg"></div>
+        </div>
+      </div>
+      <div class="sim-bar" id="simBar">💡 拖动下方任意滑块即可实时看到连线亮暗与流光粒子密度变化，不会打断正在运行的动画。</div>
+    </div>
+
+    <div class="card">
+      <div class="sliders" id="sliders"></div>
+    </div>
+  </div>
+
+  <script>
+    const state = {
+      flagship: 10,
+      standard: 18,
+      fallback: 4,
+      warn5h: 3,
+      quarantine: 2,
+      offline: 1,
+      working: 4,
+      mrLabel: 'gpt-6.3-astra · Top 30%',
+      isoBadge: '专号双向隔离',
+      flagEdgeLbl: 'Top配额',
+      gateSub: '5h 65%→80% · 529×4',
+    };
+    const baseline = { ...state };
+    let compareMode = false;
+    let simTimer = null;
+
+    const SCENARIOS = {
+      flagship: [
+        { node: 'entry', edge: null, text: '📥 收到旗舰请求，网关按会话粘性绑定健康账号。' },
+        { node: 'auth', edge: 'entry_auth', text: '◇ 鉴权体检通过：凭证有效、未禁用、无需续登。' },
+        { node: 'gate', edge: 'auth_gate', text: '◇ 额度与 529 闸门放行：5h/周余量充足，529 = 0。' },
+        { node: 'triage', edge: 'gate_triage', text: '◇ 模型规则分诊器：音频通过 + 入选 Top 30%（粘性加分保留）。' },
+        { node: 'flagship', edge: 'triage_flag', text: '✅ 命中「旗舰专池」gpt-6.3-astra，高速响应并复用缓存。' },
+      ],
+      warn_5h: [
+        { node: 'entry', edge: null, text: '📥 收到新会话请求，挑选低负载账号。' },
+        { node: 'auth', edge: 'entry_auth', text: '◇ 鉴权体检通过。' },
+        { node: 'gate', edge: 'auth_gate', text: '◇ 检测到账号 5h 已用 ≥ 65% 预警线。' },
+        { node: 'warning_5h', edge: 'gate_warn', text: '⚠️ 转入「5h 预警低优」软降权分流。' },
+        { node: 'fallback', edge: 'warn_fall', text: '🔀 新 6.1+ 常规请求平滑承接，避免把 5h 刷爆。' },
+      ],
+      audio_fallback: [
+        { node: 'entry', edge: null, text: '📥 账号池路由决策任务。' },
+        { node: 'auth', edge: 'entry_auth', text: '◇ 鉴权体检通过。' },
+        { node: 'gate', edge: 'auth_gate', text: '◇ 额度充足、529 正常。' },
+        { node: 'triage', edge: 'gate_triage', text: '◇ 音频探针发现账号拒收 input_audio。' },
+        { node: 'fallback', edge: 'triage_fall', text: '🟡 仅屏蔽 gpt-6.3-astra，保底服务 gpt-6.2 / gpt-6.1。' },
+      ],
+      cooldown_loop: [
+        { node: 'entry', edge: null, text: '📥 连续捕获上游 529 capacity/overload。' },
+        { node: 'auth', edge: 'entry_auth', text: '◇ 凭证有效，非登录失效。' },
+        { node: 'gate', edge: 'auth_gate', text: '◇ 窗口内 529 命中达阈值，触发保护熔断！' },
+        { node: 'cooldown', edge: 'gate_quar', text: '🟣 移入静置 / 额度休眠池（P:0 W:0）。' },
+        { node: 'entry', edge: 'quar_loop', text: '↺ 静置到期 / 额度重置自动回池参与路由！' },
+      ],
+    };
+
+    function particles(pathId, count, color, dur) {
+      if (!count || count <= 0) return '';
+      const n = Math.min(3, count >= 10 ? 3 : count >= 3 ? 2 : 1);
+      let s = '';
+      for (let i = 0; i < n; i++) {
+        const b = (i * (dur / n)).toFixed(2);
+        s += `<circle r="3.2" fill="${color}" opacity="0.95"><animateMotion dur="${dur}s" begin="-${b}s" repeatCount="indefinite" rotate="auto"><mpath href="#${pathId}"/></animateMotion></circle>`;
+      }
+      return s;
+    }
+
+    function pKey(m) {
+      return [m.total, m.offline, m.activePassAuth, m.warn5h, m.quarantine, m.healthyMain, m.flagship, m.standard, m.fallback]
+        .map((v) => (v >= 10 ? 3 : v >= 3 ? 2 : v > 0 ? 1 : 0)).join('-');
+    }
+
+    function compute(d) {
+      const total = d.flagship + d.standard + d.fallback + d.warn5h + d.quarantine + d.offline;
+      const healthyMain = d.flagship + d.standard + d.fallback;
+      const activePassAuth = Math.max(0, total - d.offline);
+      const pct = (v) => `${total > 0 ? Math.round((v / total) * 100) : 0}% 账号占比`;
+      return { ...d, total, healthyMain, activePassAuth, pctF: pct(d.flagship), pctS: pct(d.standard), pctB: pct(d.fallback) };
+    }
+
+    function renderSvg(host, data, uid, compact = false) {
+      const m = compute(data);
+      const p = (k) => `pg_${uid}_${k}`;
+      const existing = host.querySelector(`svg[data-uid="${uid}"]`);
+      if (existing) {
+        const set = (k, v) => { const el = existing.querySelector(`[data-t="${k}"]`); if (el) el.textContent = String(v); };
+        const ecls = (k, cnt, dash) => {
+          const el = existing.querySelector(`[data-e="${k}"]`);
+          if (!el) return;
+          const sim = el.classList.contains('fc-edge-sim');
+          el.setAttribute('class', `${cnt > 0 ? 'fc-edge-live' : 'fc-edge-idle'}${dash ? ' fc-edge-dashed' : ''}${sim ? ' fc-edge-sim' : ''}`);
+        };
+        set('total', m.total); set('entrySub', `粘性锁定 · 活跃 ${m.working} 号`);
+        set('offline', m.offline); set('quarantine', m.quarantine); set('warn5h', m.warn5h);
+        set('mrLabel', m.mrLabel); set('isoBadge', m.isoBadge); set('flagEdgeLbl', m.flagEdgeLbl);
+        set('flagship', m.flagship); set('standard', m.standard); set('fallback', m.fallback);
+        set('pctF', m.pctF); set('pctS', m.pctS); set('pctB', m.pctB);
+        set('workingTitle', `工作中账号：${m.working}`);
+        set('workingSub', `活跃会话 / 来源：${m.working * 2} 个`);
+        ecls('entry_auth', m.total); ecls('auth_offline', m.offline); ecls('auth_gate', m.activePassAuth);
+        ecls('gate_warn', m.warn5h); ecls('gate_quar', m.quarantine); ecls('quar_loop', Math.max(1, m.quarantine), true);
+        ecls('gate_triage', m.healthyMain); ecls('triage_flag', m.flagship); ecls('triage_std', m.standard);
+        ecls('triage_fall', m.fallback); ecls('warn_fall', m.warn5h, true);
+        const pl = existing.querySelector(`[data-pl="${uid}"]`);
+        const nk = pKey(m);
+        if (pl && pl.dataset.pk !== nk) {
+          pl.dataset.pk = nk;
+          pl.innerHTML = [
+            particles(p('e0'), m.total, '#38bdf8', 1.8),
+            particles(p('eOff'), m.offline, '#f43f5e', 2.4),
+            particles(p('eGate'), m.activePassAuth, '#38bdf8', 2.0),
+            particles(p('eWarn'), m.warn5h, '#fb923c', 2.6),
+            particles(p('eQuar'), m.quarantine, '#a855f7', 2.8),
+            particles(p('eLoop'), m.quarantine > 0 ? 1 : 0, '#c084fc', 5.4),
+            particles(p('eTri'), m.healthyMain, '#34d399', 1.9),
+            particles(p('eF'), m.flagship, '#34d399', 2.1),
+            particles(p('eS'), m.standard, '#38bdf8', 2.3),
+            particles(p('eB'), m.fallback, '#f59e0b', 2.6),
+          ].join('');
+        }
+        return;
+      }
+
+      const ec = (cnt, dash) => `${cnt > 0 ? 'fc-edge-live' : 'fc-edge-idle'}${dash ? ' fc-edge-dashed' : ''}`;
+      host.innerHTML = `<div class="fc-wrap"><svg class="fc-svg" data-uid="${uid}" viewBox="0 0 1120 465" xmlns="http://www.w3.org/2000/svg">
+        <defs>
+          <marker id="${p('ac')}" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M 0 1 L 10 5 L 0 9 z" fill="#38bdf8"/></marker>
+          <marker id="${p('ag')}" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M 0 1 L 10 5 L 0 9 z" fill="#10b981"/></marker>
+          <marker id="${p('aa')}" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M 0 1 L 10 5 L 0 9 z" fill="#f59e0b"/></marker>
+          <marker id="${p('ar')}" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M 0 1 L 10 5 L 0 9 z" fill="#f43f5e"/></marker>
+          <marker id="${p('ap')}" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M 0 1 L 10 5 L 0 9 z" fill="#a855f7"/></marker>
+        </defs>
+        <path id="${p('e0')}" d="M 152 170 L 208 170" fill="none" stroke="#38bdf8" stroke-width="2.2" class="${ec(m.total)}" marker-end="url(#${p('ac')})" data-e="entry_auth"/>
+        <path id="${p('eOff')}" d="M 278 228 L 278 318" fill="none" stroke="#f43f5e" stroke-width="2" class="${ec(m.offline)}" marker-end="url(#${p('ar')})" data-e="auth_offline"/>
+        <path id="${p('eGate')}" d="M 348 170 L 418 170" fill="none" stroke="#38bdf8" stroke-width="2.2" class="${ec(m.activePassAuth)}" marker-end="url(#${p('ac')})" data-e="auth_gate"/>
+        <path id="${p('eQuar')}" d="M 470 214 C 446 254, 440 296, 440 344" fill="none" stroke="#a855f7" stroke-width="2" class="${ec(m.quarantine)}" marker-end="url(#${p('ap')})" data-e="gate_quar"/>
+        <path id="${p('eWarn')}" d="M 526 214 C 562 248, 600 278, 600 318" fill="none" stroke="#fb923c" stroke-width="2" class="${ec(m.warn5h)}" marker-end="url(#${p('aa')})" data-e="gate_warn"/>
+        <path id="${p('eLoop')}" d="M 440 412 C 440 446, 86 446, 86 216" fill="none" stroke="#a855f7" stroke-width="1.6" class="${ec(Math.max(1, m.quarantine), true)}" marker-end="url(#${p('ap')})" data-e="quar_loop"/>
+        <path id="${p('eTri')}" d="M 578 170 L 644 170" fill="none" stroke="#10b981" stroke-width="2.4" class="${ec(m.healthyMain)}" marker-end="url(#${p('ag')})" data-e="gate_triage"/>
+        <path id="${p('eF')}" d="M 822 146 C 854 146, 854 81, 886 81" fill="none" stroke="#10b981" stroke-width="2.4" class="${ec(m.flagship)}" marker-end="url(#${p('ag')})" data-e="triage_flag"/>
+        <path id="${p('eS')}" d="M 822 170 L 886 170" fill="none" stroke="#38bdf8" stroke-width="2.2" class="${ec(m.standard)}" marker-end="url(#${p('ac')})" data-e="triage_std"/>
+        <path id="${p('eB')}" d="M 822 194 C 854 194, 854 259, 886 259" fill="none" stroke="#f59e0b" stroke-width="2.1" class="${ec(m.fallback)}" marker-end="url(#${p('aa')})" data-e="triage_fall"/>
+        <path id="${p('eWF')}" d="M 668 352 C 770 352, 824 282, 886 282" fill="none" stroke="#fb923c" stroke-width="1.6" class="${ec(m.warn5h, true)}" marker-end="url(#${p('aa')})" data-e="warn_fall"/>
+        <g data-pl="${uid}" data-pk="${pKey(m)}">
+          ${particles(p('e0'), m.total, '#38bdf8', 1.8)}
+          ${particles(p('eOff'), m.offline, '#f43f5e', 2.4)}
+          ${particles(p('eGate'), m.activePassAuth, '#38bdf8', 2.0)}
+          ${particles(p('eWarn'), m.warn5h, '#fb923c', 2.6)}
+          ${particles(p('eQuar'), m.quarantine, '#a855f7', 2.8)}
+          ${particles(p('eLoop'), m.quarantine > 0 ? 1 : 0, '#c084fc', 5.4)}
+          ${particles(p('eTri'), m.healthyMain, '#34d399', 1.9)}
+          ${particles(p('eF'), m.flagship, '#34d399', 2.1)}
+          ${particles(p('eS'), m.standard, '#38bdf8', 2.3)}
+          ${particles(p('eB'), m.fallback, '#f59e0b', 2.6)}
+        </g>
+        <text x="288" y="276" font-size="10.5" fill="#fb7185">失效/禁用</text>
+        <text x="434" y="278" text-anchor="end" font-size="10" fill="#d8b4fe">触顶/熔断</text>
+        <text x="588" y="264" font-size="10" fill="#fb923c">预警/过载</text>
+        <text x="262" y="454" text-anchor="middle" font-size="10.5" fill="#c084fc">静置到期 / 额度重置自动回池 ↺</text>
+        <text x="611" y="159" text-anchor="middle" font-size="10.5" fill="#34d399">健康</text>
+        <text data-t="flagEdgeLbl" x="846" y="72" text-anchor="middle" font-size="10" fill="#34d399">${m.flagEdgeLbl}</text>
+        <text x="854" y="160" text-anchor="middle" font-size="10" fill="#38bdf8">常规</text>
+        <text x="846" y="276" text-anchor="middle" font-size="10" fill="#fbbf24">剥离旗舰</text>
+        <g class="fc-node" data-n="entry"><rect x="20" y="124" width="132" height="92" rx="14" fill="rgba(56,189,248,0.12)" stroke="#38bdf8" stroke-width="1.8"/><text x="86" y="149" text-anchor="middle" font-size="12.5" font-weight="700" fill="var(--text)">Codex 网关入口</text><text data-t="total" x="86" y="176" text-anchor="middle" font-size="22" font-weight="800" fill="#38bdf8">${m.total}</text><text data-t="entrySub" x="86" y="196" text-anchor="middle" font-size="10.5" fill="var(--muted)">粘性锁定 · 活跃 ${m.working} 号</text></g>
+        <g class="fc-node" data-n="auth"><polygon points="278,112 348,170 278,228 208,170" fill="rgba(244,63,94,0.09)" stroke="#94a3b8" stroke-width="1.7"/><text x="278" y="165" text-anchor="middle" font-size="11.5" font-weight="700" fill="var(--text)">◇ 鉴权体检</text><text x="278" y="182" text-anchor="middle" font-size="10" fill="var(--muted)">续登 / 禁用?</text></g>
+        <g class="fc-node" data-n="offline"><rect x="208" y="318" width="140" height="72" rx="12" fill="rgba(244,63,94,0.14)" stroke="#f43f5e" stroke-width="1.6"/><text x="278" y="344" text-anchor="middle" font-size="11.5" font-weight="700" fill="#fda4af">需续登 / 禁用</text><text data-t="offline" x="278" y="368" text-anchor="middle" font-size="19" font-weight="800" fill="#f43f5e">${m.offline}</text><text x="278" y="382" text-anchor="middle" font-size="9.5" fill="var(--muted)">摘流等待重登</text></g>
+        <g class="fc-node" data-n="gate"><polygon points="498,108 578,170 498,232 418,170" fill="rgba(251,146,60,0.11)" stroke="#fb923c" stroke-width="1.8"/><text x="498" y="162" text-anchor="middle" font-size="11.5" font-weight="700" fill="var(--text)">◇ 额度 &amp; 529</text><text x="498" y="179" text-anchor="middle" font-size="9.6" fill="var(--muted)">${m.gateSub}</text></g>
+        <g class="fc-node" data-n="cooldown"><rect x="372" y="344" width="136" height="68" rx="12" fill="rgba(168,85,247,0.15)" stroke="#a855f7" stroke-width="1.6"/><text x="440" y="368" text-anchor="middle" font-size="11.5" font-weight="700" fill="#d8b4fe">静置 / 额度休眠</text><text data-t="quarantine" x="440" y="390" text-anchor="middle" font-size="18" font-weight="800" fill="#c084fc">${m.quarantine}</text><text x="440" y="404" text-anchor="middle" font-size="9.5" fill="var(--muted)">P:0 W:0 保护养号</text></g>
+        <g class="fc-node" data-n="warning_5h"><rect x="532" y="318" width="136" height="68" rx="12" fill="rgba(251,146,60,0.14)" stroke="#fb923c" stroke-width="1.6"/><text x="600" y="342" text-anchor="middle" font-size="11.5" font-weight="700" fill="#fdba74">5h 预警 / 529 降权</text><text data-t="warn5h" x="600" y="364" text-anchor="middle" font-size="18" font-weight="800" fill="#fb923c">${m.warn5h}</text><text x="600" y="378" text-anchor="middle" font-size="9.5" fill="var(--muted)">软降权降低新流</text></g>
+        <g class="fc-node" data-n="triage"><rect x="644" y="114" width="178" height="112" rx="14" fill="rgba(16,185,129,0.09)" stroke="#10b981" stroke-width="1.9"/><text x="733" y="138" text-anchor="middle" font-size="12" font-weight="700" fill="#34d399">◇ 模型规则分诊器</text><text data-t="mrLabel" x="733" y="159" text-anchor="middle" font-size="10.2" fill="var(--text)">${m.mrLabel}</text><text x="733" y="177" text-anchor="middle" font-size="9.8" fill="var(--muted)">音频 · 糖果 · 账龄 · 纯净度</text><rect x="680" y="191" width="106" height="21" rx="10" fill="rgba(56,189,248,0.16)" stroke="rgba(56,189,248,0.45)" stroke-width="1"/><text data-t="isoBadge" x="733" y="205" text-anchor="middle" font-size="9.8" font-weight="600" fill="#7dd3fc">${m.isoBadge}</text></g>
+        <g class="fc-node" data-n="flagship"><rect x="886" y="42" width="212" height="78" rx="13" fill="rgba(16,185,129,0.14)" stroke="#10b981" stroke-width="2"/><text x="904" y="68" font-size="12.5" font-weight="700" fill="#34d399">旗舰专池</text><text data-t="flagship" x="1080" y="72" text-anchor="end" font-size="22" font-weight="800" fill="#10b981">${m.flagship}</text><text x="904" y="90" font-size="10.2" fill="var(--muted)">gpt-6.3-astra · 满血优先</text><text data-t="pctF" x="904" y="106" font-size="9.8" fill="#6ee7b7">${m.pctF}</text></g>
+        <g class="fc-node" data-n="standard"><rect x="886" y="131" width="212" height="78" rx="13" fill="rgba(56,189,248,0.13)" stroke="#38bdf8" stroke-width="1.8"/><text x="904" y="157" font-size="12.5" font-weight="700" fill="#7dd3fc">常规主力池</text><text data-t="standard" x="1080" y="161" text-anchor="end" font-size="22" font-weight="800" fill="#38bdf8">${m.standard}</text><text x="904" y="179" font-size="10.2" fill="var(--muted)">gpt-6.2 / gpt-6.1 常规主力</text><text data-t="pctS" x="904" y="195" font-size="9.8" fill="#7dd3fc">${m.pctS}</text></g>
+        <g class="fc-node" data-n="fallback"><rect x="886" y="220" width="212" height="78" rx="13" fill="rgba(245,158,11,0.14)" stroke="#f59e0b" stroke-width="1.8"/><text x="904" y="246" font-size="12.5" font-weight="700" fill="#fcd34d">降级保底池</text><text data-t="fallback" x="1080" y="250" text-anchor="end" font-size="22" font-weight="800" fill="#f59e0b">${m.fallback}</text><text x="904" y="268" font-size="10.2" fill="var(--muted)">已屏蔽旗舰，保底 6.1+ 常规模型</text><text data-t="pctB" x="904" y="284" font-size="9.8" fill="#fcd34d">${m.pctB}</text></g>
+        ${compact ? '' : `<g class="fc-node" data-n="working"><rect x="886" y="330" width="212" height="58" rx="12" fill="rgba(16,185,129,0.08)" stroke="rgba(16,185,129,0.4)" stroke-width="1.4"/><circle cx="906" cy="353" r="4.5" fill="#34d399"><animate attributeName="r" values="3.5;5.2;3.5" dur="1.6s" repeatCount="indefinite"/></circle><text data-t="workingTitle" x="919" y="357" font-size="11.5" font-weight="700" fill="var(--text)">工作中账号：${m.working}</text><text data-t="workingSub" x="904" y="375" font-size="10" fill="var(--muted)">活跃会话 / 来源：${m.working * 2} 个</text></g>`}
+      </svg></div>`;
+    }
+
+    const sliderDefs = [
+      ['flagship', '旗舰专池', 0, 40],
+      ['standard', '常规主力池', 0, 40],
+      ['fallback', '降级保底池', 0, 30],
+      ['warn5h', '5h 预警 / 529 降权', 0, 20],
+      ['quarantine', '静置 / 额度休眠', 0, 40],
+      ['offline', '需续登 / 禁用', 0, 15],
+      ['working', '工作中活跃账号', 0, 25],
+    ];
+    const slidersEl = document.getElementById('sliders');
+    slidersEl.innerHTML = sliderDefs.map(([k, lbl, min, max]) => `
+      <label class="slider-item">
+        <div style="display:flex;justify-content:space-between;"><span>${lbl}</span><strong id="sv_${k}">${state[k]}</strong></div>
+        <input type="range" min="${min}" max="${max}" value="${state[k]}" data-k="${k}">
+      </label>`).join('');
+
+    function syncAll() {
+      sliderDefs.forEach(([k]) => {
+        document.getElementById(`sv_${k}`).textContent = state[k];
+        const inp = slidersEl.querySelector(`input[data-k="${k}"]`);
+        if (inp) inp.value = state[k];
+      });
+      if (compareMode) renderSvg(document.getElementById('beforeSvg'), baseline, 'before', true);
+      renderSvg(document.getElementById('afterSvg'), state, 'after', compareMode);
+    }
+
+    slidersEl.querySelectorAll('input[data-k]').forEach((inp) => {
+      inp.addEventListener('input', () => { state[inp.dataset.k] = Number(inp.value); syncAll(); });
+    });
+
+    document.querySelectorAll('[data-preset]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        document.querySelectorAll('[data-preset]').forEach((b) => b.classList.toggle('active', b === btn));
+        const p = btn.dataset.preset;
+        if (p === 'flagship30') Object.assign(state, { flagship: 10, standard: 18, fallback: 4, mrLabel: 'gpt-6.3-astra · Top 30%', isoBadge: '专号双向隔离', flagEdgeLbl: 'Top配额' });
+        if (p === 'balanced') Object.assign(state, { flagship: 28, standard: 0, fallback: 4, mrLabel: '全池共享 · 剥离 astra', isoBadge: '阶梯共享兜底', flagEdgeLbl: '直通' });
+        if (p === 'age') Object.assign(state, { flagship: 12, standard: 14, fallback: 6, mrLabel: 'gpt-6.3-astra · 老号40%', isoBadge: '专号双向隔离', flagEdgeLbl: 'Top配额' });
+        syncAll();
+      });
+    });
+
+    document.querySelectorAll('[data-sc]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const steps = SCENARIOS[btn.dataset.sc];
+        if (!steps) return;
+        clearInterval(simTimer);
+        const host = document.getElementById('afterSvg');
+        const bar = document.getElementById('simBar');
+        let idx = 0;
+        const clearHl = () => {
+          host.querySelectorAll('.fc-node').forEach((n) => n.classList.remove('fc-node-active-sim'));
+          host.querySelectorAll('[data-e]').forEach((e) => e.classList.remove('fc-edge-sim'));
+        };
+        const tick = () => {
+          clearHl();
+          if (idx >= steps.length) { clearInterval(simTimer); bar.classList.remove('running'); return; }
+          const cur = steps[idx++];
+          host.querySelector(`.fc-node[data-n="${cur.node}"]`)?.classList.add('fc-node-active-sim');
+          if (cur.edge) host.querySelector(`[data-e="${cur.edge}"]`)?.classList.add('fc-edge-sim');
+          bar.classList.add('running');
+          bar.textContent = cur.text;
+        };
+        tick();
+        simTimer = setInterval(tick, 1350);
+      });
+    });
+
+    document.getElementById('themeBtn').addEventListener('click', () => document.body.classList.toggle('light'));
+    document.getElementById('compareBtn').addEventListener('click', (e) => {
+      compareMode = !compareMode;
+      e.target.textContent = compareMode ? '关闭对比（单图）' : '开启改动前后对比';
+      document.getElementById('canvases').classList.toggle('compare', compareMode);
+      document.getElementById('beforePane').classList.toggle('hidden', !compareMode);
+      document.getElementById('afterTitle').textContent = compareMode ? '调整后预览（可拖动滑块）' : '实时交互画布（原位更新不抽搐）';
+      document.getElementById('afterSvg').innerHTML = '';
+      syncAll();
+    });
+
+    syncAll();
+  </script>
+</body>
+</html>

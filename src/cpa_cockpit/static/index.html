@@ -79,10 +79,14 @@
 
         <div id="cpaAlertBanner" class="alert alert-warn hidden"></div>
 
-        <div class="stats-grid stats-grid-5" id="accountStats">
+        <div class="stats-grid stats-grid-6" id="accountStats">
           <button type="button" class="health-kpi stat-kpi-info" data-akpi="all">
             <span class="kpi-dot dot-info"></span>
             <div><span class="stat-label">CPA Codex 账号</span><strong id="statTotal">0</strong></div>
+          </button>
+          <button type="button" class="health-kpi stat-kpi-working" data-akpi="working" id="statCardWorking">
+            <span class="kpi-dot dot-ok"></span>
+            <div><span class="stat-label">正在工作</span><strong id="statWorking">0</strong></div>
           </button>
           <button type="button" class="health-kpi stat-kpi-ok" data-akpi="all">
             <span class="kpi-dot dot-ok"></span>
@@ -147,6 +151,10 @@
               <option value="prio_desc">Priority ↓</option>
               <option value="email_asc">邮箱 A-Z</option>
             </select>
+            <div class="segmented-switch" id="accountViewSwitch" title="切换分组/平铺视图">
+              <button type="button" class="seg-btn active" data-aview="grouped">分组视图</button>
+              <button type="button" class="seg-btn" data-aview="flat">平铺列表</button>
+            </div>
           </div>
         </div>
 

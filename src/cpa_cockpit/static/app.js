@@ -83,6 +83,8 @@ const state = {
   accountFilter: 'all',
   accountSearch: '',
   accountSort: 'default',
+  accountView: 'grouped',
+  collapsedAccountGroups: new Set(),
   proxyFilter: 'all',
   proxySearch: '',
   proxySort: 'cleanliness_desc',
@@ -446,7 +448,10 @@ async function loadAccounts({ refreshProtection = true } = {}) {
 
   const driftCnt = stats.drift ?? state.accounts.filter((a) => a.proxy_drift).length;
   const reloginCnt = stats.requires_sign_in ?? state.accounts.filter((a) => a.requires_sign_in).length;
+  const workingCnt = stats.working ?? state.accounts.filter((a) => a.live_work?.is_working).length;
   $('statTotal').textContent = stats.total ?? 0;
+  if ($('statWorking')) $('statWorking').textContent = workingCnt;
+  $('statCardWorking')?.classList.toggle('stat-kpi-working-active', workingCnt > 0);
   $('statIsolated').textContent = stats.isolated ?? 0;
   $('statDrift').textContent = driftCnt;
   $('statRelogin').textContent = reloginCnt;
@@ -739,8 +744,51 @@ function renderCandyEval() {
             </div>
           </td>
         </tr>`;
-    })
-    .join('');
+  };
+
+  const useGrouped = state.accountView === 'grouped'
+    && state.accountFilter === 'all'
+    && !(state.accountSearch || '').trim();
+
+  if (useGrouped) {
+    const buckets = new Map(ACCOUNT_GROUP_DEFS.map((g) => [g.id, []]));
+    for (const a of rows) {
+      const gid = classifyAccountGroup(a);
+      buckets.get(gid).push(a);
+    }
+    const htmlParts = [];
+    for (const g of ACCOUNT_GROUP_DEFS) {
+      const items = buckets.get(g.id) || [];
+      if (!items.length) continue;
+      const collapsed = state.collapsedAccountGroups.has(g.id);
+      htmlParts.push(`
+        <tr class="acct-group-row grp-${g.id}" data-group-toggle="${g.id}">
+          <td colspan="8">
+            <div class="acct-group-head">
+              <span class="acct-group-dot"></span>
+              <span class="acct-group-title">${escapeHtml(g.title)}</span>
+              <span class="pill pill-muted pill-xs">${items.length}</span>
+              <span class="acct-group-sub">${escapeHtml(g.sub)}</span>
+              <span class="acct-group-caret">${collapsed ? '▸ 展开' : '▾ 收起'}</span>
+            </div>
+          </td>
+        </tr>`);
+      if (!collapsed) {
+        htmlParts.push(items.map(renderSingleRow).join(''));
+      }
+    }
+    tbody.innerHTML = htmlParts.join('');
+    tbody.querySelectorAll('[data-group-toggle]').forEach((tr) => {
+      tr.addEventListener('click', () => {
+        const gid = tr.dataset.groupToggle;
+        if (state.collapsedAccountGroups.has(gid)) state.collapsedAccountGroups.delete(gid);
+        else state.collapsedAccountGroups.add(gid);
+        renderAccounts();
+      });
+    });
+  } else {
+    tbody.innerHTML = rows.map(renderSingleRow).join('');
+  }
 
   tbody.querySelectorAll('.eval-row-cb').forEach((cb) => {
     cb.addEventListener('change', () => {
@@ -850,6 +898,29 @@ async function viewCandyRecord(kind, cpaName, recordId) {
   }
 }
 
+const ACCOUNT_GROUP_DEFS = [
+  { id: 'working', title: '正在工作 / 近期活跃', sub: '正在承接会话或近 10 分钟有请求' },
+  { id: 'pending', title: '待首登凭据', sub: '已导入凭据库，尚未登录绑定到 CPA' },
+  { id: 'action', title: '需立即处理', sub: '需续登、代理漂移、已移除或不可用' },
+  { id: 'ready', title: '健康就绪', sub: '可正常接收请求与模型分流' },
+  { id: 'degraded', title: '预警 / 降权 / 降级保底', sub: '5h 预警、529 降权、降智隔离或手动锁定' },
+  { id: 'sleeping', title: '静置 / 额度休眠 / 已禁用', sub: '等待冷却到期、额度重置或已禁用' },
+];
+
+function classifyAccountGroup(a) {
+  if (a.live_work?.is_working) return 'working';
+  if (a.vault_only) return 'pending';
+  if (a.requires_sign_in || a.missing_in_cpa || a.proxy_drift || a.unavailable) return 'action';
+  if (a.protection_state === 'healthy' && a.protection_label !== '5h 预警分流') return 'ready';
+  if (
+    a.protection_label === '5h 预警分流'
+    || a.protection_state === 'overload_529'
+    || a.protection_state === 'health_degraded'
+    || a.protection_state === 'locked'
+  ) return 'degraded';
+  return 'sleeping';
+}
+
 function renderAccounts() {
   const tbody = $('accountsTbody');
   if (!state.accounts.length) {
@@ -863,8 +934,7 @@ function renderAccounts() {
     return;
   }
 
-  tbody.innerHTML = rows
-    .map((a) => {
+  const renderSingleRow = (a) => {
       if (a.vault_only) {
         const em = a.email || '';
         return `
@@ -1006,8 +1076,18 @@ function renderAccounts() {
         : '';
       const vaultPill = a.has_vault ? '<span class="pill pill-info pill-xs" title="凭据库已保存账号密码/2FA">凭据</span>' : '';
       const lw = a.live_work || {};
+      const workLbl = lw.work_state === 'live' ? '工作中' : '近期活跃';
+      const workExtra = lw.active_model ? ` · ${escapeHtml(lw.active_model)}` : (lw.recent_10m_requests > 0 ? ` · ${lw.recent_10m_requests}次` : '');
       const workingPill = lw.is_working
-        ? `<span class="pill pill-ok pill-xs working-pill" data-act="drawer" data-name="${escapeHtml(a.cpa_name)}" title="工作中${lw.active_model ? ' · ' + escapeHtml(lw.active_model) : ''}${lw.active_sessions ? ' · ' + lw.active_sessions + ' 活跃会话' : ''}"><span class="working-dot"></span>工作中</span>`
+        ? `<span class="pill pill-ok pill-xs working-pill" data-act="drawer" data-name="${escapeHtml(a.cpa_name)}" title="${workLbl}${lw.active_model ? ' · ' + escapeHtml(lw.active_model) : ''}${lw.active_sessions ? ' · ' + lw.active_sessions + ' 活跃会话' : ''}${lw.recent_10m_requests ? ' · 近10m ' + lw.recent_10m_requests + ' 次' : ''}"><span class="working-dot"></span>${workLbl}${workExtra}</span>`
+        : '';
+      const laneBadgeMap = {
+        flagship: '<span class="pill pill-ok pill-xs" title="处于旗舰专池">旗舰</span>',
+        standard: '<span class="pill pill-cyan pill-xs" title="处于常规主力池">常规</span>',
+        fallback: '<span class="pill pill-warn pill-xs" title="处于降级保底池">保底</span>',
+      };
+      const lanePill = (!a.disabled && !a.requires_sign_in && !a.in_cooldown && !a.quota_throttled)
+        ? (laneBadgeMap[a.routing_lane] || '')
         : '';
       const siwcPill = a.siwc_bound === true
         ? `<span class="pill pill-ok pill-xs" title="SIWC 已绑定（${escapeHtml(a.siwc_status || 'bound')}${a.use_siwc ? ' · 已启用' : ''}）">SIWC</span>`
@@ -1016,7 +1096,10 @@ function renderAccounts() {
         : '';
       const subText = `${a.cpa_name}${a.plan_type ? ` · ${a.plan_type}` : ''}`;
 
-      const abnormalCls = isAbnormalAccount(a) ? ' class="acct-abnormal-row"' : '';
+      const rowClasses = [];
+      if (isAbnormalAccount(a)) rowClasses.push('acct-abnormal-row');
+      if (lw.is_working) rowClasses.push('acct-working-row');
+      const abnormalCls = rowClasses.length ? ` class="${rowClasses.join(' ')}"` : '';
       const isSelected = state.selectedAccounts.has(a.cpa_name);
       return `
         <tr${abnormalCls}>
@@ -1026,7 +1109,7 @@ function renderAccounts() {
           <td>
             <div class="cell-main">
               <span class="cell-email" data-act="drawer" data-name="${escapeHtml(a.cpa_name)}" title="点击查看详情：${escapeHtml(displayName)}">${escapeHtml(displayName)}</span>
-              ${workingPill}${wsPill}${vaultPill}${siwcPill}
+              ${workingPill}${lanePill}${wsPill}${vaultPill}${siwcPill}
             </div>
             <div class="cell-sub" title="${escapeHtml(subText)}">${escapeHtml(subText)}</div>
           </td>
@@ -1048,8 +1131,51 @@ function renderAccounts() {
             </div>
           </td>
         </tr>`;
-    })
-    .join('');
+  };
+
+  const useGrouped = state.accountView === 'grouped'
+    && state.accountFilter === 'all'
+    && !(state.accountSearch || '').trim();
+
+  if (useGrouped) {
+    const buckets = new Map(ACCOUNT_GROUP_DEFS.map((g) => [g.id, []]));
+    for (const a of rows) {
+      const gid = classifyAccountGroup(a);
+      buckets.get(gid).push(a);
+    }
+    const htmlParts = [];
+    for (const g of ACCOUNT_GROUP_DEFS) {
+      const items = buckets.get(g.id) || [];
+      if (!items.length) continue;
+      const collapsed = state.collapsedAccountGroups.has(g.id);
+      htmlParts.push(`
+        <tr class="acct-group-row grp-${g.id}" data-group-toggle="${g.id}">
+          <td colspan="8">
+            <div class="acct-group-head">
+              <span class="acct-group-dot"></span>
+              <span class="acct-group-title">${escapeHtml(g.title)}</span>
+              <span class="pill pill-muted pill-xs">${items.length}</span>
+              <span class="acct-group-sub">${escapeHtml(g.sub)}</span>
+              <span class="acct-group-caret">${collapsed ? '▸ 展开' : '▾ 收起'}</span>
+            </div>
+          </td>
+        </tr>`);
+      if (!collapsed) {
+        htmlParts.push(items.map(renderSingleRow).join(''));
+      }
+    }
+    tbody.innerHTML = htmlParts.join('');
+    tbody.querySelectorAll('[data-group-toggle]').forEach((tr) => {
+      tr.addEventListener('click', () => {
+        const gid = tr.dataset.groupToggle;
+        if (state.collapsedAccountGroups.has(gid)) state.collapsedAccountGroups.delete(gid);
+        else state.collapsedAccountGroups.add(gid);
+        renderAccounts();
+      });
+    });
+  } else {
+    tbody.innerHTML = rows.map(renderSingleRow).join('');
+  }
 
 }
 
@@ -2212,8 +2338,51 @@ function renderProxies() {
             </div>
           </td>
         </tr>`;
-    })
-    .join('');
+  };
+
+  const useGrouped = state.accountView === 'grouped'
+    && state.accountFilter === 'all'
+    && !(state.accountSearch || '').trim();
+
+  if (useGrouped) {
+    const buckets = new Map(ACCOUNT_GROUP_DEFS.map((g) => [g.id, []]));
+    for (const a of rows) {
+      const gid = classifyAccountGroup(a);
+      buckets.get(gid).push(a);
+    }
+    const htmlParts = [];
+    for (const g of ACCOUNT_GROUP_DEFS) {
+      const items = buckets.get(g.id) || [];
+      if (!items.length) continue;
+      const collapsed = state.collapsedAccountGroups.has(g.id);
+      htmlParts.push(`
+        <tr class="acct-group-row grp-${g.id}" data-group-toggle="${g.id}">
+          <td colspan="8">
+            <div class="acct-group-head">
+              <span class="acct-group-dot"></span>
+              <span class="acct-group-title">${escapeHtml(g.title)}</span>
+              <span class="pill pill-muted pill-xs">${items.length}</span>
+              <span class="acct-group-sub">${escapeHtml(g.sub)}</span>
+              <span class="acct-group-caret">${collapsed ? '▸ 展开' : '▾ 收起'}</span>
+            </div>
+          </td>
+        </tr>`);
+      if (!collapsed) {
+        htmlParts.push(items.map(renderSingleRow).join(''));
+      }
+    }
+    tbody.innerHTML = htmlParts.join('');
+    tbody.querySelectorAll('[data-group-toggle]').forEach((tr) => {
+      tr.addEventListener('click', () => {
+        const gid = tr.dataset.groupToggle;
+        if (state.collapsedAccountGroups.has(gid)) state.collapsedAccountGroups.delete(gid);
+        else state.collapsedAccountGroups.add(gid);
+        renderAccounts();
+      });
+    });
+  } else {
+    tbody.innerHTML = rows.map(renderSingleRow).join('');
+  }
 }
 
 function openProxyCleanlinessModal(proxy) {
@@ -3735,6 +3904,15 @@ function bindEvents() {
   $('accountSortSelect')?.addEventListener('change', (e) => {
     state.accountSort = e.target.value || 'default';
     renderAccounts();
+  });
+  $('accountViewSwitch')?.querySelectorAll('.seg-btn').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      state.accountView = btn.dataset.aview || 'grouped';
+      $('accountViewSwitch').querySelectorAll('.seg-btn').forEach((b) => {
+        b.classList.toggle('active', b === btn);
+      });
+      renderAccounts();
+    });
   });
   $('accountStats')?.querySelectorAll('.health-kpi[data-akpi]').forEach((card) => {
     card.addEventListener('click', () => {

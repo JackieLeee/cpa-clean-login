@@ -437,19 +437,45 @@ def simulate_policy_diff(
     }
 
 
+import re
+
+
+def _is_model_6_1_plus(model_id: str) -> bool:
+    """Return True for gpt-6.1+ models (or non-legacy gpt-4/gpt-5/o-series models)."""
+    m = (model_id or "").strip().lower()
+    if not m:
+        return False
+    match = re.match(r"^gpt-(\d+)(?:\.(\d+))?", m)
+    if match:
+        major = int(match.group(1))
+        minor = int(match.group(2) or 0)
+        return (major > 6) or (major == 6 and minor >= 1)
+    if re.match(r"^o[134](?:-|$)", m):
+        return False
+    return True
+
+
 def build_model_routing_template(
     template_name: str,
     available_models: list[str] | None = None,
 ) -> ModelRoutingConfig:
-    """Return a ready-to-preview ModelRoutingConfig preset without saving to disk."""
-    models = available_models or [
+    """Return a ready-to-preview ModelRoutingConfig preset (6.1+ models only) without saving to disk."""
+    defaults_61 = [
         "gpt-6.3-astra",
-        "gpt-5.4",
-        "gpt-5.3-codex",
-        "gpt-5.1-codex-mini",
+        "gpt-6.2",
+        "gpt-6.1",
+        "gpt-6.1-mini",
     ]
+    raw_models = [str(m).strip() for m in (available_models or []) if str(m).strip()]
+    eligible_61 = [m for m in raw_models if _is_model_6_1_plus(m)]
+    models = eligible_61 if eligible_61 else defaults_61
+    # Ensure curated 6.1+ fallback entries exist when runtime only reports 1 model
+    for d in defaults_61:
+        if d not in models:
+            models.append(d)
+
     flagship = "gpt-6.3-astra" if "gpt-6.3-astra" in models else models[0]
-    light_models = [m for m in ("gpt-5.4", "gpt-5.3-codex", "gpt-5.1-codex-mini") if m != flagship]
+    light_models = [m for m in ("gpt-6.2", "gpt-6.1", "gpt-6.1-mini") if m != flagship]
     if not light_models:
         light_models = [m for m in models if m != flagship][:3]
 
@@ -499,13 +525,17 @@ def build_model_routing_template(
                     require_candy_ok=False,
                     min_account_age_days=0,
                     max_weekly_used_pct=85,
-                    max_five_hour_used_pct=80,
+                    max_five_hour_used_pct=75,
                     min_proxy_cleanliness=0,
                 )
             ],
         )
     if key == "age_tiered":
-        second = "gpt-5.4" if "gpt-5.4" in models and "gpt-5.4" != flagship else (light_models[0] if light_models else "gpt-5.4")
+        second = (
+            "gpt-6.2"
+            if "gpt-6.2" in models and "gpt-6.2" != flagship
+            else ("gpt-6.1" if "gpt-6.1" in models and "gpt-6.1" != flagship else light_models[0])
+        )
         return ModelRoutingConfig(
             enabled=True,
             sticky_hysteresis_bonus=18.0,

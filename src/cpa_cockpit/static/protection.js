@@ -412,36 +412,38 @@ export function createProtectionController(ctx) {
     const activeFlow = meta.routingFlow || deriveFallbackFlow(snap);
     const workingSummary = meta.liveWorkSummary || { working_accounts: 0, active_sessions: 0 };
 
-    stage.innerHTML = `
-      <div class="wf-header" style="flex-wrap:wrap;gap:8px;">
-        <div class="wf-title">
-          <span>全链路智能风控与模型分流流程图</span>
-          <span class="wf-live-pill"><span class="ar-dot"></span>LIVE</span>
+    let host = stage.querySelector('#protFcCanvasHost');
+    if (!host) {
+      stage.innerHTML = `
+        <div class="wf-header" style="flex-wrap:wrap;gap:8px;">
+          <div class="wf-title">
+            <span>全链路智能风控与模型分流流程图</span>
+            <span class="wf-live-pill"><span class="ar-dot"></span>LIVE</span>
+          </div>
+          <div class="fc-sim-toolbar" id="protFcSimToolbar">
+            <span class="muted" style="font-size:11.5px;">演练场景：</span>
+            ${FLOW_SCENARIOS.map((sc) => `<button type="button" class="btn btn-secondary btn-sm fc-sim-btn ${wfActiveScenario === sc.id ? 'active' : ''}" data-sc-id="${sc.id}">▶ ${escapeHtml(sc.label)}</button>`).join('')}
+          </div>
         </div>
-        <div class="fc-sim-toolbar" id="protFcSimToolbar">
-          <span class="muted" style="font-size:11.5px;">演练场景：</span>
-          ${FLOW_SCENARIOS.map((sc) => `<button type="button" class="btn btn-secondary btn-sm fc-sim-btn ${wfActiveScenario === sc.id ? 'active' : ''}" data-sc-id="${sc.id}">▶ ${escapeHtml(sc.label)}</button>`).join('')}
-        </div>
-      </div>
-      <div id="protFcCanvasHost"></div>
-      <div id="protWfSimBar" class="wf-sim-bar">
-        <span>💡 点击任意节点可查看对应分池账号或跳转策略配置；点击上方演练按钮观看请求沿分支路径实时流转。</span>
-      </div>`;
+        <div id="protFcCanvasHost"></div>
+        <div id="protWfSimBar" class="wf-sim-bar">
+          <span>💡 点击任意节点可查看对应分池账号或跳转策略配置；点击上方演练按钮观看请求沿分支路径实时流转。</span>
+        </div>`;
+      host = stage.querySelector('#protFcCanvasHost');
+      stage.querySelectorAll('.fc-sim-btn[data-sc-id]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          const sc = FLOW_SCENARIOS.find((x) => x.id === btn.dataset.scId);
+          if (sc) runWorkflowSimulation(sc);
+        });
+      });
+    }
 
-    const host = stage.querySelector('#protFcCanvasHost');
     renderFlowchartSvg(host, {
       flow: activeFlow,
       policy: snap.policy || {},
       workingSummary,
       uid: 'overview',
       onNodeClick: (key) => openLaneAccountsModal(key, activeFlow),
-    });
-
-    stage.querySelectorAll('.fc-sim-btn[data-sc-id]').forEach((btn) => {
-      btn.addEventListener('click', () => {
-        const sc = FLOW_SCENARIOS.find((x) => x.id === btn.dataset.scId);
-        if (sc) runWorkflowSimulation(sc);
-      });
     });
   }
 
@@ -690,7 +692,7 @@ export function createProtectionController(ctx) {
     const list = typeof getCodexModels === 'function' ? getCodexModels() : [];
     return Array.isArray(list) && list.length
       ? list
-      : ['gpt-6.3-astra', 'gpt-5.4', 'gpt-5.3-codex', 'gpt-5.1-codex-mini'];
+      : ['gpt-6.3-astra', 'gpt-6.2', 'gpt-6.1', 'gpt-6.1-mini'];
   }
 
   function renderModelRules() {

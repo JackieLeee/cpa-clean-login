@@ -116,15 +116,11 @@ def _infer_requires_sign_in(item: dict[str, Any]) -> bool:
 
 DEFAULT_CODEX_MODELS: list[str] = [
     "gpt-6.3-astra",
-    "gpt-5.4",
-    "gpt-5.3-codex",
-    "gpt-5.2-codex",
-    "gpt-5.1-codex-max",
-    "gpt-5.1-codex",
-    "gpt-5.1-codex-mini",
-    "gpt-5-codex",
-    "o4-mini",
-    "o3",
+    "gpt-6.2",
+    "gpt-6.2-codex",
+    "gpt-6.1",
+    "gpt-6.1-codex",
+    "gpt-6.1-mini",
 ]
 
 
@@ -492,7 +488,7 @@ class CPAClient:
 
         merged: list[str] = []
         seen: set[str] = set()
-        for m in [*DEFAULT_CODEX_MODELS, *discovered]:
+        for m in [*discovered, *DEFAULT_CODEX_MODELS]:
             if m and m not in seen:
                 seen.add(m)
                 merged.append(m)
@@ -883,12 +879,15 @@ def extract_live_work_by_account(
                 }
             )
         recent_10m = recent_by_name.get(name, 0)
-        is_working = active_sess_count > 0 or delta_recent_by_name.get(name, False)
+        is_live = active_sess_count > 0 or delta_recent_by_name.get(name, False)
+        is_working = is_live or recent_10m > 0
+        work_state = "live" if is_live else ("recent" if recent_10m > 0 else "idle")
         if is_working:
             working_accounts += 1
         total_active_sessions += active_sess_count
         per_account[name] = {
             "is_working": is_working,
+            "work_state": work_state,
             "active_sessions": active_sess_count,
             "recent_10m_requests": recent_10m,
             "active_model": formatted_sessions[0]["model"] if formatted_sessions else None,
