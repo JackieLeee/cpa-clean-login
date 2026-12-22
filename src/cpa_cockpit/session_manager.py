@@ -1556,11 +1556,13 @@ class SessionManager:
                             last_login_at=now,
                         )
                         await self.store.promote_staging(session_id, rec, overwrite=False)
-                    await self.store.record_proxy_binding(rt.state.proxy_id, rec.email or cpa_name)
 
                     # Guarantee CPA credential has exact proxy_url persisted
                     await cpa.patch_credential_proxy(target_name, rt.proxy_url)
-                    await self.store.record_proxy_binding(rt.state.proxy_id, (cred or {}).get("email") or target_name)
+                    await self.store.record_proxy_binding(
+                        rt.state.proxy_id,
+                        (cred or {}).get("email") or (existing_rec.email if existing_rec else None) or target_name,
+                    )
                     await self.protection.set_account_auth_status(target_name, "ok", "定向续登完成")
                     rt.state.result_account_key = final_key
                     rt.state.result_cpa_name = target_name

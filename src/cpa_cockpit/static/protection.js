@@ -464,7 +464,7 @@ export function createProtectionController(ctx) {
       const pCls = q.state === 'cooldown' ? 'pill-purple' : q.state === 'health_degraded' ? 'pill-danger' : 'pill-warn';
       const remain = q.until ? `剩余 ${formatRemainShort(q.until)}` : (q.state === 'health_degraded' ? '待复测' : '等待窗口重置');
       const quotaNote = (q.weekly_used_pct != null || q.five_hour_used_pct != null)
-        ? `周 ${q.weekly_used_pct != null ? Math.round(q.weekly_used_pct) + '%' : '-'} / 5h ${q.five_hour_used_pct != null ? Math.round(q.five_hour_used_pct) + '%' : '-'}`
+        ? `周余 ${q.weekly_used_pct != null ? Math.max(0, 100 - Math.round(q.weekly_used_pct)) + '%' : '-'} / 5h余 ${q.five_hour_used_pct != null ? Math.max(0, 100 - Math.round(q.five_hour_used_pct)) + '%' : '-'}`
         : '';
       return `
         <div class="quarantine-row">

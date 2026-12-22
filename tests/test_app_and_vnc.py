@@ -341,6 +341,30 @@ def test_admin_auth_and_proxy_cpa_sync_flow(
         assert res_conf.json()["session"]["status"] == "done"
         assert (tmp_store.profile_dir(new_key) / "marker.txt").read_text(encoding="utf-8") == "original-profile"
 
+        # 9. Regression: relogin on an account that already has a local AccountRecord must succeed
+        #    without UnboundLocalError on `rec` / `cpa_name`.
+        start_relogin = client.post(
+            "/api/login/start",
+            headers=_headers(),
+            json={
+                "mode": "relogin",
+                "cpa_name": "codex-newuser@example.com.json",
+                "proxy_id": px2_id,
+            },
+        )
+        assert start_relogin.status_code == 200
+        sr = start_relogin.json()["session"]
+        cb_relogin = client.post(
+            f"/api/login/{sr['session_id']}/callback",
+            headers=_headers(),
+            json={"redirect_url": f"http://localhost:1455/auth/callback?code=c3&state={sr['oauth_state']}"},
+        )
+        assert cb_relogin.status_code == 200
+        sr_after = cb_relogin.json()["session"]
+        assert sr_after["status"] == "done"
+        assert sr_after["result_account_key"] == new_key
+        assert "newuser@example.com" in (tmp_store.get_proxy(px2_id).bound_history or [])
+
 
 def test_novnc_static_assets_and_index_served(tmp_store: StateStore) -> None:
     app = create_app(store=tmp_store)

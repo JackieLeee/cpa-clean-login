@@ -866,13 +866,14 @@ function renderAccounts() {
         if (pct == null || Number.isNaN(Number(pct))) {
           return `<div class="quota-row"><span class="quota-tag">${tag}</span><span class="muted">未拉取</span></div>`;
         }
-        const v = Math.max(0, Math.min(100, Math.round(Number(pct))));
-        const cls = v >= 90 ? 'danger' : v >= 75 ? 'warn' : 'ok';
-        const tip = `${tag}已用 ${v}%${ageTag ? ` · ${ageTag}` : ''}${resetAt ? ` · 重置: ${new Date(resetAt).toLocaleString()}` : ''}`;
+        const used = Math.max(0, Math.min(100, Math.round(Number(pct))));
+        const remain = 100 - used;
+        const cls = remain <= 10 ? 'danger' : remain <= 25 ? 'warn' : 'ok';
+        const tip = `${tag}剩余 ${remain}%（已用 ${used}%）${ageTag ? ` · ${ageTag}` : ''}${resetAt ? ` · 重置: ${new Date(resetAt).toLocaleString()}` : ''}`;
         return `<div class="quota-row" title="${escapeHtml(tip)}">
           <span class="quota-tag">${tag}</span>
-          <span class="quota-pct">${v}%</span>
-          <div class="quota-bar-track"><div class="quota-bar-fill ${cls}" style="width:${v}%;"></div></div>
+          <span class="quota-pct">${remain}%</span>
+          <div class="quota-bar-track"><div class="quota-bar-fill ${cls}" style="width:${remain}%;"></div></div>
         </div>`;
       };
       const ageHint = a.age_days != null ? `${a.is_new_account ? '新号' : '老号'} ${a.age_days}天` : '';
@@ -1191,10 +1192,10 @@ function renderAccountDrawer() {
           <div class="kv-v">${acct.cpa_websockets === true ? '<span class="pill pill-ok pill-xs">已开启</span>' : '<span class="pill pill-warn pill-xs">未开启</span>'}</div>
           <div class="kv-k">账号年龄</div>
           <div class="kv-v">${acct.age_days != null ? `${acct.is_new_account ? '新号' : '老号'}（${acct.age_days} 天）` : '未知（按新号阈值）'}</div>
-          <div class="kv-k">周 / 5h 额度</div>
+          <div class="kv-k">剩余额度 (周 / 5h)</div>
           <div class="kv-v">
-            周 ${acct.weekly_used_pct != null ? `${Math.round(acct.weekly_used_pct)}%` : '-'}${acct.weekly_reset_at ? ` <span class="muted" style="font-size:11px;">(${escapeHtml(new Date(acct.weekly_reset_at).toLocaleString())} 重置)</span>` : ''}
-            · 5h ${acct.five_hour_used_pct != null ? `${Math.round(acct.five_hour_used_pct)}%` : '-'}
+            周剩余 ${acct.weekly_used_pct != null ? `${Math.max(0, 100 - Math.round(acct.weekly_used_pct))}%（已用 ${Math.round(acct.weekly_used_pct)}%）` : '-'}${acct.weekly_reset_at ? ` <span class="muted" style="font-size:11px;">(${escapeHtml(new Date(acct.weekly_reset_at).toLocaleString())} 重置)</span>` : ''}
+            · 5h 剩余 ${acct.five_hour_used_pct != null ? `${Math.max(0, 100 - Math.round(acct.five_hour_used_pct))}%` : '-'}
             ${acct.quota_throttled ? ` <span class="pill pill-warn pill-xs" title="${escapeHtml(acct.quota_throttle_reason || '')}">刹车休眠</span>` : ''}
           </div>
           <div class="kv-k">静置隔离</div>
