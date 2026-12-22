@@ -30,6 +30,7 @@ from .credentials_vault import (
 from .models import (
     AccountBindRequest,
     AccountExcludedModelsRequest,
+    AccountFastDrainRequest,
     AccountRoutingUpdateRequest,
     ClashYamlImportRequest,
     EmailCodeFetchRequest,
@@ -418,6 +419,21 @@ def create_app(
         manager.invalidate_cpa_cache()
         return {"ok": True, "cpa_name": cpa_name, "excluded_models": dedup}
 
+    @app.post("/api/accounts/fast-drain-batch", dependencies=[Depends(require_admin)])
+    async def api_accounts_fast_drain_batch(body: AccountFastDrainRequest) -> dict[str, Any]:
+        names = [str(n) for n in (body.cpa_names or []) if str(n).strip()]
+        if not names:
+            raise HTTPException(status_code=400, detail="cpa_names is required")
+        snap = await manager.protection.set_fast_drain(names, body.enabled)
+        manager.invalidate_cpa_cache()
+        return {"ok": True, "enabled": body.enabled, "count": len(names), "protection": snap}
+
+    @app.post("/api/accounts/{cpa_name}/fast-drain", dependencies=[Depends(require_admin)])
+    async def api_account_fast_drain(cpa_name: str, body: AccountFastDrainRequest) -> dict[str, Any]:
+        snap = await manager.protection.set_fast_drain([cpa_name], body.enabled)
+        manager.invalidate_cpa_cache()
+        return {"ok": True, "cpa_name": cpa_name, "enabled": body.enabled, "protection": snap}
+
     @app.post("/api/accounts/{cpa_name}/routing", dependencies=[Depends(require_admin)])
     async def api_set_account_routing(cpa_name: str, body: AccountRoutingUpdateRequest) -> dict[str, Any]:
         res = await manager.protection.set_account_routing(cpa_name, body)
@@ -671,6 +687,7 @@ def create_app(
             os_family=body.os_family,
             force_shared_proxy=body.force_shared_proxy,
             replace_active=body.replace_active,
+            fast_drain=body.fast_drain,
         )
         return {"session": session.model_dump(mode="json")}
 

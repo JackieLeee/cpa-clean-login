@@ -440,6 +440,7 @@ class LoginStartRequest(BaseModel):
     os_family: OsFamily | None = None
     force_shared_proxy: bool = False
     replace_active: bool = False
+    fast_drain: bool = False
 
 
 class LoginSessionState(BaseModel):
@@ -461,6 +462,7 @@ class LoginSessionState(BaseModel):
     conflict_existing_key: str | None = None
     siwc_status: str | None = None
     siwc_chained: bool = False
+    fast_drain: bool = False
     created_at: str = Field(default_factory=utc_now_iso)
     updated_at: str = Field(default_factory=utc_now_iso)
 
@@ -607,6 +609,7 @@ ProtectionPresetName = Literal["conservative", "balanced", "throughput", "custom
 ProtectionVerdictState = Literal[
     "disabled",
     "requires_sign_in",
+    "fast_drain",
     "locked",
     "cooldown",
     "quota_brake",
@@ -661,6 +664,8 @@ class RoutingPolicyConfig(BaseModel):
     sync_weight: bool = True
     normal_priority: int = Field(default=100, ge=-1000, le=100000)
     normal_weight: int = Field(default=10, ge=0, le=1000000)
+    fast_drain_priority: int = Field(default=500, ge=-1000, le=100000)
+    fast_drain_weight: int = Field(default=100, ge=1, le=1000000)
     degraded_priority: int = Field(default=0, ge=-1000, le=100000)
     degraded_weight: int = Field(default=0, ge=0, le=1000000)
     clear_affinity_on_degrade: bool = False
@@ -677,6 +682,8 @@ class RoutingPolicyUpdate(BaseModel):
     sync_weight: bool | None = None
     normal_priority: int | None = Field(default=None, ge=-1000, le=100000)
     normal_weight: int | None = Field(default=None, ge=0, le=1000000)
+    fast_drain_priority: int | None = Field(default=None, ge=-1000, le=100000)
+    fast_drain_weight: int | None = Field(default=None, ge=1, le=1000000)
     degraded_priority: int | None = Field(default=None, ge=-1000, le=100000)
     degraded_weight: int | None = Field(default=None, ge=0, le=1000000)
     clear_affinity_on_degrade: bool | None = None
@@ -903,6 +910,7 @@ class ProtectionAccountRecord(BaseModel):
     candy_checked_at: str | None = None
     health_verdict: HealthVerdict = "unknown"
     # Routing sync tracking
+    fast_drain: bool = False
     managed_priority: int | None = None
     managed_weight: int | None = None
     isolated_models: list[str] = Field(default_factory=list)
@@ -949,6 +957,11 @@ class ProtectionCooldownBatchRequest(BaseModel):
 
 class ProtectionReset529Request(BaseModel):
     cpa_name: str | None = None
+
+
+class AccountFastDrainRequest(BaseModel):
+    enabled: bool
+    cpa_names: list[str] | None = None
 
 
 class SafetyApplyRequest(BaseModel):

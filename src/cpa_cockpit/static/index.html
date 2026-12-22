@@ -118,6 +118,8 @@
         <div id="accountsBatchBar" class="batch-bar hidden">
           <strong id="accountsBatchCount">已选 0 个账号</strong>
           <div class="btn-row" style="gap:6px;flex-wrap:wrap;">
+            <button type="button" class="btn btn-secondary btn-sm" data-bact="fast_drain_on">⚡ 批量开启速刷</button>
+            <button type="button" class="btn btn-ghost btn-sm" data-bact="fast_drain_off">批量退出速刷</button>
             <button type="button" class="btn btn-secondary btn-sm" data-bact="cooldown_48h">批量静置 48h</button>
             <button type="button" class="btn btn-secondary btn-sm" data-bact="cooldown_release">批量解除静置</button>
             <button type="button" class="btn btn-secondary btn-sm" data-bact="sync_quota">批量同步额度</button>
@@ -132,6 +134,7 @@
             <button type="button" class="filter-pill active" data-filter="all">全部 <span id="fcAll">0</span></button>
             <button type="button" class="filter-pill" data-filter="vault_only">待首登 <span id="fcVaultOnly">0</span></button>
             <button type="button" class="filter-pill" data-filter="working">工作中 <span id="fcWorking">0</span></button>
+            <button type="button" class="filter-pill" data-filter="fast_drain">⚡ 速刷 <span id="fcFastDrain">0</span></button>
             <button type="button" class="filter-pill" data-filter="relogin">需续登 <span id="fcRelogin">0</span></button>
             <button type="button" class="filter-pill" data-filter="degraded">529/降权 <span id="fcDegraded">0</span></button>
             <button type="button" class="filter-pill" data-filter="health_bad">降智/无音频 <span id="fcHealthBad">0</span></button>

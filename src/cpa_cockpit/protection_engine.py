@@ -78,6 +78,7 @@ _HTTP_529_RE = re.compile(
 VERDICT_LABELS: dict[ProtectionVerdictState, str] = {
     "disabled": "已停用",
     "requires_sign_in": "需续登",
+    "fast_drain": "⚡ 速刷中",
     "locked": "已锁定",
     "cooldown": "静置隔离",
     "quota_brake": "额度休眠",
@@ -569,6 +570,48 @@ def compute_account_verdict(
             window_529_hits=window_hits,
             in_cooldown=in_cd,
             quota_throttled=q_thr,
+        )
+
+    if rec is not None and rec.fast_drain:
+        warnings: list[str] = []
+        if window_hits > 0:
+            warnings.append(f"529×{window_hits}")
+        if rec.audio_status == "unavailable":
+            warnings.append("音频拒收")
+        if rec.candy_status == "degraded":
+            warnings.append("糖果降智")
+        if (
+            policy.quota_guard.five_hour_warn_pct > 0
+            and rec.five_hour_used_pct is not None
+            and float(rec.five_hour_used_pct) >= float(policy.quota_guard.five_hour_warn_pct)
+        ):
+            warnings.append(f"5h {float(rec.five_hour_used_pct):.0f}%")
+        if (
+            rec.weekly_used_pct is not None
+            and float(rec.weekly_used_pct) >= float(policy.quota_guard.new_account_weekly_limit_pct)
+        ):
+            warnings.append(f"周 {float(rec.weekly_used_pct):.0f}%")
+        fd_prio = max(policy.routing.fast_drain_priority, norm_p + 400)
+        fd_weight = (
+            max(policy.routing.fast_drain_weight, (norm_w or 10) * 10)
+            if policy.routing.sync_weight
+            else None
+        )
+        return ArbiterDecision(
+            state="fast_drain",
+            label="⚡ 速刷 · 标记异常" if warnings else VERDICT_LABELS["fast_drain"],
+            reason=(
+                f"速刷模式（仅标记不拦截：{' / '.join(warnings)}）"
+                if warnings
+                else "速刷模式：最高优先级全量承接顶尖模型流量"
+            ),
+            target_priority=fd_prio,
+            target_weight=fd_weight,
+            controllable=True,
+            window_529_hits=window_hits,
+            in_cooldown=False,
+            quota_throttled=False,
+            managed_excluded_models=[],
         )
 
     if locked:
@@ -1094,6 +1137,7 @@ class ProtectionEngine:
 
         counts: dict[str, int] = {
             "healthy": 0,
+            "fast_drain": 0,
             "overload_529": 0,
             "quota_brake": 0,
             "cooldown": 0,
@@ -1218,6 +1262,7 @@ class ProtectionEngine:
                 "hits_529_24h": hits_24h,
                 "last_529_at": rec.last_529_at if rec else None,
                 "routing_locked": name in locked_set,
+                "fast_drain": bool(rec.fast_drain) if rec else False,
                 "in_cooldown": dec.in_cooldown,
                 "cooldown_until": rec.cooldown_until if (rec and dec.in_cooldown) else None,
                 "cooldown_reason": rec.cooldown_reason if (rec and dec.in_cooldown) else None,
@@ -1518,6 +1563,53 @@ class ProtectionEngine:
         await self.store.save_protection_state(st)
         return self.get_snapshot(state=st)
 
+    async def set_fast_drain(self, cpa_names: list[str], enabled: bool) -> dict[str, Any]:
+        """Enable or disable fast-drain mode (highest priority, mark-only risk control)."""
+        clean = list(dict.fromkeys(str(n).strip() for n in cpa_names if str(n).strip()))
+        if not clean:
+            return self.get_snapshot()
+        st = self.store.get_protection_state()
+        now_ts = self._now()
+        cpa = self._cpa_client_provider()
+        cred_by_name: dict[str, dict[str, Any]] = {}
+        try:
+            creds = await cpa.list_codex_credentials(include_proxy_url=False)
+            cred_by_name = {str(c.get("name")): c for c in creds if c.get("name")}
+        except Exception:
+            cred_by_name = {}
+
+        for name in clean:
+            rec = self._ensure_record(st, name)
+            rec.fast_drain = bool(enabled)
+            if enabled:
+                rec.cooldown_started_at = None
+                rec.cooldown_until = None
+                rec.cooldown_reason = None
+                rec.quota_throttled = False
+                rec.quota_throttle_reason = None
+                rec.quota_throttled_until = None
+            cred = cred_by_name.get(name)
+            if cred is not None:
+                try:
+                    await self._reconcile_routing(cpa, cred, rec, st.policy, now_ts, st)
+                except Exception as exc:
+                    st.last_error = f"fast_drain patch {name}: {exc}"
+            self._append_event(
+                st,
+                ProtectionEvent(
+                    cpa_name=name,
+                    category="routing",
+                    kind="fast_drain_on" if enabled else "fast_drain_off",
+                    message=(
+                        "已开启速刷模式（最高优先级承接顶尖模型，风控仅标记不拦截）"
+                        if enabled
+                        else "已退出速刷模式，恢复常规风控与路由仲裁"
+                    ),
+                ),
+            )
+        await self.store.save_protection_state(st)
+        return self.get_snapshot(state=st)
+
     async def set_cooldown_batch(
         self,
         cpa_names: list[str],
@@ -1672,7 +1764,11 @@ class ProtectionEngine:
                         rec.weekly_reset_at = quota.get("weekly_reset_at")
                         rec.quota_updated_at = now_iso
 
-                        if st.policy.quota_guard.enabled:
+                        if rec.fast_drain:
+                            rec.quota_throttled = False
+                            rec.quota_throttle_reason = None
+                            rec.quota_throttled_until = None
+                        elif st.policy.quota_guard.enabled:
                             should_brake, reason, until_iso = self._evaluate_quota_brake(
                                 quota, st.policy, cred, local_created_map.get(name), now_ts
                             )
@@ -1845,6 +1941,7 @@ class ProtectionEngine:
                 if (
                     cd_threshold > 0
                     and window_hits >= cd_threshold
+                    and not rec.fast_drain
                     and not is_account_in_cooldown(rec, now_ts)
                     and cpa_name not in set(pol.routing.locked_accounts)
                 ):
@@ -2207,7 +2304,7 @@ class ProtectionEngine:
                         if c_stat == "degraded":
                             rs.append("糖果三次答错")
                         reason_text = " + ".join(rs) or "健康巡检异常"
-                        if pol.cooldown.enabled and not is_account_in_cooldown(rec, reconcile_now):
+                        if pol.cooldown.enabled and not rec.fast_drain and not is_account_in_cooldown(rec, reconcile_now):
                             rec.cooldown_started_at = datetime.fromtimestamp(reconcile_now, tz=timezone.utc).isoformat()
                             rec.cooldown_until = datetime.fromtimestamp(
                                 reconcile_now + float(pol.cooldown.hours) * 3600.0, tz=timezone.utc

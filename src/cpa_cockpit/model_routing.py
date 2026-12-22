@@ -189,6 +189,8 @@ def evaluate_pool_routing(
         fh_yield = is_account_five_hour_soft_yield(rec, policy, now_ts)
         if dec.state in ("disabled", "requires_sign_in"):
             lane = "offline"
+        elif dec.state == "fast_drain":
+            lane = "flagship"
         elif dec.state == "cooldown":
             lane = "cooldown"
         elif dec.state == "quota_brake":
@@ -235,6 +237,8 @@ def evaluate_pool_routing(
 
             for name, plan in account_plans.items():
                 if not plan["controllable"]:
+                    continue
+                if plan["base_state"] == "fast_drain":
                     continue
                 if plan["lane"] in ("offline", "cooldown", "quota_brake"):
                     continue

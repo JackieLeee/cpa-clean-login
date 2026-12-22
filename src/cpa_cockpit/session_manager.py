@@ -612,6 +612,7 @@ class SessionManager:
                     "hits_529_24h": vm.get("hits_529_24h", 0),
                     "last_529_at": vm.get("last_529_at"),
                     "routing_locked": vm.get("routing_locked", False),
+                    "fast_drain": bool(vm.get("fast_drain", False)),
                     "audio_status": vm.get("audio_status"),
                     "audio_http_status": vm.get("audio_http_status"),
                     "audio_message": vm.get("audio_message"),
@@ -689,6 +690,7 @@ class SessionManager:
                     "hits_529_24h": 0,
                     "last_529_at": prec.last_529_at if prec else None,
                     "routing_locked": rec.cpa_name in set(p_state.policy.routing.locked_accounts),
+                    "fast_drain": bool(prec.fast_drain) if prec else False,
                     "audio_status": prec.audio_status if prec else None,
                     "audio_http_status": prec.audio_http_status if prec else None,
                     "audio_message": prec.audio_message if prec else None,
@@ -773,6 +775,7 @@ class SessionManager:
                     "hits_529_24h": 0,
                     "last_529_at": None,
                     "routing_locked": False,
+                    "fast_drain": False,
                     "audio_status": None,
                     "audio_http_status": None,
                     "audio_message": None,
@@ -868,6 +871,7 @@ class SessionManager:
                 "ws_missing": sum(1 for a in merged if not a["missing_in_cpa"] and a.get("cpa_websockets") is not True),
                 "in_cooldown": sum(1 for a in merged if a.get("in_cooldown")),
                 "quota_throttled": sum(1 for a in merged if a.get("quota_throttled")),
+                "fast_drain": sum(1 for a in merged if a.get("fast_drain")),
                 "working": live_work_summary["working_accounts"],
                 "auto_pruned": auto_pruned_count,
             },
@@ -1293,6 +1297,7 @@ class SessionManager:
         os_family: OsFamily | None = None,
         force_shared_proxy: bool = False,
         replace_active: bool = False,
+        fast_drain: bool = False,
     ) -> LoginSessionState:
         """Start an isolated interactive Camoucat login session with 3-leg proxy consistency."""
         async with self._login_lock:
@@ -1411,6 +1416,7 @@ class SessionManager:
                 vnc_ws_token=ws_token,
                 os_family=target_os,
                 identity_summary=summarize_identity(identity),
+                fast_drain=bool(fast_drain),
             )
             rt = ActiveLoginRuntime(
                 state=state,
@@ -1912,6 +1918,12 @@ class SessionManager:
                         # Keep proxy consistency strict if proxy_url needed patching
                         if "proxy_url" in patch_fields:
                             await cpa.patch_credential_proxy(cpa_name, rt.proxy_url)
+
+                if rt.state.fast_drain:
+                    try:
+                        await self.protection.set_fast_drain([cpa_name], True)
+                    except Exception:
+                        pass
 
                 # In-window chained SIWC: reuse the already-authenticated, Cloudflare-cleared browser
                 if cfg.auto_siwc_on_new and rt.process is not None and rt.process.returncode is None:

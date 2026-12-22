@@ -276,6 +276,7 @@ function accountMatchesFilter(a, filter) {
   if (filter === 'all') return true;
   if (filter === 'vault_only') return Boolean(a.vault_only);
   if (filter === 'working') return Boolean(a.live_work?.is_working);
+  if (filter === 'fast_drain') return Boolean(a.fast_drain);
   if (filter === 'relogin') return Boolean(a.requires_sign_in);
   if (filter === 'degraded') return isDegradedAccount(a);
   if (filter === 'health_bad') return isHealthBadAccount(a);
@@ -464,6 +465,7 @@ async function loadAccounts({ refreshProtection = true } = {}) {
   setCount('fcAll', state.accounts.length);
   setCount('fcVaultOnly', stats.pending_vault ?? state.accounts.filter((a) => a.vault_only).length);
   setCount('fcWorking', stats.working ?? state.accounts.filter((a) => a.live_work?.is_working).length);
+  setCount('fcFastDrain', stats.fast_drain ?? state.accounts.filter((a) => a.fast_drain).length);
   setCount('fcRelogin', stats.requires_sign_in ?? state.accounts.filter((a) => a.requires_sign_in).length);
   setCount('fcDegraded', degradedCount);
   setCount('fcHealthBad', healthBadCount);
@@ -857,6 +859,7 @@ async function viewCandyRecord(kind, cpaName, recordId) {
 
 const ACCOUNT_GROUP_DEFS = [
   { id: 'working', title: '正在工作 / 近期活跃', sub: '正在承接会话或近 10 分钟有请求' },
+  { id: 'fast_drain', title: '⚡ 速刷专享（最高优 · 仅标记不风控）', sub: '优先级置顶、顶尖模型全量承接，风控仅标记不拦截' },
   { id: 'pending', title: '待首登凭据', sub: '已导入凭据库，尚未登录绑定到 CPA' },
   { id: 'action', title: '需立即处理', sub: '需续登、代理漂移、已移除或不可用' },
   { id: 'ready', title: '健康就绪', sub: '可正常接收请求与模型分流' },
@@ -867,6 +870,7 @@ const ACCOUNT_GROUP_DEFS = [
 function classifyAccountGroup(a) {
   if (a.live_work?.is_working) return 'working';
   if (a.vault_only) return 'pending';
+  if (!a.requires_sign_in && !a.disabled && a.fast_drain) return 'fast_drain';
   if (a.requires_sign_in || a.missing_in_cpa || a.proxy_drift) return 'action';
   const isQuotaExhausted = Boolean(
     a.quota_throttled
@@ -931,6 +935,7 @@ function renderAccounts() {
       const cdLabel = cdRemainH >= 1 ? `${Math.ceil(cdRemainH)}h` : `${Math.max(1, Math.round(cdRemainH * 60))}m`;
       const verdictPillMap = {
         requires_sign_in: '<span class="pill pill-danger">需续登</span>',
+        fast_drain: `<span class="pill pill-fast-drain" title="${escapeHtml(a.protection_reason || '速刷模式：仅标记不风控')}">${escapeHtml(a.protection_label || '⚡ 速刷中')}</span>`,
         cooldown: `<span class="pill pill-purple" title="静置隔离中：${escapeHtml(a.cooldown_reason || '')}（至 ${escapeHtml(a.cooldown_until ? new Date(a.cooldown_until).toLocaleString() : '-')}）">静置 ${cdLabel}</span>`,
         quota_brake: `<span class="pill pill-warn" title="${escapeHtml(a.quota_throttle_reason || '已触发周额度安全刹车')}">额度休眠</span>`,
         health_degraded: `<span class="pill pill-danger" title="${escapeHtml(a.protection_reason || '健康巡检异常')}">降智/异常</span>`,
@@ -1063,7 +1068,9 @@ function renderAccounts() {
       const rowClasses = [];
       if (isAbnormalAccount(a)) rowClasses.push('acct-abnormal-row');
       if (lw.is_working) rowClasses.push('acct-working-row');
+      if (a.fast_drain) rowClasses.push('acct-fast-drain-row');
       const abnormalCls = rowClasses.length ? ` class="${rowClasses.join(' ')}"` : '';
+      const fastDrainTag = a.fast_drain ? '<span class="pill pill-fast-drain pill-xs" title="速刷模式：最高优承接顶尖模型，风控仅标记不拦截">⚡ 速刷</span>' : '';
       const isSelected = state.selectedAccounts.has(a.cpa_name);
       return `
         <tr${abnormalCls}>
@@ -1073,7 +1080,7 @@ function renderAccounts() {
           <td>
             <div class="cell-main">
               <span class="cell-email" data-act="drawer" data-name="${escapeHtml(a.cpa_name)}" title="点击查看详情：${escapeHtml(displayName)}">${escapeHtml(displayName)}</span>
-              ${workingPill}${lanePill}${wsPill}${vaultPill}${siwcPill}
+              ${fastDrainTag}${workingPill}${lanePill}${wsPill}${vaultPill}${siwcPill}
             </div>
             <div class="cell-sub" title="${escapeHtml(subText)}">${escapeHtml(subText)}</div>
           </td>
@@ -1167,6 +1174,7 @@ function openRowMenu(anchorBtn, cpaName) {
   menu.innerHTML = `
     <button type="button" class="action-menu-item" data-mact="bind">${acct.proxy_drift ? '同步 / 改绑代理' : '绑定代理'}</button>
     <button type="button" class="action-menu-item" data-mact="routing">调权 / 锁定</button>
+    <button type="button" class="action-menu-item" data-mact="${acct.fast_drain ? 'fast_drain_off' : 'fast_drain_on'}">${acct.fast_drain ? '退出速刷模式' : '⚡ 开启速刷模式（仅标记不风控）'}</button>
     <button type="button" class="action-menu-item" data-mact="edit_vault">编辑凭据 (密码/2FA)</button>
     <button type="button" class="action-menu-item" data-mact="clear_affinity">清粘性会话</button>
     ${acct.cpa_websockets !== true && !acct.missing_in_cpa ? `<button type="button" class="action-menu-item" data-mact="enable_ws">开启 WebSockets</button>` : ''}
@@ -1406,6 +1414,7 @@ function renderAccountDrawer() {
             </button>
             <button type="button" class="btn btn-secondary btn-sm" id="drClearAffinityBtn">清粘性会话</button>
             <button type="button" class="btn btn-secondary btn-sm" id="drCooldownBtn">${acct.in_cooldown ? '解除静置隔离' : '静置 48h 隔离'}</button>
+            <button type="button" class="btn ${acct.fast_drain ? 'btn-primary' : 'btn-secondary'} btn-sm" id="drFastDrainBtn">${acct.fast_drain ? '退出速刷模式' : '⚡ 开启速刷模式'}</button>
             <button type="button" class="btn btn-ghost btn-sm" id="drReset529Btn">重置 529</button>
           `}
         </div>
@@ -1440,6 +1449,7 @@ function renderAccountDrawer() {
     body.querySelector('#drAudioProbeBtn')?.addEventListener('click', () => handleAccountAction('audio_probe', acct.cpa_name, acct.account_key));
     body.querySelector('#drClearAffinityBtn')?.addEventListener('click', () => handleAccountAction('clear_affinity', acct.cpa_name, acct.account_key));
     body.querySelector('#drCooldownBtn')?.addEventListener('click', () => handleAccountAction(acct.in_cooldown ? 'cooldown_release' : 'cooldown_48h', acct.cpa_name, acct.account_key));
+    body.querySelector('#drFastDrainBtn')?.addEventListener('click', () => handleAccountAction(acct.fast_drain ? 'fast_drain_off' : 'fast_drain_on', acct.cpa_name, acct.account_key));
     body.querySelector('#drReset529Btn')?.addEventListener('click', async () => {
       try {
         const snap = await api('/api/protection/reset-529', { method: 'POST', body: { cpa_name: acct.cpa_name } });
@@ -1700,6 +1710,20 @@ async function handleAccountAction(act, cpaName, accountKey) {
       const res = await api('/api/accounts/enable-websockets', { method: 'POST', body: { cpa_names: [cpaName] } });
       showToast(res.updated ? `已为 ${cpaName} 开启 WebSockets` : `${cpaName} 已开启 WebSockets`);
       await loadAccounts();
+    } catch (err) {
+      showToast(err.message, true);
+    }
+  } else if (act === 'fast_drain_on' || act === 'fast_drain_off') {
+    const enabled = act === 'fast_drain_on';
+    try {
+      const res = await api(`/api/accounts/${encodeURIComponent(cpaName)}/fast-drain`, {
+        method: 'POST',
+        body: { enabled },
+      });
+      state.protection = res.protection;
+      protectionCtrl?.updateFromExternalSnapshot(res.protection);
+      showToast(enabled ? `已开启 ${cpaName} 速刷模式（最高优 · 仅标记不风控）` : `已退出 ${cpaName} 速刷模式`);
+      await loadAccounts({ refreshProtection: false });
     } catch (err) {
       showToast(err.message, true);
     }
@@ -2050,6 +2074,10 @@ function openBindOrLoginModal(mode, acct = null) {
         <span class="muted" style="font-size:11px;margin-top:3px;display:block;">Linux 宿主机遇到 Cloudflare 循环时，建议切换为 Linux 原生指纹（字体与渲染一致性最高）。</span>
       </label>
       <label style="display:flex;align-items:center;gap:8px;">
+        <input id="loginFastDrainCb" type="checkbox" style="width:auto;">
+        <span>⚡ 启用速刷模式（登录完成后置顶 P:500 W:100 · 顶尖模型优先 · 风控仅标记不拦截）</span>
+      </label>
+      <label style="display:flex;align-items:center;gap:8px;">
         <input id="loginForceShared" type="checkbox" style="width:auto;">
         <span>忽略端口占用警告（强制共用出口）</span>
       </label>
@@ -2078,6 +2106,7 @@ function openBindOrLoginModal(mode, acct = null) {
         }
         const osFamily = root.querySelector('#loginOsSelect').value;
         const forceShared = root.querySelector('#loginForceShared').checked;
+        const fastDrain = Boolean(root.querySelector('#loginFastDrainCb')?.checked);
         closeModal();
         await startLoginFlow({
           mode,
@@ -2085,6 +2114,7 @@ function openBindOrLoginModal(mode, acct = null) {
           proxy_id: proxyId,
           os_family: osFamily,
           force_shared_proxy: forceShared,
+          fast_drain: fastDrain,
         });
       });
     }
@@ -4032,7 +4062,16 @@ function bindEvents() {
       const bact = btn.dataset.bact;
       btn.disabled = true;
       try {
-        if (bact === 'cooldown_48h' || bact === 'cooldown_release') {
+        if (bact === 'fast_drain_on' || bact === 'fast_drain_off') {
+          const enabled = bact === 'fast_drain_on';
+          const res = await api('/api/accounts/fast-drain-batch', {
+            method: 'POST',
+            body: { cpa_names: names, enabled },
+          });
+          state.protection = res.protection;
+          protectionCtrl?.updateFromExternalSnapshot(res.protection);
+          showToast(enabled ? `已为 ${names.length} 个账号开启速刷模式` : `已将 ${names.length} 个账号退出速刷模式`);
+        } else if (bact === 'cooldown_48h' || bact === 'cooldown_release') {
           const snap = await api('/api/protection/cooldown', {
             method: 'POST',
             body: { cpa_names: names, hours: bact === 'cooldown_48h' ? 48 : 0, reason: '批量手动操作', restore_routing: true },

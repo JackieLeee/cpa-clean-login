@@ -309,6 +309,89 @@ def test_offline_flowchart_playground_exists() -> None:
     assert "gpt-6.2" in content
 
 
+def test_fast_drain_mode_priority_and_mark_only(tmp_store: StateStore) -> None:
+    import asyncio
+    from cpa_cockpit.cpa_client import CPAClient
+    from cpa_cockpit.protection_engine import compute_account_verdict
+    from cpa_cockpit.session_manager import SessionManager
+
+    now_ts = 1_800_000_000.0
+    policy = ProtectionPolicy(
+        model_routing=build_model_routing_template("flagship_30_exclusive"),
+    )
+    fd_cred = _make_cred("team-burn.json", auth_index="fd1", plan_type="team")
+    norm_creds = [_make_cred(f"n{i}.json", auth_index=f"n{i}") for i in range(4)]
+    records = {
+        "team-burn.json": ProtectionAccountRecord(
+            cpa_name="team-burn.json",
+            fast_drain=True,
+            audio_status="unavailable",
+            candy_status="degraded",
+            hit_timestamps=[now_ts - 60, now_ts - 30],
+            five_hour_used_pct=92.0,
+            weekly_used_pct=95.0,
+        ),
+        **{
+            f"n{i}.json": ProtectionAccountRecord(cpa_name=f"n{i}.json", audio_status="ok")
+            for i in range(4)
+        },
+    }
+
+    dec = compute_account_verdict(fd_cred, records["team-burn.json"], policy, now_ts)
+    assert dec.state == "fast_drain"
+    assert dec.target_priority is not None and dec.target_priority >= 500
+    assert dec.target_weight is not None and dec.target_weight >= 100
+    assert dec.managed_excluded_models == []
+    assert "529×2" in dec.reason
+    assert "音频拒收" in dec.reason
+    assert "糖果降智" in dec.reason
+    assert "仅标记不拦截" in dec.reason
+
+    plan = evaluate_pool_routing([fd_cred, *norm_creds], records, policy, now_ts)
+    fd_plan = plan["accounts"]["team-burn.json"]
+    assert fd_plan["lane"] == "flagship"
+    assert fd_plan["managed_excluded_models"] == []
+    assert fd_plan["target_priority"] >= 500
+    # Fast-drain does not steal normal accounts' Top 30% flagship slots (min_accounts=2)
+    normal_flagship = [n for n in plan["lane_accounts"]["flagship"] if n != "team-burn.json"]
+    assert len(normal_flagship) == 2
+
+    # API toggle test
+    patched: list[tuple[str, dict[str, Any]]] = []
+    cfg = tmp_store.get_config()
+    cfg.cpa_base_url = "http://cpa.test"
+    cfg.cpa_management_key = "k"
+    asyncio.run(tmp_store.save_config(cfg))
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        if req.url.path == "/v8/management/credentials":
+            return httpx.Response(200, json={"files": [_make_cred("team-burn.json", auth_index="fd1")]})
+        if req.url.path == "/v8/management/credentials/fields":
+            import json as _json
+            body = _json.loads(req.content.decode("utf-8"))
+            patched.append((str(body.get("name")), body))
+            return httpx.Response(200, json={"ok": True})
+        return httpx.Response(200, json={})
+
+    manager = SessionManager(
+        tmp_store,
+        cpa_client_factory=lambda base, key: CPAClient(base, key, transport=httpx.MockTransport(handler)),
+        enable_prewarm=False,
+        auto_probe_enabled=False,
+    )
+    from test_app_and_vnc import _headers
+    app = create_app(store=tmp_store, session_manager=manager)
+    hdrs = _headers()
+    with TestClient(app) as client:
+        r_on = client.post("/api/accounts/team-burn.json/fast-drain", headers=hdrs, json={"enabled": True})
+        assert r_on.status_code == 200
+        assert patched[-1][1]["priority"] == 500
+        assert patched[-1][1]["weight"] == 100
+        r_off = client.post("/api/accounts/team-burn.json/fast-drain", headers=hdrs, json={"enabled": False})
+        assert r_off.status_code == 200
+        assert tmp_store.get_protection_state().accounts["team-burn.json"].fast_drain is False
+
+
 def test_cpa_quota_overlay_overrides_stale_five_hour_cache(tmp_store: StateStore) -> None:
     import asyncio
     from cpa_cockpit.cpa_client import CPAClient, _normalize_credential_item
