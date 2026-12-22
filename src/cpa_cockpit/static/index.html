@@ -41,6 +41,7 @@
         <button class="tab-btn active" data-tab="accounts">账号总览</button>
         <button class="tab-btn" data-tab="protection">风控中枢</button>
         <button class="tab-btn" data-tab="eval">降智评测</button>
+        <button class="tab-btn" data-tab="dot">ChatGPT Dot <span id="navDotBadge" class="pill pill-muted pill-xs hidden">已启</span></button>
         <button class="tab-btn" data-tab="proxies">Clash 代理池</button>
         <button class="tab-btn" data-tab="workspace">
           登录工作台 <span id="activeSessionDot" class="pill pill-warn hidden">进行中</span>
@@ -672,6 +673,142 @@
         </div>
       </section>
 
+      <!-- Tab: ChatGPT Dot Dedicated Console -->
+      <section id="tab-dot" class="tab-panel">
+        <div class="panel-header" style="margin-bottom:14px;">
+          <div>
+            <h2>ChatGPT Dot 独立控制台</h2>
+            <p class="muted">管理已手动授权的 Dot 多账号池、执行糖果题 / 画鹈鹕降智检测、查看实时请求日志与上游额度并挂载到 CPA。</p>
+          </div>
+          <div class="btn-row" style="align-items:center;flex-wrap:wrap;">
+            <span id="dotStatusBadge" class="pill pill-muted pill-xs">已关闭</span>
+            <label class="toggle-wrap" for="dotEnabledToggle" title="全局开关（默认关闭）">
+              <input id="dotEnabledToggle" type="checkbox" class="toggle-input">
+              <span class="toggle-track"><span class="toggle-thumb"></span></span>
+            </label>
+            <button type="button" class="btn btn-secondary btn-sm" id="dotRefreshStatusBtn">刷新状态与日志</button>
+            <button type="button" class="btn btn-secondary btn-sm" id="dotRefreshModelsBtn">刷新模型</button>
+            <button type="button" class="btn btn-primary btn-sm" id="dotApplyCpaBtn">挂载到 CPA</button>
+            <button type="button" class="btn btn-ghost btn-sm" id="dotRemoveCpaBtn" style="color:var(--danger);">从 CPA 移除</button>
+          </div>
+        </div>
+
+        <div class="stats-grid stats-grid-5" style="margin-bottom:14px;">
+          <div class="health-kpi stat-kpi-purple">
+            <span class="kpi-dot dot-purple" id="dotKpiStateDot"></span>
+            <div><span class="stat-label">桥接运行态</span><strong id="dotKpiState">未检测</strong></div>
+          </div>
+          <div class="health-kpi stat-kpi-info">
+            <span class="kpi-dot dot-info"></span>
+            <div><span class="stat-label">已授权账号</span><strong id="dotKpiAuthorized">0</strong></div>
+          </div>
+          <div class="health-kpi stat-kpi-ok">
+            <span class="kpi-dot dot-ok"></span>
+            <div><span class="stat-label">当前活跃 / 上游额度</span><strong id="dotKpiActive" style="font-size:13px;">未绑定</strong></div>
+          </div>
+          <div class="health-kpi stat-kpi-info">
+            <span class="kpi-dot dot-info"></span>
+            <div><span class="stat-label">可用 Dot 模型</span><strong id="dotKpiModels">0</strong></div>
+          </div>
+          <div class="health-kpi stat-kpi-warn">
+            <span class="kpi-dot dot-warn"></span>
+            <div><span class="stat-label">Dot 降智概况</span><strong id="dotKpiEval" style="font-size:13px;">待测</strong></div>
+          </div>
+        </div>
+
+        <div class="settings-card" style="margin-bottom:14px;">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;margin-bottom:10px;">
+            <div>
+              <h3 style="margin:0;">多账号 Dot 授权池 &amp; 降智检测</h3>
+              <p class="muted" style="font-size:12px;margin:4px 0 0;">仅手动开启「Dot 授权」的账号会被同步到 Dot 桥接或参与批量检测。批量检测会自动切换凭据并在结束后恢复原活跃账号。</p>
+            </div>
+            <div class="inline-pair" style="gap:6px;flex-wrap:wrap;align-items:center;">
+              <select id="dotEvalModelSelect" style="min-width:155px;">
+                <option value="gpt-6.3-astra">gpt-6.3-astra</option>
+              </select>
+              <select id="dotEvalEffortSelect" style="min-width:84px;">
+                <option value="low">low</option>
+                <option value="medium">medium</option>
+                <option value="high">high</option>
+              </select>
+              <button type="button" class="btn btn-primary btn-sm" id="dotBatchCandyBtn">批量糖果测降智</button>
+              <button type="button" class="btn btn-secondary btn-sm" id="dotBatchPingBtn">批量测连通</button>
+              <button type="button" class="btn btn-secondary btn-sm" id="dotBatchEnableBtn">批量授权 Dot</button>
+              <button type="button" class="btn btn-ghost btn-sm" id="dotBatchDisableBtn">批量取消授权</button>
+            </div>
+          </div>
+
+          <div class="toolbar-row" style="margin-bottom:10px;justify-content:space-between;gap:8px;flex-wrap:wrap;">
+            <div class="filter-pills" id="dotFilterPills">
+              <button type="button" class="filter-pill active" data-dfilter="authorized">已授权 Dot <span class="pill-count" id="dotCountAuth">0</span></button>
+              <button type="button" class="filter-pill" data-dfilter="all">全部账号 <span class="pill-count" id="dotCountAll">0</span></button>
+              <button type="button" class="filter-pill" data-dfilter="degraded">降智/异常 <span class="pill-count" id="dotCountDegraded">0</span></button>
+              <button type="button" class="filter-pill" data-dfilter="untested">待测 <span class="pill-count" id="dotCountUntested">0</span></button>
+            </div>
+            <input id="dotSearchInput" type="search" placeholder="搜索邮箱 / 文件名 / 代理标签..." style="min-width:220px;">
+          </div>
+
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th style="width:36px;text-align:center;"><input type="checkbox" id="dotSelectAllCb" style="width:auto;"></th>
+                  <th style="min-width:230px;">账号 / 套餐 / 活跃</th>
+                  <th style="min-width:170px;">状态 / 额度 / 代理</th>
+                  <th style="width:96px;text-align:center;">Dot 授权</th>
+                  <th style="min-width:220px;">Dot 降智检测（糖果 / 鹈鹕 / 连通）</th>
+                  <th style="min-width:210px;text-align:right;">单号操作</th>
+                </tr>
+              </thead>
+              <tbody id="dotAccountsTableBody"></tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="settings-card" style="margin-bottom:14px;">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:8px;">
+            <div>
+              <h3 style="margin:0;">实时连通性实测 &amp; 近期 Dot 请求日志</h3>
+              <span class="muted" style="font-size:12px;">展示当前活跃 Dot 网关最近 10 条请求（请求 → 实际生效模型、思考档位、耗时、Tokens 与来源）。</span>
+            </div>
+            <div class="inline-pair" style="gap:6px;flex-wrap:wrap;align-items:center;">
+              <select id="dotTestModelSelect" style="min-width:160px;">
+                <option value="gpt-6.3-astra">gpt-6.3-astra</option>
+              </select>
+              <select id="dotTestEffortSelect" style="min-width:86px;">
+                <option value="low">low</option>
+                <option value="medium">medium</option>
+                <option value="high">high</option>
+              </select>
+              <button type="button" class="btn btn-primary btn-sm" id="dotTestBtn">测试 Dot 连通性</button>
+            </div>
+          </div>
+          <div id="dotTestResult" class="dot-test-result hidden"></div>
+          <div id="dotUsageLogWrap" style="margin-top:8px;"></div>
+        </div>
+
+        <div class="settings-card">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;margin-bottom:8px;">
+            <h3 style="margin:0;">桥接连接与 CPA 挂载配置</h3>
+            <button type="button" class="btn btn-primary btn-sm" id="saveDotConfigBtn">保存 Dot 配置</button>
+          </div>
+          <div class="form-grid-2">
+            <label><span>桥接服务地址</span><input id="dotBridgeUrl" type="url" placeholder="http://127.0.0.1:14326"></label>
+            <label><span>CPA 模型前缀</span><input id="dotModelPrefix" type="text" placeholder="dot/"></label>
+          </div>
+          <div class="btn-row" style="margin-top:10px;justify-content:space-between;flex-wrap:wrap;gap:8px;">
+            <label class="inline-check" style="margin:0;">
+              <input id="dotAutoFailover" type="checkbox" checked>
+              <span>仅在已授权 Dot 的账号池内自动切换</span>
+            </label>
+            <select id="dotActiveAccountSelect" style="min-width:240px;">
+              <option value="">（自动选择已授权最佳账号）</option>
+            </select>
+          </div>
+          <div id="dotLiveInfo" class="muted" style="font-size:12px;margin-top:10px;"></div>
+        </div>
+      </section>
+
       <!-- Tab 2: Clash Proxies -->
       <section id="tab-proxies" class="tab-panel">
         <div class="panel-header" style="margin-bottom:14px;">
@@ -1062,59 +1199,15 @@
           <div id="cfgSiwcIdHint" class="muted" style="font-size:11.5px;margin-top:8px;"></div>
         </div>
 
-        <div class="settings-card" id="dotBridgeCard" style="margin-top:16px;">
-          <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;">
-            <div class="btn-row" style="gap:10px;align-items:center;">
-              <h3 style="margin:0;">ChatGPT Dot 桥接（默认关闭 · 需单号手动授权）</h3>
-              <span id="dotStatusBadge" class="pill pill-muted pill-xs">已关闭</span>
+        <div class="settings-card" id="dotSettingsShortcutCard" style="margin-top:16px;">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;">
+            <div>
+              <h3 style="margin:0;">ChatGPT Dot 独立控制台</h3>
+              <p class="muted" style="font-size:12px;margin:4px 0 0;">
+                Dot 的多账号授权池管理、降智检测（糖果题 / 画鹈鹕 / 连通性）、近期请求日志与 CPA 挂载配置已迁移至独立页面。
+              </p>
             </div>
-            <label class="toggle-wrap" for="dotEnabledToggle" title="全局开关（默认关闭）">
-              <input id="dotEnabledToggle" type="checkbox" class="toggle-input">
-              <span class="toggle-track"><span class="toggle-thumb"></span></span>
-            </label>
-          </div>
-          <p class="muted" style="font-size:12px;margin:6px 0 12px;">
-            复用 <code>DaBinBinah/chatgpt-dot-bridge</code>（本地 <code>127.0.0.1:14326</code>）接入 ChatGPT Dot 模型（如 <code>gpt-6.3-astra</code> ultra/persistent、<code>gpt-image-2-codex</code>）。全局与单号均<strong>默认关闭</strong>，只有你在账号列表中手动开启「ChatGPT Dot 授权」的账号才会同步至 Dot 桥接。
-          </p>
-          <div class="form-grid-2">
-            <label><span>桥接服务地址</span><input id="dotBridgeUrl" type="url" placeholder="http://127.0.0.1:14326"></label>
-            <label><span>CPA 模型前缀</span><input id="dotModelPrefix" type="text" placeholder="dot/"></label>
-          </div>
-          <div class="btn-row" style="margin-top:10px;justify-content:space-between;flex-wrap:wrap;gap:8px;">
-            <label class="inline-check" style="margin:0;">
-              <input id="dotAutoFailover" type="checkbox" checked>
-              <span>仅在已授权 Dot 的账号池内自动切换</span>
-            </label>
-            <button type="button" class="btn btn-primary btn-sm" id="saveDotConfigBtn">保存 Dot 配置</button>
-          </div>
-          <div class="inline-pair" style="margin-top:12px;flex-wrap:wrap;gap:8px;align-items:center;">
-            <select id="dotActiveAccountSelect" style="flex:1;min-width:220px;">
-              <option value="">（自动选择已授权最佳账号）</option>
-            </select>
-            <button type="button" class="btn btn-secondary btn-sm" id="dotSyncNowBtn">同步凭据到 Dot</button>
-            <button type="button" class="btn btn-secondary btn-sm" id="dotRefreshModelsBtn">刷新 Dot 模型</button>
-            <button type="button" class="btn btn-secondary btn-sm" id="dotApplyCpaBtn">挂载到 CPA config.yaml</button>
-            <button type="button" class="btn btn-ghost btn-sm" id="dotRemoveCpaBtn" style="color:var(--danger);">从 CPA 移除</button>
-          </div>
-          <div id="dotLiveInfo" class="muted" style="font-size:12px;margin-top:10px;"></div>
-          <div style="margin-top:12px;padding-top:12px;border-top:1px solid var(--border-subtle,rgba(148,163,184,0.16));">
-            <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:8px;">
-              <strong style="font-size:12.5px;">实时验证 &amp; 近期 Dot 请求记录</strong>
-              <div class="inline-pair" style="gap:6px;flex-wrap:wrap;align-items:center;">
-                <select id="dotTestModelSelect" style="min-width:165px;">
-                  <option value="gpt-6.3-astra">gpt-6.3-astra</option>
-                </select>
-                <select id="dotTestEffortSelect" style="min-width:86px;">
-                  <option value="low">low</option>
-                  <option value="medium">medium</option>
-                  <option value="high">high</option>
-                </select>
-                <button type="button" class="btn btn-primary btn-sm" id="dotTestBtn">测试 Dot 连通性</button>
-                <button type="button" class="btn btn-secondary btn-sm" id="dotRefreshStatusBtn">刷新诊断与日志</button>
-              </div>
-            </div>
-            <div id="dotTestResult" class="dot-test-result hidden"></div>
-            <div id="dotUsageLogWrap" style="margin-top:8px;"></div>
+            <button type="button" class="btn btn-primary btn-sm" id="gotoDotTabBtn">前往 ChatGPT Dot 控制台 →</button>
           </div>
         </div>
       </section>

@@ -1,4 +1,5 @@
 import { createProtectionController } from './protection.js';
+import { createDotController } from './dot.js';
 
 let rfbClassPromise = null;
 function loadRFB() {
@@ -196,6 +197,8 @@ function switchTab(tabName) {
     protectionCtrl.load({ includeAudit: true }).catch(() => {});
   } else if (tabName === 'eval') {
     loadCandyEval().catch(() => {});
+  } else if (tabName === 'dot') {
+    dotCtrl?.load().catch(() => {});
   }
 }
 
@@ -341,8 +344,9 @@ function getFilteredSortedAccounts() {
   return list;
 }
 
-// ---- Unified Protection Controller ----
+// ---- Unified Protection & Dot Controllers ----
 let protectionCtrl = null;
+let dotCtrl = null;
 
 function initProtectionController() {
   protectionCtrl = createProtectionController({
@@ -359,6 +363,15 @@ function initProtectionController() {
       routingFlow: state.routingFlow,
       liveWorkSummary: state.liveWorkSummary,
     }),
+  });
+  dotCtrl = createDotController({
+    $,
+    api,
+    showToast,
+    escapeHtml,
+    openModal,
+    closeModal,
+    onAccountsChanged: () => loadAccounts({ refreshProtection: true }),
   });
 }
 
@@ -411,6 +424,8 @@ async function triggerActiveTabRefresh() {
       await loadProxies();
     } else if (activePanel.id === 'tab-eval') {
       await loadCandyEval();
+    } else if (activePanel.id === 'tab-dot') {
+      await dotCtrl?.load();
     }
   } catch {}
 }
@@ -3682,11 +3697,10 @@ async function pollJobUntilDone(jobId) {
 
 // ---- Environment & Settings ----
 async function loadHealthAndSettings() {
-  const [health, settings, siwcIdInfo, dotInfo] = await Promise.all([
+  const [health, settings, siwcIdInfo] = await Promise.all([
     api('/api/health'),
     api('/api/settings'),
     api('/api/settings/cpa-siwc-identifier').catch(() => null),
-    api('/api/dot-bridge/status').catch(() => null),
   ]);
   state.settings = settings;
 
@@ -3734,153 +3748,6 @@ async function loadHealthAndSettings() {
   if ($('cfgPrewarmWorker')) $('cfgPrewarmWorker').checked = settings.prewarm_browser_worker !== false;
   if ($('cfgAutoPrune')) $('cfgAutoPrune').checked = Boolean(settings.auto_prune_missing_accounts);
   renderSiwcIdentifierCard(siwcIdInfo);
-  renderDotBridgeCard(dotInfo);
-}
-
-function formatDotRateLimits(rl) {
-  if (!rl || typeof rl !== 'object') return '';
-  const fmtWin = (label, w) => {
-    if (!w || typeof w !== 'object') return '';
-    const used = w.usedPercent ?? w.used_percent ?? w.usedPct ?? w.used_pct;
-    const rem = w.remainingPercent ?? w.remaining_percent ?? w.remainingPct ?? w.remaining_pct;
-    if (used !== undefined && used !== null && Number.isFinite(Number(used))) {
-      return `${label} 已用 ${Math.round(Number(used))}%`;
-    }
-    if (rem !== undefined && rem !== null && Number.isFinite(Number(rem))) {
-      return `${label} 剩 ${Math.round(Number(rem))}%`;
-    }
-    return '';
-  };
-  const parts = [];
-  const p = fmtWin('5h', rl.primary || rl.five_hour || rl.fiveHour);
-  const s = fmtWin('7d', rl.secondary || rl.weekly || rl.sevenDay);
-  if (p) parts.push(p);
-  if (s) parts.push(s);
-  if (!parts.length && (rl.usedPercent !== undefined || rl.used_percent !== undefined)) {
-    const pOnly = fmtWin('额度', rl);
-    if (pOnly) parts.push(pOnly);
-  }
-  return parts.join(' · ');
-}
-
-function formatDotTime(iso) {
-  if (!iso) return '-';
-  const d = new Date(iso);
-  if (Number.isNaN(d.getTime())) return String(iso).slice(11, 19) || String(iso);
-  return d.toLocaleTimeString('zh-CN', { hour12: false });
-}
-
-function renderDotBridgeCard(info) {
-  const badge = $('dotStatusBadge');
-  const toggle = $('dotEnabledToggle');
-  const urlInp = $('dotBridgeUrl');
-  const prefixInp = $('dotModelPrefix');
-  const failCb = $('dotAutoFailover');
-  const sel = $('dotActiveAccountSelect');
-  const liveEl = $('dotLiveInfo');
-  const testModelSel = $('dotTestModelSelect');
-  const usageWrap = $('dotUsageLogWrap');
-  if (!badge || !toggle) return;
-  if (!info) {
-    badge.textContent = '不可用';
-    badge.className = 'pill pill-muted pill-xs';
-    return;
-  }
-  const cfg = info.config || {};
-  const live = info.live || {};
-  const authorized = info.enabled_accounts || [];
-  toggle.checked = Boolean(cfg.enabled);
-  if (urlInp) urlInp.value = cfg.bridge_url || 'http://127.0.0.1:14326';
-  if (prefixInp) prefixInp.value = cfg.model_prefix ?? 'dot/';
-  if (failCb) failCb.checked = cfg.auto_failover !== false;
-
-  if (!cfg.enabled) {
-    badge.textContent = '已关闭（默认）';
-    badge.className = 'pill pill-muted pill-xs';
-  } else if (!live.reachable) {
-    badge.textContent = '桥接未启动';
-    badge.className = 'pill pill-danger pill-xs';
-  } else if (live.connected) {
-    badge.textContent = '已连接运行中';
-    badge.className = 'pill pill-ok pill-xs';
-  } else {
-    badge.textContent = '待同步授权账号';
-    badge.className = 'pill pill-warn pill-xs';
-  }
-
-  if (sel) {
-    const curVal = cfg.active_cpa_name || '';
-    const opts = ['<option value="">（自动选择已授权最佳账号）</option>']
-      .concat(authorized.map((n) => `<option value="${escapeHtml(n)}" ${n === curVal ? 'selected' : ''}>${escapeHtml(n)}</option>`));
-    sel.innerHTML = opts.join('');
-  }
-
-  const models = live.models || [];
-  if (testModelSel) {
-    const prevModel = testModelSel.value || '';
-    const modelList = models.length ? models : ['gpt-6.3-astra'];
-    const keepModel = modelList.includes(prevModel) ? prevModel : modelList[0];
-    testModelSel.innerHTML = modelList
-      .map((m) => `<option value="${escapeHtml(m)}" ${m === keepModel ? 'selected' : ''}>${escapeHtml(m)}</option>`)
-      .join('');
-  }
-
-  if (liveEl) {
-    const up = live.upstream || {};
-    const rlText = formatDotRateLimits(live.rate_limits);
-    const parts = [];
-    parts.push(`已授权账号：<strong>${authorized.length}</strong> 个${cfg.active_cpa_name ? ` · 当前绑定：<code>${escapeHtml(cfg.active_cpa_name)}</code>` : ''}`);
-    if (live.reachable) {
-      parts.push(`上游：${up.connected ? `已连接（${escapeHtml(up.email || up.plan || 'ok')}）` : '未登录'}${live.api_key_masked ? ` · 密钥 <code>${escapeHtml(live.api_key_masked)}</code>` : ''}${rlText ? ` · 上游额度：<strong>${escapeHtml(rlText)}</strong>` : ''}`);
-      if (models.length) {
-        parts.push(`可用模型：${models.map((m) => `<span class="pill pill-dot pill-xs" style="margin-right:4px;">${escapeHtml(m)}</span>`).join('')}`);
-      }
-    } else if (live.error) {
-      parts.push(`提示：${escapeHtml(live.error)}（可在 Ubuntu 运行 <code>./scripts/install-dot-bridge.sh</code> 启动）`);
-    }
-    liveEl.innerHTML = parts.join('<br>');
-  }
-
-  if (usageWrap) {
-    const history = Array.isArray(live.usage_history) ? live.usage_history : [];
-    if (!history.length) {
-      usageWrap.innerHTML = '<div class="muted" style="font-size:11.5px;">暂无近期 Dot 请求记录（点击上方「测试 Dot 连通性」或通过 CPA 调用 <code>dot/&lt;模型&gt;</code> 后即可在此实时看到模型、耗时与 Token 用量）</div>';
-    } else {
-      const rowsHtml = history.map((item) => {
-        const reqM = item.requested_model || '';
-        const effM = item.effective_model || reqM || '-';
-        const modelText = (reqM && effM && reqM !== effM) ? `${reqM} → ${effM}` : effM;
-        const dur = item.duration_ms != null && Number.isFinite(Number(item.duration_ms))
-          ? `${(Number(item.duration_ms) / 1000).toFixed(2)}s`
-          : '-';
-        const inTok = Number(item.input_tokens || 0);
-        const cacheTok = Number(item.cached_input_tokens || 0);
-        const outTok = Number(item.output_tokens || 0);
-        const reasonTok = Number(item.reasoning_output_tokens || 0);
-        const tokExtras = [];
-        if (cacheTok > 0) tokExtras.push(`缓存${cacheTok}`);
-        if (reasonTok > 0) tokExtras.push(`推理${reasonTok}`);
-        const srcTag = item.usage_source === 'estimated'
-          ? ' <span class="pill pill-warn pill-xs">估</span>'
-          : (item.usage_source === 'upstream' ? ' <span class="pill pill-ok pill-xs">实</span>' : '');
-        const tokCell = `${inTok}/${outTok}${tokExtras.length ? ` <span class="muted">(${tokExtras.join(' ')})</span>` : ''}${srcTag}`;
-        const statusStr = String(item.status || 'ok');
-        const stCls = /err|fail/i.test(statusStr) ? 'pill-danger' : (/warn|partial/i.test(statusStr) ? 'pill-warn' : 'pill-ok');
-        return `<tr>
-          <td>${escapeHtml(formatDotTime(item.at))}</td>
-          <td><code>${escapeHtml(modelText)}</code></td>
-          <td>${escapeHtml(item.effort || '-')}</td>
-          <td>${escapeHtml(dur)}</td>
-          <td>${tokCell}</td>
-          <td><span class="pill ${stCls} pill-xs">${escapeHtml(statusStr)}</span></td>
-        </tr>`;
-      }).join('');
-      usageWrap.innerHTML = `<div class="dot-usage-table-wrap"><table class="dot-usage-table">
-        <thead><tr><th>时间</th><th>请求 → 实际模型</th><th>档位</th><th>耗时</th><th>Tokens (入/出)</th><th>状态</th></tr></thead>
-        <tbody>${rowsHtml}</tbody>
-      </table></div>`;
-    }
-  }
 }
 
 function renderSiwcIdentifierCard(info) {
@@ -3932,6 +3799,7 @@ async function bootstrapApp() {
   startAutoRefreshLoop();
   protectionCtrl?.loadAudit().catch(() => {});
   loadCandyEval().catch(() => {});
+  dotCtrl?.load().catch(() => {});
   if (activeRes.session) {
     state.activeSession = activeRes.session;
     renderWorkspace();
@@ -4697,128 +4565,7 @@ function bindEvents() {
   });
 
   $('refreshHealthBtn').addEventListener('click', () => loadHealthAndSettings().then(() => showToast('环境状态已刷新')));
-  const saveDotConfig = async (overrides = {}) => {
-    try {
-      const info = await api('/api/dot-bridge/config', {
-        method: 'PUT',
-        body: {
-          enabled: $('dotEnabledToggle')?.checked,
-          bridge_url: $('dotBridgeUrl')?.value.trim() || 'http://127.0.0.1:14326',
-          model_prefix: $('dotModelPrefix')?.value.trim() ?? 'dot/',
-          auto_failover: Boolean($('dotAutoFailover')?.checked),
-          ...overrides,
-        },
-      });
-      renderDotBridgeCard(info);
-      showToast(info.config?.enabled ? '已保存并启用 ChatGPT Dot 桥接' : '已保存 ChatGPT Dot 配置（当前关闭）');
-    } catch (err) {
-      showToast(`保存 Dot 配置失败：${err.message}`, true);
-    }
-  };
-  $('dotEnabledToggle')?.addEventListener('change', () => saveDotConfig());
-  $('saveDotConfigBtn')?.addEventListener('click', () => saveDotConfig());
-  $('dotSyncNowBtn')?.addEventListener('click', async () => {
-    const selName = $('dotActiveAccountSelect')?.value || '';
-    try {
-      const info = await api('/api/dot-bridge/sync', {
-        method: 'POST',
-        body: selName ? { cpa_name: selName } : {},
-      });
-      renderDotBridgeCard(info);
-      showToast(`已同步账号 ${info.config?.active_cpa_name || ''} 到 ChatGPT Dot`);
-    } catch (err) {
-      showToast(`同步失败：${err.message}`, true);
-    }
-  });
-  $('dotRefreshModelsBtn')?.addEventListener('click', async () => {
-    try {
-      const info = await api('/api/dot-bridge/refresh-models', { method: 'POST' });
-      renderDotBridgeCard(info);
-      showToast(`已刷新 Dot 模型（${(info.live?.models || []).length} 个）`);
-    } catch (err) {
-      showToast(`刷新失败：${err.message}`, true);
-    }
-  });
-  $('dotApplyCpaBtn')?.addEventListener('click', async () => {
-    try {
-      const res = await api('/api/dot-bridge/apply-cpa', { method: 'POST', body: { remove: false } });
-      showToast(`已写入 CPA config.yaml（备份 ${res.backup_path || ''}），请重启 cliproxyapi.service`);
-    } catch (err) {
-      showToast(`挂载失败：${err.message}`, true);
-    }
-  });
-  $('dotRemoveCpaBtn')?.addEventListener('click', async () => {
-    if (!confirm('确认从 CPA config.yaml 移除 chatgpt-dot 渠道？')) return;
-    try {
-      await api('/api/dot-bridge/apply-cpa', { method: 'POST', body: { remove: true } });
-      showToast('已从 CPA config.yaml 移除 chatgpt-dot，请重启 cliproxyapi.service');
-    } catch (err) {
-      showToast(`移除失败：${err.message}`, true);
-    }
-  });
-  $('dotRefreshStatusBtn')?.addEventListener('click', async () => {
-    const btn = $('dotRefreshStatusBtn');
-    if (btn) btn.disabled = true;
-    try {
-      const info = await api('/api/dot-bridge/status');
-      renderDotBridgeCard(info);
-      showToast('已刷新 ChatGPT Dot 状态与近期请求记录');
-    } catch (err) {
-      showToast(`刷新失败：${err.message}`, true);
-    } finally {
-      if (btn) btn.disabled = false;
-    }
-  });
-  $('dotTestBtn')?.addEventListener('click', async () => {
-    const btn = $('dotTestBtn');
-    const resBox = $('dotTestResult');
-    const model = $('dotTestModelSelect')?.value || 'gpt-6.3-astra';
-    const effort = $('dotTestEffortSelect')?.value || 'low';
-    if (btn) {
-      btn.disabled = true;
-      btn.textContent = '测试中...';
-    }
-    if (resBox) {
-      resBox.className = 'dot-test-result';
-      resBox.textContent = `正在向 Dot 发送实测请求（${model} / ${effort}）...`;
-    }
-    try {
-      const payload = await api('/api/dot-bridge/test', {
-        method: 'POST',
-        body: { model, effort },
-      });
-      const r = payload.result || {};
-      if (payload.status) renderDotBridgeCard(payload.status);
-      if (resBox) {
-        if (r.ok) {
-          const stats = [];
-          stats.push(`生效模型：<code>${escapeHtml(r.effective_model || model)}</code>`);
-          if (r.ttft_ms != null) stats.push(`TTFT ${Math.round(Number(r.ttft_ms))}ms`);
-          if (r.latency_ms != null) stats.push(`总耗时 ${(Number(r.latency_ms) / 1000).toFixed(2)}s`);
-          if (r.tokens_per_sec != null) stats.push(`${r.tokens_per_sec} tok/s`);
-          if (r.service_tier && r.service_tier !== 'default') stats.push(`tier=${escapeHtml(r.service_tier)}`);
-          const reply = r.text ? `<br>返回：<code>${escapeHtml(r.text.slice(0, 120))}</code>` : '';
-          resBox.className = 'dot-test-result ok';
-          resBox.innerHTML = `<strong>✅ Dot 实测通过</strong> · ${stats.join(' · ')}${reply}`;
-        } else {
-          resBox.className = 'dot-test-result err';
-          resBox.innerHTML = `<strong>❌ Dot 实测失败</strong>：${escapeHtml(r.error || '未知错误')}`;
-        }
-      }
-      showToast(r.ok ? 'Dot 连通性实测通过' : `Dot 实测失败：${r.error || '未知错误'}`, !r.ok);
-    } catch (err) {
-      if (resBox) {
-        resBox.className = 'dot-test-result err';
-        resBox.innerHTML = `<strong>❌ Dot 实测请求异常</strong>：${escapeHtml(err.message)}`;
-      }
-      showToast(`测试失败：${err.message}`, true);
-    } finally {
-      if (btn) {
-        btn.disabled = false;
-        btn.textContent = '测试 Dot 连通性';
-      }
-    }
-  });
+  $('gotoDotTabBtn')?.addEventListener('click', () => switchTab('dot'));
   $('siwcIdPresetRow')?.querySelectorAll('button[data-siwc-preset]').forEach((btn) => {
     btn.addEventListener('click', () => {
       const inp = $('cfgSiwcIdInput');
@@ -4900,6 +4647,7 @@ function bindEvents() {
   initTheme();
   initProtectionController();
   protectionCtrl?.bindEvents();
+  dotCtrl?.bindEvents();
   bindEvents();
   if (!state.token) {
     showAuthGate();

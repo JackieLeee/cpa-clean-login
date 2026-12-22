@@ -902,6 +902,14 @@ class DotBridgeApplyCpaRequest(BaseModel):
     models: list[str] | None = None
 
 
+class DotEvalRequest(BaseModel):
+    test_type: Literal["ping", "candy", "pelican"] = "candy"
+    cpa_names: list[str] | None = None
+    model: str = "gpt-6.3-astra"
+    effort: str = "low"
+    pelican_variant: Literal["original", "all-in-one"] = "original"
+
+
 class ProtectionAccountRecord(BaseModel):
     """Unified per-account risk, quota, cooldown, 529, and health probe state."""
 
@@ -943,6 +951,19 @@ class ProtectionAccountRecord(BaseModel):
     # Routing sync tracking
     fast_drain: bool = False
     dot_enabled: bool = False
+    dot_candy_status: Literal["unknown", "correct", "wrong", "error"] = "unknown"
+    dot_candy_answer: int | None = None
+    dot_candy_model: str | None = None
+    dot_candy_latency_ms: int | None = None
+    dot_candy_checked_at: str | None = None
+    dot_candy_snippet: str | None = None
+    dot_pelican_status: Literal["unknown", "completed", "error"] = "unknown"
+    dot_pelican_model: str | None = None
+    dot_pelican_checked_at: str | None = None
+    dot_pelican_markup: str | None = None
+    dot_last_test_ok: bool | None = None
+    dot_last_test_at: str | None = None
+    dot_last_test_error: str | None = None
     managed_priority: int | None = None
     managed_weight: int | None = None
     isolated_models: list[str] = Field(default_factory=list)

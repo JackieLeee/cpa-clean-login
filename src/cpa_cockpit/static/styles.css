@@ -2701,3 +2701,22 @@ select:-webkit-autofill {
 .dot-usage-table tr:last-child td {
   border-bottom: none;
 }
+.stats-grid-5 {
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+}
+@media (max-width: 1180px) {
+  .stats-grid-5 {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+}
+@media (max-width: 720px) {
+  .stats-grid-5 {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+.dot-active-row {
+  background: rgba(139, 92, 246, 0.08);
+}
+.dot-active-row td:first-child {
+  box-shadow: inset 3px 0 0 #8b5cf6;
+}

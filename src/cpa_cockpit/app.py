@@ -38,6 +38,7 @@ from .models import (
     ClashYamlImportRequest,
     DotBridgeApplyCpaRequest,
     DotBridgeConfigUpdate,
+    DotEvalRequest,
     EmailCodeFetchRequest,
     LocalClashImportRequest,
     LoginCallbackRequest,
@@ -123,7 +124,7 @@ def create_app(
             path = request.url.path
             if path.startswith("/vendor/novnc/") or path == "/favicon.svg":
                 response.headers.setdefault("Cache-Control", "public, max-age=86400")
-            elif path in ("/", "/app.js", "/protection.js", "/flowchart.js", "/styles.css"):
+            elif path in ("/", "/app.js", "/protection.js", "/flowchart.js", "/dot.js", "/styles.css"):
                 response.headers.setdefault("Cache-Control", "no-cache")
         return response
 
@@ -482,6 +483,23 @@ def create_app(
             return await manager.test_dot_bridge(model=model, effort=effort, prompt=prompt)
         except DotBridgeError as exc:
             raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+    @app.post("/api/dot-bridge/eval", dependencies=[Depends(require_admin)])
+    async def api_dot_bridge_eval(body: DotEvalRequest) -> dict[str, Any]:
+        return await manager.run_dot_bridge_eval(body)
+
+    @app.get("/api/dot-bridge/pelican/{cpa_name}", dependencies=[Depends(require_admin)])
+    async def api_dot_bridge_pelican(cpa_name: str) -> dict[str, Any]:
+        st = state_store.get_protection_state()
+        rec = st.accounts.get(cpa_name)
+        if rec is None or not rec.dot_pelican_markup:
+            raise HTTPException(status_code=404, detail="该账号暂无 Dot 鹈鹕绘图记录")
+        return {
+            "cpa_name": cpa_name,
+            "markup": rec.dot_pelican_markup,
+            "model": rec.dot_pelican_model,
+            "checked_at": rec.dot_pelican_checked_at,
+        }
 
     @app.post("/api/dot-bridge/apply-cpa", dependencies=[Depends(require_admin)])
     async def api_dot_bridge_apply_cpa(body: DotBridgeApplyCpaRequest) -> dict[str, Any]:

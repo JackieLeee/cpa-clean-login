@@ -365,3 +365,144 @@ def test_dot_bridge_fetch_failed_hint() -> None:
         assert "HTTPS_PROXY" in msg
     else:
         raise AssertionError("Expected DotBridgeError for fetch failed response")
+
+
+def test_dot_bridge_eval_candy_pelican_batch_and_static_page(tmp_store: StateStore) -> None:
+    cfg = tmp_store.get_config()
+    cfg.cpa_base_url = "http://cpa.test"
+    cfg.cpa_management_key = "k"
+    asyncio.run(tmp_store.save_config(cfg))
+
+    current_token = {"val": ""}
+    sync_sequence: list[str] = []
+
+    def cpa_handler(req: httpx.Request) -> httpx.Response:
+        if req.url.path == "/v8/management/credentials":
+            return httpx.Response(
+                200,
+                json={
+                    "files": [
+                        {"name": "acc1.json", "email": "one@example.com", "provider": "codex"},
+                        {"name": "acc2.json", "email": "two@example.com", "provider": "codex"},
+                        {"name": "acc3.json", "email": "three@example.com", "provider": "codex"},
+                    ]
+                },
+            )
+        if req.url.path == "/v8/management/credentials/download":
+            name = req.url.params.get("name", "")
+            tok_map = {"acc1.json": "at_one", "acc2.json": "at_two", "acc3.json": "at_three"}
+            return httpx.Response(
+                200,
+                json={"access_token": tok_map.get(name, ""), "refresh_token": "rt", "account_id": f"id_{name}"},
+            )
+        return httpx.Response(404)
+
+    def dot_handler(req: httpx.Request) -> httpx.Response:
+        if req.url.path == "/":
+            return httpx.Response(200, text='<script>const UI_TOKEN = "tok_eval_123456"</script>')
+        if req.url.path == "/api/ui/state":
+            return httpx.Response(
+                200,
+                json={
+                    "state": {"models": [{"id": "gpt-6.3-astra"}], "callerApiKey": "cae_eval_123"},
+                    "upstream": {"connected": bool(current_token["val"])},
+                    "rateLimits": None,
+                },
+            )
+        if req.url.path == "/api/ui/usage":
+            return httpx.Response(200, json={"history": []})
+        if req.url.path == "/api/ui/auth/manual":
+            body = json.loads(req.content.decode("utf-8"))
+            current_token["val"] = body.get("accessToken", "")
+            sync_sequence.append(current_token["val"])
+            return httpx.Response(200, json={"ok": True})
+        if req.url.path == "/api/ui/test-stream":
+            body = json.loads(req.content.decode("utf-8"))
+            prompt = body.get("prompt", "")
+            if "鹈鹕" in prompt:
+                reply = '```svg\n<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100"><circle cx="50" cy="50" r="30"/></svg>\n```'
+            elif current_token["val"] == "at_one":
+                reply = "推理过程...\n21"
+            else:
+                reply = "推理过程...\n19"
+            ndjson = json.dumps(
+                {
+                    "type": "summary",
+                    "ok": True,
+                    "model": "gpt-6.3-astra",
+                    "effort": body.get("effort", "low"),
+                    "serviceTier": "default",
+                    "ttftMs": 120,
+                    "latencyMs": 450,
+                    "outputTokens": 12,
+                    "tokensPerSec": 30.0,
+                    "text": reply,
+                }
+            )
+            return httpx.Response(200, text=ndjson, headers={"content-type": "application/x-ndjson"})
+        return httpx.Response(404)
+
+    manager = SessionManager(
+        tmp_store,
+        cpa_client_factory=lambda base, key: CPAClient(base, key, transport=httpx.MockTransport(cpa_handler)),
+        dot_bridge_transport=httpx.MockTransport(dot_handler),
+        enable_prewarm=False,
+        auto_probe_enabled=False,
+    )
+    app = create_app(store=tmp_store, session_manager=manager)
+    hdrs = _headers()
+    with TestClient(app) as client:
+        # Standalone page and JS asset checks
+        r_index = client.get("/")
+        assert r_index.status_code == 200
+        assert 'id="tab-dot"' in r_index.text
+        r_dot_js = client.get("/dot.js")
+        assert r_dot_js.status_code == 200
+        assert "no-cache" in r_dot_js.headers.get("cache-control", "")
+
+        # Enable bridge globally and opt in acc1 & acc2 only (acc3 stays disabled)
+        client.put("/api/dot-bridge/config", headers=hdrs, json={"enabled": True})
+        client.post("/api/accounts/acc1.json/dot", headers=hdrs, json={"enabled": True, "activate_now": True})
+        client.post("/api/accounts/acc2.json/dot", headers=hdrs, json={"enabled": True, "activate_now": False})
+        assert current_token["val"] == "at_one"
+        sync_sequence.clear()
+
+        # Batch candy test across acc1 (21=correct), acc2 (19=wrong), acc3 (not opted in -> skipped)
+        r_candy = client.post(
+            "/api/dot-bridge/eval",
+            headers=hdrs,
+            json={"test_type": "candy", "cpa_names": ["acc1.json", "acc2.json", "acc3.json"], "model": "gpt-6.3-astra"},
+        )
+        assert r_candy.status_code == 200
+        res_map = {x["cpa_name"]: x for x in r_candy.json()["results"]}
+        assert res_map["acc1.json"]["status"] == "correct"
+        assert res_map["acc1.json"]["answer"] == 21
+        assert res_map["acc2.json"]["status"] == "wrong"
+        assert res_map["acc2.json"]["answer"] == 19
+        assert res_map["acc3.json"]["status"] == "skipped"
+
+        # Original active account (acc1 / at_one) MUST be restored after batch run
+        assert current_token["val"] == "at_one"
+        assert sync_sequence == ["at_two", "at_one"]
+
+        # accounts_eval reflects both candy results
+        eval_map = r_candy.json()["status"]["accounts_eval"]
+        assert eval_map["acc1.json"]["dot_candy_status"] == "correct"
+        assert eval_map["acc2.json"]["dot_candy_status"] == "wrong"
+
+        # Pelican test on acc1 + preview endpoint
+        r_pel = client.post(
+            "/api/dot-bridge/eval",
+            headers=hdrs,
+            json={"test_type": "pelican", "cpa_names": ["acc1.json"], "model": "gpt-6.3-astra"},
+        )
+        assert r_pel.status_code == 200
+        assert r_pel.json()["results"][0]["status"] == "completed"
+        assert r_pel.json()["results"][0]["has_pelican_markup"] is True
+
+        r_prev = client.get("/api/dot-bridge/pelican/acc1.json", headers=hdrs)
+        assert r_prev.status_code == 200
+        assert "<svg" in r_prev.json()["markup"]
+
+        r_prev_missing = client.get("/api/dot-bridge/pelican/acc2.json", headers=hdrs)
+        assert r_prev_missing.status_code == 404

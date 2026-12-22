@@ -484,6 +484,30 @@ class SessionManager:
         enabled_accounts = sorted(
             name for name, rec in p_st.accounts.items() if rec.dot_enabled
         )
+        accounts_eval: dict[str, dict[str, Any]] = {}
+        for name, rec in p_st.accounts.items():
+            if (
+                rec.dot_enabled
+                or rec.dot_candy_status != "unknown"
+                or rec.dot_pelican_status != "unknown"
+                or rec.dot_last_test_at is not None
+            ):
+                accounts_eval[name] = {
+                    "dot_enabled": bool(rec.dot_enabled),
+                    "dot_candy_status": rec.dot_candy_status,
+                    "dot_candy_answer": rec.dot_candy_answer,
+                    "dot_candy_model": rec.dot_candy_model,
+                    "dot_candy_latency_ms": rec.dot_candy_latency_ms,
+                    "dot_candy_checked_at": rec.dot_candy_checked_at,
+                    "dot_candy_snippet": rec.dot_candy_snippet,
+                    "dot_pelican_status": rec.dot_pelican_status,
+                    "dot_pelican_model": rec.dot_pelican_model,
+                    "dot_pelican_checked_at": rec.dot_pelican_checked_at,
+                    "has_pelican_markup": bool(rec.dot_pelican_markup),
+                    "dot_last_test_ok": rec.dot_last_test_ok,
+                    "dot_last_test_at": rec.dot_last_test_at,
+                    "dot_last_test_error": rec.dot_last_test_error,
+                }
         live: dict[str, Any] = {
             "reachable": False,
             "connected": False,
@@ -528,7 +552,180 @@ class SessionManager:
         return {
             "config": cfg.model_dump(mode="json"),
             "enabled_accounts": enabled_accounts,
+            "accounts_eval": accounts_eval,
             "live": live,
+        }
+
+    async def run_dot_bridge_eval(self, req: Any) -> dict[str, Any]:
+        """Run ping / candy / pelican degradation tests against one or more opted-in Dot accounts."""
+        from .native_eval import (
+            CANDY_EXPECTED_ANSWER,
+            CANDY_PROMPT,
+            PELICAN_PROMPTS,
+            extract_pelican_markup,
+            parse_candy_answer,
+        )
+
+        st = self.store.get_protection_state()
+        raw_names = [str(n).strip() for n in (req.cpa_names or []) if str(n).strip()]
+        if raw_names:
+            targets = list(dict.fromkeys(raw_names))
+        elif st.dot_bridge.active_cpa_name:
+            targets = [st.dot_bridge.active_cpa_name]
+        else:
+            creds = await self.get_cached_codex_credentials(include_proxy_url=False)
+            picked = pick_best_dot_account(creds, st.accounts, st.policy, time.time())
+            if not picked:
+                raise SessionError(
+                    "当前没有已手动开启 ChatGPT Dot 授权的账号",
+                    status_code=400,
+                    code="dot_no_eligible_account",
+                )
+            targets = [picked]
+
+        original_active = st.dot_bridge.active_cpa_name
+        current_active = original_active
+        model = str(req.model or "gpt-6.3-astra").strip() or "gpt-6.3-astra"
+        effort = str(req.effort or "low").strip() or "low"
+        test_type = str(req.test_type or "candy")
+        pelican_variant = str(getattr(req, "pelican_variant", "original") or "original")
+        if test_type == "ping":
+            prompt = "Reply with exactly: PONG"
+        elif test_type == "pelican":
+            prompt = PELICAN_PROMPTS.get(pelican_variant, PELICAN_PROMPTS["original"])[1]
+        else:
+            prompt = CANDY_PROMPT
+
+        results: list[dict[str, Any]] = []
+        for target in targets:
+            st = self.store.get_protection_state()
+            rec = st.accounts.get(target)
+            if rec is None or not rec.dot_enabled:
+                results.append(
+                    {
+                        "cpa_name": target,
+                        "ok": False,
+                        "test_type": test_type,
+                        "status": "skipped",
+                        "error": "账号尚未手动开启 ChatGPT Dot 授权",
+                    }
+                )
+                continue
+
+            if target != current_active:
+                try:
+                    await self.sync_dot_bridge_account(target)
+                    current_active = target
+                except (SessionError, DotBridgeError) as exc:
+                    st = self.store.get_protection_state()
+                    rec = st.accounts.get(target)
+                    if rec is not None:
+                        rec.dot_last_test_ok = False
+                        rec.dot_last_test_at = utc_now_iso()
+                        rec.dot_last_test_error = str(exc)
+                        await self.store.save_protection_state(st)
+                    results.append(
+                        {
+                            "cpa_name": target,
+                            "ok": False,
+                            "test_type": test_type,
+                            "status": "error",
+                            "error": str(exc),
+                        }
+                    )
+                    continue
+
+            try:
+                res = await self._get_dot_bridge_client().run_test_prompt(
+                    model=model,
+                    effort=effort,
+                    prompt=prompt,
+                )
+            except DotBridgeError as exc:
+                res = {
+                    "ok": False,
+                    "requested_model": model,
+                    "effective_model": model,
+                    "effort": effort,
+                    "text": "",
+                    "error": str(exc),
+                }
+
+            st = self.store.get_protection_state()
+            rec = st.accounts.get(target)
+            now_iso = utc_now_iso()
+            eff_model = str(res.get("effective_model") or model)
+            lat_ms = int(res["latency_ms"]) if res.get("latency_ms") is not None else None
+            text_out = str(res.get("text") or "")
+            err_out = res.get("error")
+
+            item_status = "ok" if res.get("ok") else "error"
+            answer: int | None = None
+            has_pelican = False
+
+            if rec is not None:
+                rec.dot_last_test_ok = bool(res.get("ok"))
+                rec.dot_last_test_at = now_iso
+                rec.dot_last_test_error = str(err_out) if err_out else None
+
+                if test_type == "candy":
+                    if res.get("ok"):
+                        item_status, answer = parse_candy_answer(text_out, expected=CANDY_EXPECTED_ANSWER)
+                    else:
+                        item_status, answer = "error", None
+                    rec.dot_candy_status = item_status  # type: ignore[assignment]
+                    rec.dot_candy_answer = answer
+                    rec.dot_candy_model = eff_model
+                    rec.dot_candy_latency_ms = lat_ms
+                    rec.dot_candy_checked_at = now_iso
+                    rec.dot_candy_snippet = (text_out or str(err_out or ""))[:300]
+                elif test_type == "pelican":
+                    markup = extract_pelican_markup(text_out) if res.get("ok") else ""
+                    if markup:
+                        item_status = "completed"
+                        has_pelican = True
+                        rec.dot_pelican_status = "completed"
+                        rec.dot_pelican_markup = markup[:48000]
+                    else:
+                        item_status = "error"
+                        rec.dot_pelican_status = "error"
+                        rec.dot_pelican_markup = None
+                    rec.dot_pelican_model = eff_model
+                    rec.dot_pelican_checked_at = now_iso
+
+                await self.store.save_protection_state(st)
+
+            results.append(
+                {
+                    "cpa_name": target,
+                    "ok": bool(res.get("ok")) and item_status not in ("error", "wrong"),
+                    "test_type": test_type,
+                    "status": item_status,
+                    "answer": answer,
+                    "effective_model": eff_model,
+                    "latency_ms": lat_ms,
+                    "ttft_ms": res.get("ttft_ms"),
+                    "tokens_per_sec": res.get("tokens_per_sec"),
+                    "text_snippet": text_out[:240],
+                    "has_pelican_markup": has_pelican,
+                    "error": err_out,
+                }
+            )
+
+        if len(targets) > 1 and original_active and original_active != current_active:
+            st_after = self.store.get_protection_state()
+            orig_rec = st_after.accounts.get(original_active)
+            if orig_rec is not None and orig_rec.dot_enabled:
+                try:
+                    await self.sync_dot_bridge_account(original_active)
+                except Exception:
+                    pass
+
+        return {
+            "ok": True,
+            "test_type": test_type,
+            "results": results,
+            "status": await self.get_dot_bridge_status(),
         }
 
     async def test_dot_bridge(
