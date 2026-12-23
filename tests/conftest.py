@@ -115,6 +115,13 @@ for line in sys.stdin:
     if cmd.get("cmd") == "paste_text":
         sys.stdout.write(json.dumps({"event": "paste_ok", "text": cmd.get("text")}) + "\\n")
         sys.stdout.flush()
+    elif cmd.get("cmd") == "extract_totp_secrets":
+        sys.stdout.write(json.dumps({
+            "event": "totp_extract_result",
+            "request_id": cmd.get("request_id"),
+            "candidates": ["GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ"],
+        }) + "\\n")
+        sys.stdout.flush()
     elif cmd.get("cmd") == "trigger_callback":
         sys.stdout.write(json.dumps({"event": "callback_captured", "redirect_url": cmd["redirect_url"]}) + "\\n")
         sys.stdout.flush()

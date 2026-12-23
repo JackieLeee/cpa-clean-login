@@ -115,6 +115,13 @@ const state = {
     probingAudioName: null,
     rotatingWorkspaceFp: false,
     fetchingEmailCode: false,
+    totpRotation: false,
+    totpRotationCapture: false,
+  },
+  totpRotation: {
+    active: false,
+    hasPending: false,
+    pending: { code: '', remaining: 0, period: 30, timer: null },
   },
   totp: {
     code: '',
@@ -2996,21 +3003,167 @@ function renderActiveVaultBox() {
   }
 }
 
+function stopPendingTotpTimer() {
+  if (state.totpRotation.pending.timer) {
+    clearInterval(state.totpRotation.pending.timer);
+    state.totpRotation.pending.timer = null;
+  }
+}
+
+function renderPendingTotpBox() {
+  const box = $('wsTotpRotationPendingBox');
+  if (!box) return;
+  const { code, remaining } = state.totpRotation.pending;
+  if (!state.totpRotation.hasPending || !code) {
+    box.classList.add('hidden');
+    return;
+  }
+  box.classList.remove('hidden');
+  $('wsTotpRotationPendingCode').textContent = formatTotpDisplay(code);
+  $('wsTotpRotationPendingCountdown').textContent = `${remaining || 0}s`;
+}
+
+async function refreshPendingTotpCode() {
+  const email = state.activeVault?.email;
+  if (!email || !state.totpRotation.hasPending) {
+    stopPendingTotpTimer();
+    state.totpRotation.pending.code = '';
+    state.totpRotation.pending.remaining = 0;
+    renderPendingTotpBox();
+    renderTotpRotationUi();
+    return;
+  }
+  try {
+    const data = await api(`/api/vault/${encodeURIComponent(email)}/totp-rotation/pending-totp`, {
+      method: 'POST',
+      body: {},
+    });
+    state.totpRotation.pending.code = data.code;
+    state.totpRotation.pending.remaining = data.remaining_sec;
+    state.totpRotation.pending.period = data.period;
+    renderPendingTotpBox();
+    renderTotpRotationUi();
+    if (!state.totpRotation.pending.timer) {
+      state.totpRotation.pending.timer = setInterval(() => {
+        if (!state.totpRotation.pending.code) {
+          stopPendingTotpTimer();
+          return;
+        }
+        state.totpRotation.pending.remaining -= 1;
+        if (state.totpRotation.pending.remaining <= 0) {
+          refreshPendingTotpCode();
+        } else {
+          renderPendingTotpBox();
+        }
+      }, 1000);
+    }
+  } catch (err) {
+    stopPendingTotpTimer();
+    state.totpRotation.pending.code = '';
+    showToast(err.message, true);
+    renderPendingTotpBox();
+    renderTotpRotationUi();
+  }
+}
+
+function applyTotpRotationPayload(payload) {
+  const rot = payload || {};
+  state.totpRotation.active = Boolean(rot.active);
+  state.totpRotation.hasPending = Boolean(rot.has_pending_secret);
+  if (!state.totpRotation.hasPending) {
+    stopPendingTotpTimer();
+    state.totpRotation.pending.code = '';
+  }
+}
+
+async function loadTotpRotationStatus(email) {
+  if (!email) {
+    applyTotpRotationPayload(null);
+    renderTotpRotationUi();
+    return;
+  }
+  try {
+    const res = await api(`/api/vault/${encodeURIComponent(email)}/totp-rotation`);
+    applyTotpRotationPayload(res.totp_rotation);
+    if (state.totpRotation.hasPending) {
+      await refreshPendingTotpCode();
+    }
+  } catch {
+    applyTotpRotationPayload(null);
+  }
+  renderTotpRotationUi();
+}
+
+function renderTotpRotationUi() {
+  const card = $('wsTotpRotationCard');
+  if (!card) return;
+  const v = state.activeVault;
+  const canInteract = isSessionInteractive(state.activeSession);
+  const hasVaultTotp = Boolean(v?.totp_secret);
+  const busy = state.busy.totpRotation || state.busy.totpRotationCapture;
+
+  const badge = $('wsTotpRotationBadge');
+  if (state.totpRotation.active) {
+    badge.classList.remove('hidden');
+    badge.textContent = state.totpRotation.hasPending ? '待确认新密钥' : '等待新密钥';
+  } else {
+    badge.classList.add('hidden');
+  }
+
+  $('wsTotpRotationStartBtn').disabled = !(
+    canInteract &&
+    hasVaultTotp &&
+    v?.email &&
+    !state.totpRotation.active &&
+    !busy
+  );
+  $('wsTotpRotationStartBtn').textContent = state.totpRotation.active ? '更换流程进行中' : '开始更换 2FA';
+
+  const activeBox = $('wsTotpRotationActiveBox');
+  if (state.totpRotation.active) {
+    activeBox.classList.remove('hidden');
+  } else {
+    activeBox.classList.add('hidden');
+  }
+
+  $('wsTotpRotationSavePendingBtn').disabled = !(state.totpRotation.active && !busy);
+  $('wsTotpRotationCaptureBtn').disabled = !(state.totpRotation.active && canInteract && !busy);
+  $('wsTotpRotationCaptureBtn').innerHTML = state.busy.totpRotationCapture
+    ? '<span class="spinner-sm"></span> 抓取中…'
+    : '从页面尝试抓取';
+
+  const pendingCode = state.totpRotation.pending.code;
+  $('wsTotpRotationPendingFillBtn').disabled = !(canInteract && pendingCode);
+  $('wsTotpRotationPendingCopyBtn').disabled = !pendingCode;
+  $('wsTotpRotationConfirmBtn').disabled = !(state.totpRotation.hasPending && !busy);
+  $('wsTotpRotationFailBtn').disabled = !state.totpRotation.active || busy;
+  $('wsTotpRotationCancelBtn').disabled = !state.totpRotation.active || busy;
+
+  renderPendingTotpBox();
+}
+
 async function loadVaultEntryIntoWorkspace(email, { syncTotp = true } = {}) {
   if (!email) {
     state.activeVault = null;
     state.lastEmailCode = '';
+    applyTotpRotationPayload(null);
     renderActiveVaultBox();
+    renderTotpRotationUi();
     return;
   }
   const res = await api(`/api/vault/${encodeURIComponent(email)}`);
   state.activeVault = res.entry;
   state.lastEmailCode = '';
+  applyTotpRotationPayload(res.totp_rotation);
   renderVaultSelect();
   if (syncTotp && res.entry?.totp_secret) {
     $('totpSecretInput').value = res.entry.totp_secret;
     refreshTotpCode();
   }
+  if (state.totpRotation.hasPending) {
+    await refreshPendingTotpCode();
+  }
+  renderTotpRotationUi();
 }
 
 function openTokenImportModal() {
@@ -3607,6 +3760,7 @@ function updateSidebarControls() {
     $('wsRotateFpBtn').disabled = !canRotate;
   }
   renderActiveVaultBox();
+  renderTotpRotationUi();
 }
 
 function formatTotpDisplay(code) {
@@ -4443,8 +4597,133 @@ function bindEvents() {
     if (!state.activeVault?.totp_secret) return;
     $('totpSecretInput').value = state.activeVault.totp_secret;
     refreshTotpCode();
-    showToast('已同步 2FA 密钥到下方计算器');
+    showToast('已同步凭据库中的当前 2FA 到下方计算器');
   });
+
+  const rotationEmailPath = () =>
+    state.activeVault?.email ? `/api/vault/${encodeURIComponent(state.activeVault.email)}/totp-rotation` : null;
+
+  $('wsTotpRotationStartBtn')?.addEventListener('click', async () => {
+    const base = rotationEmailPath();
+    if (!base || state.busy.totpRotation) return;
+    state.busy.totpRotation = true;
+    renderTotpRotationUi();
+    try {
+      const res = await api(`${base}/start`, {
+        method: 'POST',
+        body: { session_id: state.activeSession?.session_id || null },
+      });
+      applyTotpRotationPayload(res.totp_rotation);
+      if (state.activeVault?.totp_secret) {
+        $('totpSecretInput').value = state.activeVault.totp_secret;
+        refreshTotpCode();
+      }
+      showToast('已开始更换 2FA：请在浏览器中打开安全设置，旧验证码用下方「当前凭据库 2FA」');
+    } catch (err) {
+      showToast(err.message, true);
+    } finally {
+      state.busy.totpRotation = false;
+      renderTotpRotationUi();
+    }
+  });
+
+  $('wsTotpRotationSavePendingBtn')?.addEventListener('click', async () => {
+    const base = rotationEmailPath();
+    const secret = ($('wsTotpRotationPendingInput')?.value || '').trim();
+    if (!base || !secret) return;
+    try {
+      const res = await api(`${base}/pending`, { method: 'PUT', body: { secret } });
+      applyTotpRotationPayload(res.totp_rotation);
+      $('wsTotpRotationPendingInput').value = '';
+      await refreshPendingTotpCode();
+      showToast('已保存待确认的新 2FA 密钥（凭据库尚未更新）');
+    } catch (err) {
+      showToast(err.message, true);
+    }
+  });
+
+  $('wsTotpRotationCaptureBtn')?.addEventListener('click', async () => {
+    const base = rotationEmailPath();
+    const sid = state.activeSession?.session_id;
+    if (!base || !sid || state.busy.totpRotationCapture) return;
+    state.busy.totpRotationCapture = true;
+    renderTotpRotationUi();
+    try {
+      const res = await api(`${base}/capture-from-session`, {
+        method: 'POST',
+        body: { session_id: sid },
+      });
+      applyTotpRotationPayload(res.totp_rotation);
+      if (res.captured) {
+        await refreshPendingTotpCode();
+      }
+      showToast(res.message || (res.captured ? '抓取成功' : '未抓取到新密钥'), !res.captured);
+    } catch (err) {
+      showToast(err.message, true);
+    } finally {
+      state.busy.totpRotationCapture = false;
+      renderTotpRotationUi();
+    }
+  });
+
+  $('wsTotpRotationPendingFillBtn')?.addEventListener('click', () =>
+    sendVaultText(state.totpRotation.pending.code, '新 2FA 验证码')
+  );
+  $('wsTotpRotationPendingCopyBtn')?.addEventListener('click', async () => {
+    const code = state.totpRotation.pending.code;
+    if (!code) return;
+    try {
+      await copyTextWithFallback(code);
+      showToast(`已复制新 2FA 验证码：${code}`);
+    } catch (err) {
+      showToast(err.message, true);
+    }
+  });
+
+  const finishTotpRotationCancel = async (toastMsg) => {
+    const base = rotationEmailPath();
+    if (!base) return;
+    const vaultEmail = state.activeVault.email;
+    try {
+      const res = await api(`${base}/cancel`, { method: 'POST', body: {} });
+      applyTotpRotationPayload(res.totp_rotation);
+      stopPendingTotpTimer();
+      state.totpRotation.pending.code = '';
+      await loadVaultEntryIntoWorkspace(vaultEmail, { syncTotp: true });
+      showToast(toastMsg);
+    } catch (err) {
+      showToast(err.message, true);
+    }
+  };
+
+  $('wsTotpRotationConfirmBtn')?.addEventListener('click', async () => {
+    const base = rotationEmailPath();
+    if (!base) return;
+    const vaultEmail = state.activeVault.email;
+    try {
+      const res = await api(`${base}/confirm`, { method: 'POST', body: {} });
+      applyTotpRotationPayload(res.totp_rotation);
+      stopPendingTotpTimer();
+      state.totpRotation.pending.code = '';
+      state.activeVault = res.entry;
+      await Promise.all([loadVaultList(), loadTotpRotationStatus(vaultEmail)]);
+      if (res.entry?.totp_secret) {
+        $('totpSecretInput').value = res.entry.totp_secret;
+        refreshTotpCode();
+      }
+      showToast('新 2FA 已写入凭据库');
+    } catch (err) {
+      showToast(err.message, true);
+    }
+    renderTotpRotationUi();
+  });
+
+  $('wsTotpRotationFailBtn')?.addEventListener('click', () =>
+    finishTotpRotationCancel('已放弃本次更换，凭据库仍保留原 2FA')
+  );
+  $('wsTotpRotationCancelBtn')?.addEventListener('click', () =>
+    finishTotpRotationCancel('已取消更换 2FA 流程')
+  );
   $('wsFetchEmailCodeBtn').addEventListener('click', async () => {
     const url = state.activeVault?.email_code_url;
     if (!url || state.busy.fetchingEmailCode) return;

@@ -76,7 +76,12 @@ def parse_credential_batch(text: str) -> dict[str, Any]:
     return {"entries": entries, "errors": errors, "skipped_count": len(errors)}
 
 
-def summarize_vault_entry(entry: SavedAccountCredential) -> dict[str, Any]:
+def summarize_vault_entry(
+    entry: SavedAccountCredential,
+    *,
+    totp_rotation_active: bool = False,
+    totp_rotation_has_pending: bool = False,
+) -> dict[str, Any]:
     """Return a UI-safe summary without exposing raw password or TOTP secret in list views."""
     return {
         "email": entry.email,
@@ -86,6 +91,8 @@ def summarize_vault_entry(entry: SavedAccountCredential) -> dict[str, Any]:
         "email_code_url": entry.email_code_url,
         "note": entry.note,
         "updated_at": entry.updated_at,
+        "totp_rotation_active": totp_rotation_active,
+        "totp_rotation_has_pending": totp_rotation_has_pending,
     }
 
 
