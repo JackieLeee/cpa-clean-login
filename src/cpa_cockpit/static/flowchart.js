@@ -9,7 +9,7 @@ const LANE_META = {
   warning_5h: { label: '5h 预警低优', color: '#fb923c', soft: 'rgba(251,146,60,0.14)' },
   overload_529: { label: '529 降权', color: '#f97316', soft: 'rgba(249,115,22,0.14)' },
   quota_brake: { label: '额度休眠', color: '#a78bfa', soft: 'rgba(167,139,250,0.14)' },
-  cooldown: { label: '静置隔离', color: '#a855f7', soft: 'rgba(168,85,247,0.15)' },
+  cooldown: { label: '低优先', color: '#a855f7', soft: 'rgba(168,85,247,0.15)' },
   offline: { label: '需续登 / 禁用', color: '#f43f5e', soft: 'rgba(244,63,94,0.14)' },
 };
 

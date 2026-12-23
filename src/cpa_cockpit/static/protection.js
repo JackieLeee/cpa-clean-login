@@ -197,7 +197,7 @@ export function createProtectionController(ctx) {
         hb.textContent = '健康巡检: 运行中';
       } else if ((c.cooldown ?? 0) > 0) {
         hb.className = 'pill pill-purple';
-        hb.textContent = `静置隔离: ${c.cooldown}`;
+        hb.textContent = `低优先: ${c.cooldown}`;
       } else if ((c.quota_brake ?? 0) > 0) {
         hb.className = 'pill pill-warn';
         hb.textContent = `额度休眠: ${c.quota_brake}`;
@@ -207,7 +207,7 @@ export function createProtectionController(ctx) {
       }
     }
     if (ht) {
-      ht.textContent = `单一裁决仲裁 · 529 降权 ${c.overload_529 ?? 0} · 静置 ${c.cooldown ?? 0} · 额度休眠 ${c.quota_brake ?? 0} · 降智 ${c.health_degraded ?? 0}`;
+      ht.textContent = `单一裁决仲裁 · 529 降权 ${c.overload_529 ?? 0} · 低优先 ${c.cooldown ?? 0} · 真静置 ${c.true_idle ?? 0} · 额度休眠 ${c.quota_brake ?? 0} · 降智 ${c.health_degraded ?? 0}`;
     }
   }
 
@@ -218,6 +218,7 @@ export function createProtectionController(ctx) {
     set('pkProt529', c.overload_529 ?? 0);
     set('pkProtQuota', c.quota_brake ?? 0);
     set('pkProtCooldown', c.cooldown ?? 0);
+    set('pkProtTrueIdle', c.true_idle ?? 0);
     set('pkProtBad', (c.health_degraded ?? 0) + (c.requires_sign_in ?? 0));
   }
 
@@ -1197,7 +1198,8 @@ export function createProtectionController(ctx) {
     }
     const catMeta = {
       quota: ['pill-warn', '额度'],
-      cooldown: ['pill-purple', '静置'],
+      cooldown: ['pill-purple', '低优先'],
+      true_idle: ['pill-danger', '真静置'],
       overload_529: ['pill-danger', '529'],
       health: ['pill-cyan', '巡检'],
       routing: ['pill-info', '调权'],

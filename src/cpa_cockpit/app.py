@@ -49,6 +49,7 @@ from .models import (
     LoginStartRequest,
     NotificationTestRequest,
     ProtectionCooldownBatchRequest,
+    ProtectionTrueIdleBatchRequest,
     ProtectionInspectRequest,
     ProtectionPolicyUpdate,
     ProtectionReset529Request,
@@ -669,6 +670,17 @@ def create_app(
     @app.post("/api/protection/cooldown", dependencies=[Depends(require_admin)])
     async def api_protection_cooldown(body: ProtectionCooldownBatchRequest) -> dict[str, Any]:
         res = await manager.protection.set_cooldown_batch(
+            body.cpa_names,
+            hours=body.hours,
+            reason=body.reason,
+            restore_routing=body.restore_routing,
+        )
+        manager.invalidate_cpa_cache()
+        return res
+
+    @app.post("/api/protection/true-idle", dependencies=[Depends(require_admin)])
+    async def api_protection_true_idle(body: ProtectionTrueIdleBatchRequest) -> dict[str, Any]:
+        res = await manager.protection.set_true_idle_batch(
             body.cpa_names,
             hours=body.hours,
             reason=body.reason,

@@ -52,7 +52,9 @@ from .models import (
 )
 from .protection_engine import (
     ProtectionEngine,
+    apply_account_display_overrides,
     is_account_in_cooldown,
+    is_account_in_true_idle,
     is_account_quota_throttled,
 )
 from .proxies import compute_proxy_occupancy, normalize_proxy_url_key, probe_proxies_batch
@@ -1119,6 +1121,7 @@ class SessionManager:
         except Exception as exc:
             cpa_error = str(exc)
 
+        await self.protection.expire_due_true_idle()
         p_state = self.store.get_protection_state()
         local_created_map = {a.cpa_name: a.created_at for a in local_accounts}
         verdict_map = self.protection.get_account_verdict_map(cpa_creds, local_created_map, state=p_state)
@@ -1209,8 +1212,7 @@ class SessionManager:
                 eff_prot_reason = "CPA 实时标记 quota_blocked / credential_quota"
                 eff_quota_throttled = True
 
-            merged.append(
-                {
+            row = {
                     "cpa_name": cpa_name,
                     "auth_index": cred.get("auth_index"),
                     "email": email_val,
@@ -1253,6 +1255,12 @@ class SessionManager:
                     "in_cooldown": vm.get("in_cooldown", False),
                     "cooldown_until": vm.get("cooldown_until"),
                     "cooldown_reason": vm.get("cooldown_reason"),
+                    "in_true_idle": vm.get("in_true_idle", False),
+                    "true_idle_until": vm.get("true_idle_until"),
+                    "true_idle_reason": vm.get("true_idle_reason"),
+                    "true_idle_disable_applied": vm.get("true_idle_disable_applied", False),
+                    "true_idle_request_baseline": vm.get("true_idle_request_baseline"),
+                    "last_seen_request_total": vm.get("last_seen_request_total"),
                     "five_hour_used_pct": eff_fh_used,
                     "five_hour_reset_at": eff_fh_reset,
                     "weekly_used_pct": eff_wk_used,
@@ -1284,7 +1292,8 @@ class SessionManager:
                     "last_identity_check": rec.last_identity_check.model_dump(mode="json") if (rec and rec.last_identity_check) else None,
                     "missing_in_cpa": False,
                 }
-            )
+            apply_account_display_overrides(row, lw)
+            merged.append(row)
 
         for rec in local_accounts:
             if rec.cpa_name in seen_cpa_names:
@@ -1306,7 +1315,7 @@ class SessionManager:
                     "account_id": rec.account_id,
                     "plan_type": None,
                     "protection_state": "cooldown" if in_cd else ("quota_brake" if q_thr else "disabled"),
-                    "protection_label": "静置隔离" if in_cd else ("额度休眠" if q_thr else "已移除"),
+                    "protection_label": "低优先" if in_cd else ("额度休眠" if q_thr else "已移除"),
                     "protection_reason": "CPA 中已移除凭证",
                     "cpa_status": "missing_in_cpa" if not cpa_error else "unknown",
                     "cpa_status_message": None,
@@ -1356,7 +1365,7 @@ class SessionManager:
                     "quota_throttled": q_thr,
                     "quota_throttle_reason": prec.quota_throttle_reason if (prec and q_thr) else None,
                     "routing_lane": "cooldown" if in_cd else ("quota_brake" if q_thr else "offline"),
-                    "routing_lane_label": "静置隔离" if in_cd else ("额度休眠" if q_thr else "已移除"),
+                    "routing_lane_label": "低优先" if in_cd else ("额度休眠" if q_thr else "已移除"),
                     "routing_lane_reason": "CPA 中已移除凭证",
                     "live_work": {
                         "is_working": False,
@@ -1499,6 +1508,7 @@ class SessionManager:
                 "missing_in_cpa": sum(1 for a in merged if a["missing_in_cpa"]),
                 "ws_missing": sum(1 for a in merged if not a["missing_in_cpa"] and a.get("cpa_websockets") is not True),
                 "in_cooldown": sum(1 for a in merged if a.get("in_cooldown")),
+                "in_true_idle": sum(1 for a in merged if a.get("in_true_idle")),
                 "quota_throttled": sum(1 for a in merged if a.get("quota_throttled")),
                 "fast_drain": sum(1 for a in merged if a.get("fast_drain")),
                 "dot_enabled": sum(1 for a in merged if a.get("dot_enabled")),
@@ -1602,8 +1612,8 @@ class SessionManager:
                     "code": "cooldown_off",
                     "severity": "warn",
                     "auto_fixable": True,
-                    "title": "48h 静置隔离池未开启",
-                    "detail": "建议开启静置隔离并跳过冷却号探测，避免反复唤醒已限流账号。",
+                    "title": "529 低优先池未开启",
+                    "detail": "建议开启低优先降级并跳过冷却号探测，避免反复唤醒已限流账号。",
                 }
             )
 
@@ -1661,9 +1671,9 @@ class SessionManager:
         )
         d2_status = "ok" if (pol.cooldown.enabled and pol.cooldown.skip_probes_in_cooldown) else "warn"
         d2_summary = (
-            f"降智或 {pol.overload_529.cooldown_on_hits} 次 529 → 静置 {pol.cooldown.hours}h"
+            f"降智或 {pol.overload_529.cooldown_on_hits} 次 529 → 低优先 {pol.cooldown.hours}h"
             if pol.cooldown.enabled
-            else "静置隔离未启用"
+            else "低优先池未启用"
         )
         d3_status = "ok" if ws_missing_count == 0 else "warn"
         d3_summary = "全池已开启 websockets: true" if ws_missing_count == 0 else f"{ws_missing_count} 个账号未开启 WebSockets"
@@ -1688,10 +1698,10 @@ class SessionManager:
             },
             {
                 "id": "anti_wakeup",
-                "title": "防静置唤醒",
+                "title": "防低优先唤醒",
                 "status": d2_status,
                 "summary": d2_summary,
-                "detail": "静置期内自动跳过定时巡检与 529 误恢复，让限流号彻底降温。",
+                "detail": "低优先期内自动跳过定时巡检与 529 误恢复，让限流号彻底降温。",
             },
             {
                 "id": "anti_tls",

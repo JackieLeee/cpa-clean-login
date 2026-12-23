@@ -124,8 +124,10 @@
             <button type="button" class="btn btn-ghost btn-sm" data-bact="fast_drain_off">批量退出速刷</button>
             <button type="button" class="btn btn-secondary btn-sm" data-bact="dot_on">🟣 批量开启 Dot</button>
             <button type="button" class="btn btn-ghost btn-sm" data-bact="dot_off">批量关闭 Dot</button>
-            <button type="button" class="btn btn-secondary btn-sm" data-bact="cooldown_48h">批量静置 48h</button>
-            <button type="button" class="btn btn-secondary btn-sm" data-bact="cooldown_release">批量解除静置</button>
+            <button type="button" class="btn btn-secondary btn-sm" data-bact="cooldown_48h">批量低优先 48h</button>
+            <button type="button" class="btn btn-secondary btn-sm" data-bact="cooldown_release">批量解除低优先</button>
+            <button type="button" class="btn btn-secondary btn-sm" data-bact="true_idle_48h">批量真静置 48h</button>
+            <button type="button" class="btn btn-secondary btn-sm" data-bact="true_idle_release">批量解除真静置</button>
             <button type="button" class="btn btn-secondary btn-sm" data-bact="sync_quota">批量同步额度</button>
             <button type="button" class="btn btn-secondary btn-sm" data-bact="enable_ws">批量补齐 WS</button>
             <button type="button" class="btn btn-secondary btn-sm" data-bact="audio_probe">批量测音频</button>
@@ -143,7 +145,8 @@
             <button type="button" class="filter-pill" data-filter="relogin">需续登 <span id="fcRelogin">0</span></button>
             <button type="button" class="filter-pill" data-filter="degraded">529/降权 <span id="fcDegraded">0</span></button>
             <button type="button" class="filter-pill" data-filter="health_bad">降智/无音频 <span id="fcHealthBad">0</span></button>
-            <button type="button" class="filter-pill" data-filter="cooldown">静置中 <span id="fcCooldown">0</span></button>
+            <button type="button" class="filter-pill" data-filter="cooldown">低优先 <span id="fcCooldown">0</span></button>
+            <button type="button" class="filter-pill" data-filter="true_idle">真静置 <span id="fcTrueIdle">0</span></button>
             <button type="button" class="filter-pill" data-filter="quota_brake">额度刹车 <span id="fcQuotaBrake">0</span></button>
             <button type="button" class="filter-pill" data-filter="drift">代理漂移 <span id="fcDrift">0</span></button>
             <button type="button" class="filter-pill" data-filter="fp_warn">指纹异常 <span id="fcFpWarn">0</span></button>
@@ -212,7 +215,8 @@
           </div>
           <div class="health-kpi stat-kpi-purple">
             <span class="kpi-dot dot-purple"></span>
-            <div><span class="stat-label">静置隔离</span><strong id="pkProtCooldown">0</strong></div>
+            <div><span class="stat-label">低优先</span><strong id="pkProtCooldown">0</strong></div>
+            <div><span class="stat-label">真静置</span><strong id="pkProtTrueIdle">0</strong></div>
           </div>
           <div class="health-kpi kpi-danger">
             <span class="kpi-dot dot-danger"></span>

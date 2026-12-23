@@ -285,6 +285,7 @@ function accountMatchesFilter(a, filter) {
   if (filter === 'degraded') return isDegradedAccount(a);
   if (filter === 'health_bad') return isHealthBadAccount(a);
   if (filter === 'cooldown') return Boolean(a.in_cooldown);
+  if (filter === 'true_idle') return Boolean(a.in_true_idle);
   if (filter === 'quota_brake') return Boolean(a.quota_throttled);
   if (filter === 'drift') return Boolean(a.proxy_drift);
   if (filter === 'fp_warn') return isFpWarnAccount(a);
@@ -487,6 +488,7 @@ async function loadAccounts({ refreshProtection = true } = {}) {
   setCount('fcDegraded', degradedCount);
   setCount('fcHealthBad', healthBadCount);
   setCount('fcCooldown', stats.in_cooldown ?? state.accounts.filter((a) => a.in_cooldown).length);
+  setCount('fcTrueIdle', stats.in_true_idle ?? state.accounts.filter((a) => a.in_true_idle).length);
   setCount('fcQuotaBrake', stats.quota_throttled ?? state.accounts.filter((a) => a.quota_throttled).length);
   setCount('fcDrift', stats.drift ?? state.accounts.filter((a) => a.proxy_drift).length);
   const wsMissCnt = stats.ws_missing ?? state.accounts.filter((a) => !a.vault_only && !a.missing_in_cpa && a.cpa_websockets !== true).length;
@@ -880,21 +882,23 @@ const ACCOUNT_GROUP_DEFS = [
   { id: 'pending', title: '待首登凭据', sub: '已导入凭据库，尚未登录绑定到 CPA' },
   { id: 'action', title: '需立即处理', sub: '需续登、代理漂移、已移除或不可用' },
   { id: 'ready', title: '健康就绪', sub: '可正常接收请求与模型分流' },
-  { id: 'degraded', title: '预警 / 降权 / 降级保底', sub: '5h 预警、529 降权、降智隔离或手动锁定' },
-  { id: 'sleeping', title: '静置 / 额度休眠 / 已禁用', sub: '等待冷却到期、额度重置或已禁用' },
+  { id: 'degraded', title: '预警 / 降权 / 低优先', sub: '5h 预警、529 降权、低优先调度、降智隔离或手动锁定' },
+  { id: 'sleeping', title: '真静置 / 额度休眠 / 已禁用', sub: '定时停流、等待额度重置或 CPA 已禁用' },
 ];
 
 function classifyAccountGroup(a) {
-  if (a.live_work?.is_working) return 'working';
   if (a.vault_only) return 'pending';
   if (!a.requires_sign_in && !a.disabled && a.fast_drain) return 'fast_drain';
+  if (a.in_true_idle || a.protection_state === 'true_idle') return 'sleeping';
   if (a.requires_sign_in || a.missing_in_cpa || a.proxy_drift) return 'action';
   const isQuotaExhausted = Boolean(
     a.quota_throttled
     || a.quota_blocked
     || String(a.cpa_status_message || '').trim().toLowerCase() === 'credential_quota'
   );
-  if (a.in_cooldown || isQuotaExhausted || a.disabled) return 'sleeping';
+  if (a.in_cooldown) return 'degraded';
+  if (a.live_work?.is_working) return 'working';
+  if (isQuotaExhausted || a.disabled) return 'sleeping';
   if (a.unavailable) return 'action';
   if (a.protection_state === 'healthy' && a.protection_label !== '5h 预警分流') return 'ready';
   if (
@@ -950,10 +954,15 @@ function renderAccounts() {
         ? Math.max(0.1, (new Date(a.cooldown_until).getTime() - Date.now()) / 3600000)
         : 0;
       const cdLabel = cdRemainH >= 1 ? `${Math.ceil(cdRemainH)}h` : `${Math.max(1, Math.round(cdRemainH * 60))}m`;
+      const tiRemainH = a.in_true_idle && a.true_idle_until
+        ? Math.max(0.1, (new Date(a.true_idle_until).getTime() - Date.now()) / 3600000)
+        : 0;
+      const tiLabel = tiRemainH >= 1 ? `${Math.ceil(tiRemainH)}h` : `${Math.max(1, Math.round(tiRemainH * 60))}m`;
       const verdictPillMap = {
         requires_sign_in: '<span class="pill pill-danger">需续登</span>',
-        fast_drain: `<span class="pill pill-fast-drain" title="${escapeHtml(a.protection_reason || '速刷模式：仅标记不风控')}">${escapeHtml(a.protection_label || '⚡ 速刷中')}</span>`,
-        cooldown: `<span class="pill pill-purple" title="静置隔离中：${escapeHtml(a.cooldown_reason || '')}（至 ${escapeHtml(a.cooldown_until ? new Date(a.cooldown_until).toLocaleString() : '-')}）">静置 ${cdLabel}</span>`,
+        fast_drain: `<span class="pill pill-fast-drain" title="${escapeHtml(a.protection_reason || '速刷模式：仅标记不风控')}">${escapeHtml(a.protection_label || '⚡ 速刷')}</span>`,
+        true_idle: `<span class="pill pill-danger" title="${escapeHtml(a.protection_reason || '')}（至 ${escapeHtml(a.true_idle_until ? new Date(a.true_idle_until).toLocaleString() : '-')}）">${escapeHtml(a.protection_label || '真静置')} ${tiLabel}</span>`,
+        cooldown: `<span class="pill pill-purple" title="低优先：${escapeHtml(a.cooldown_reason || '')}（至 ${escapeHtml(a.cooldown_until ? new Date(a.cooldown_until).toLocaleString() : '-')}）">低优先 ${cdLabel}</span>`,
         quota_brake: `<span class="pill pill-warn" title="${escapeHtml(a.quota_throttle_reason || '已触发周额度安全刹车')}">额度休眠</span>`,
         health_degraded: `<span class="pill pill-danger" title="${escapeHtml(a.protection_reason || '健康巡检异常')}">降智/异常</span>`,
         overload_529: `<span class="pill pill-warn" title="${escapeHtml(a.protection_reason || '529 降权')}">529 降权</span>`,
@@ -1062,7 +1071,9 @@ function renderAccounts() {
         : '';
       const vaultPill = a.has_vault ? '<span class="pill pill-info pill-xs" title="凭据库已保存账号密码/2FA">凭据</span>' : '';
       const lw = a.live_work || {};
-      const workLbl = lw.work_state === 'live' ? '工作中' : '近期活跃';
+      const workLbl = (a.in_cooldown && lw.is_working)
+        ? '仍有请求'
+        : (lw.work_state === 'live' ? '工作中' : '近期活跃');
       const workExtra = lw.active_model ? ` · ${escapeHtml(lw.active_model)}` : (lw.recent_10m_requests > 0 ? ` · ${lw.recent_10m_requests}次` : '');
       const workingPill = lw.is_working
         ? `<span class="pill pill-ok pill-xs working-pill" data-act="drawer" data-name="${escapeHtml(a.cpa_name)}" title="${workLbl}${lw.active_model ? ' · ' + escapeHtml(lw.active_model) : ''}${lw.active_sessions ? ' · ' + lw.active_sessions + ' 活跃会话' : ''}${lw.recent_10m_requests ? ' · 近10m ' + lw.recent_10m_requests + ' 次' : ''}"><span class="working-dot"></span>${workLbl}${workExtra}</span>`
@@ -1197,9 +1208,12 @@ function openRowMenu(anchorBtn, cpaName) {
     <button type="button" class="action-menu-item" data-mact="edit_vault">编辑凭据 (密码/2FA)</button>
     <button type="button" class="action-menu-item" data-mact="clear_affinity">清粘性会话</button>
     ${acct.cpa_websockets !== true && !acct.missing_in_cpa ? `<button type="button" class="action-menu-item" data-mact="enable_ws">开启 WebSockets</button>` : ''}
+    ${acct.in_true_idle
+      ? `<button type="button" class="action-menu-item" data-mact="true_idle_release">解除真静置</button>`
+      : `<button type="button" class="action-menu-item" data-mact="true_idle_48h">真静置 48h</button>`}
     ${acct.in_cooldown
-      ? `<button type="button" class="action-menu-item" data-mact="cooldown_release">解除静置隔离</button>`
-      : `<button type="button" class="action-menu-item" data-mact="cooldown_48h">静置 48h 隔离</button>`}
+      ? `<button type="button" class="action-menu-item" data-mact="cooldown_release">解除低优先</button>`
+      : `<button type="button" class="action-menu-item" data-mact="cooldown_48h">低优先 48h</button>`}
     <div class="action-menu-sep"></div>
     <button type="button" class="action-menu-item" data-mact="audio_probe" ${state.busy.probingAudioName ? 'disabled' : ''}>${state.busy.probingAudioName === cpaName ? '探针检测中…' : '测音频探针'}</button>
     <button type="button" class="action-menu-item" data-mact="siwc_bind">绑定 SIWC</button>
@@ -1413,10 +1427,14 @@ function renderAccountDrawer() {
             · 5h 剩余 ${acct.five_hour_used_pct != null ? `${Math.max(0, 100 - Math.round(acct.five_hour_used_pct))}%` : '-'}
             ${acct.quota_throttled ? ` <span class="pill pill-warn pill-xs" title="${escapeHtml(acct.quota_throttle_reason || '')}">刹车休眠</span>` : ''}
           </div>
-          <div class="kv-k">静置隔离</div>
+          <div class="kv-k">低优先</div>
           <div class="kv-v">${acct.in_cooldown
-            ? `<span class="pill pill-purple pill-xs">静置中</span> <span class="muted" style="font-size:11px;">${escapeHtml(acct.cooldown_reason || '')}（至 ${escapeHtml(acct.cooldown_until ? new Date(acct.cooldown_until).toLocaleString() : '-')}）</span>`
-            : '<span class="muted">未静置</span>'}</div>
+            ? `<span class="pill pill-purple pill-xs">低优先</span> <span class="muted" style="font-size:11px;">${escapeHtml(acct.cooldown_reason || '')}（至 ${escapeHtml(acct.cooldown_until ? new Date(acct.cooldown_until).toLocaleString() : '-')}）</span>`
+            : '<span class="muted">未降权</span>'}</div>
+          <div class="kv-k">真静置</div>
+          <div class="kv-v">${acct.in_true_idle
+            ? `<span class="pill pill-danger pill-xs">${escapeHtml(acct.protection_label || '真静置')}</span> <span class="muted" style="font-size:11px;">${escapeHtml(acct.true_idle_reason || '')}（至 ${escapeHtml(acct.true_idle_until ? new Date(acct.true_idle_until).toLocaleString() : '-')}）</span>`
+            : '<span class="muted">未停流</span>'}</div>
           <div class="kv-k">近窗口 529</div>
           <div class="kv-v"><strong>${acct.hits_529_window ?? 0}</strong> 次（24h 共 ${acct.hits_529_24h ?? 0} 次）</div>
           <div class="kv-k">音频探针</div>
@@ -1432,7 +1450,8 @@ function renderAccountDrawer() {
               ${isProbingThis ? '<span class="spinner-sm"></span>探测中…' : '测音频探针'}
             </button>
             <button type="button" class="btn btn-secondary btn-sm" id="drClearAffinityBtn">清粘性会话</button>
-            <button type="button" class="btn btn-secondary btn-sm" id="drCooldownBtn">${acct.in_cooldown ? '解除静置隔离' : '静置 48h 隔离'}</button>
+            <button type="button" class="btn btn-secondary btn-sm" id="drTrueIdleBtn">${acct.in_true_idle ? '解除真静置' : '真静置 48h'}</button>
+            <button type="button" class="btn btn-secondary btn-sm" id="drCooldownBtn">${acct.in_cooldown ? '解除低优先' : '低优先 48h'}</button>
             <button type="button" class="btn ${acct.fast_drain ? 'btn-primary' : 'btn-secondary'} btn-sm" id="drFastDrainBtn">${acct.fast_drain ? '退出速刷模式' : '⚡ 开启速刷模式'}</button>
             <button type="button" class="btn ${acct.dot_enabled ? 'btn-primary' : 'btn-secondary'} btn-sm" id="drDotBtn">${acct.dot_enabled ? '关闭 Dot 授权' : '🟣 开启 Dot 授权'}</button>
             <button type="button" class="btn btn-ghost btn-sm" id="drReset529Btn">重置 529</button>
@@ -1468,6 +1487,7 @@ function renderAccountDrawer() {
     body.querySelector('#drBindBtn')?.addEventListener('click', () => openBindModal(acct));
     body.querySelector('#drAudioProbeBtn')?.addEventListener('click', () => handleAccountAction('audio_probe', acct.cpa_name, acct.account_key));
     body.querySelector('#drClearAffinityBtn')?.addEventListener('click', () => handleAccountAction('clear_affinity', acct.cpa_name, acct.account_key));
+    body.querySelector('#drTrueIdleBtn')?.addEventListener('click', () => handleAccountAction(acct.in_true_idle ? 'true_idle_release' : 'true_idle_48h', acct.cpa_name, acct.account_key));
     body.querySelector('#drCooldownBtn')?.addEventListener('click', () => handleAccountAction(acct.in_cooldown ? 'cooldown_release' : 'cooldown_48h', acct.cpa_name, acct.account_key));
     body.querySelector('#drFastDrainBtn')?.addEventListener('click', () => handleAccountAction(acct.fast_drain ? 'fast_drain_off' : 'fast_drain_on', acct.cpa_name, acct.account_key));
     body.querySelector('#drDotBtn')?.addEventListener('click', () => handleAccountAction(acct.dot_enabled ? 'dot_off' : 'dot_on', acct.cpa_name, acct.account_key));
@@ -1767,11 +1787,25 @@ async function handleAccountAction(act, cpaName, accountKey) {
     try {
       const snap = await api('/api/protection/cooldown', {
         method: 'POST',
-        body: { cpa_names: [cpaName], hours, reason: '手动静置隔离', restore_routing: true },
+        body: { cpa_names: [cpaName], hours, reason: '手动低优先', restore_routing: true },
       });
       state.protection = snap;
       protectionCtrl?.updateFromExternalSnapshot(snap);
-      showToast(hours > 0 ? `已将 ${cpaName} 静置隔离 48h` : `已解除 ${cpaName} 的静置隔离`);
+      showToast(hours > 0 ? `已将 ${cpaName} 设为低优先 48h` : `已解除 ${cpaName} 的低优先`);
+      await loadAccounts({ refreshProtection: false });
+    } catch (err) {
+      showToast(err.message, true);
+    }
+  } else if (act === 'true_idle_48h' || act === 'true_idle_release') {
+    const hours = act === 'true_idle_48h' ? 48 : 0;
+    try {
+      const snap = await api('/api/protection/true-idle', {
+        method: 'POST',
+        body: { cpa_names: [cpaName], hours, reason: '手动真静置', restore_routing: true },
+      });
+      state.protection = snap;
+      protectionCtrl?.updateFromExternalSnapshot(snap);
+      showToast(hours > 0 ? `已将 ${cpaName} 真静置 48h` : `已解除 ${cpaName} 的真静置`);
       await loadAccounts({ refreshProtection: false });
     } catch (err) {
       showToast(err.message, true);
@@ -2428,7 +2462,7 @@ function openProxyCleanlinessModal(proxy) {
               const tags = [];
               if (entry.ever_degraded) tags.push('<span class="pill pill-danger pill-xs">降智</span>');
               if (entry.ever_audio_bad) tags.push('<span class="pill pill-danger pill-xs">无音频</span>');
-              if (entry.ever_529_cooldown) tags.push('<span class="pill pill-warn pill-xs">529静置</span>');
+              if (entry.ever_529_cooldown) tags.push('<span class="pill pill-warn pill-xs">529低优先</span>');
               const riskCell = tags.length ? tags.join(' ') : '<span class="pill pill-ok pill-xs">健康</span>';
               const stCell = entry.active
                 ? '<span class="pill pill-info pill-xs">在用</span>'
@@ -4317,11 +4351,19 @@ function bindEvents() {
         } else if (bact === 'cooldown_48h' || bact === 'cooldown_release') {
           const snap = await api('/api/protection/cooldown', {
             method: 'POST',
-            body: { cpa_names: names, hours: bact === 'cooldown_48h' ? 48 : 0, reason: '批量手动操作', restore_routing: true },
+            body: { cpa_names: names, hours: bact === 'cooldown_48h' ? 48 : 0, reason: '批量低优先', restore_routing: true },
           });
           state.protection = snap;
           protectionCtrl?.updateFromExternalSnapshot(snap);
-          showToast(bact === 'cooldown_48h' ? `已批量静置 ${names.length} 个账号 48h` : `已批量解除 ${names.length} 个账号静置`);
+          showToast(bact === 'cooldown_48h' ? `已批量低优先 ${names.length} 个账号 48h` : `已批量解除 ${names.length} 个账号低优先`);
+        } else if (bact === 'true_idle_48h' || bact === 'true_idle_release') {
+          const snap = await api('/api/protection/true-idle', {
+            method: 'POST',
+            body: { cpa_names: names, hours: bact === 'true_idle_48h' ? 48 : 0, reason: '批量真静置', restore_routing: true },
+          });
+          state.protection = snap;
+          protectionCtrl?.updateFromExternalSnapshot(snap);
+          showToast(bact === 'true_idle_48h' ? `已批量真静置 ${names.length} 个账号 48h` : `已批量解除 ${names.length} 个账号真静置`);
         } else if (bact === 'sync_quota') {
           const res = await api('/api/protection/sync-quotas', { method: 'POST', body: { cpa_names: names } });
           state.protection = res.snapshot;

@@ -78,11 +78,12 @@ _HTTP_529_RE = re.compile(
 )
 
 VERDICT_LABELS: dict[ProtectionVerdictState, str] = {
-    "disabled": "已停用",
+    "disabled": "已禁用",
     "requires_sign_in": "需续登",
-    "fast_drain": "⚡ 速刷中",
+    "fast_drain": "⚡ 速刷",
     "locked": "已锁定",
-    "cooldown": "静置隔离",
+    "true_idle": "真静置",
+    "cooldown": "低优先",
     "quota_brake": "额度休眠",
     "health_degraded": "降智/异常",
     "overload_529": "529 降权",
@@ -386,6 +387,21 @@ def is_account_in_cooldown(rec: ProtectionAccountRecord | dict[str, Any] | None,
     return ts is not None and ts > now_ts
 
 
+def is_account_in_true_idle(rec: ProtectionAccountRecord | dict[str, Any] | None, now_ts: float) -> bool:
+    ts = parse_iso_ts(_get_field(rec, "true_idle_until"))
+    return ts is not None and ts > now_ts
+
+
+def _clear_true_idle_fields(rec: ProtectionAccountRecord) -> None:
+    rec.true_idle_started_at = None
+    rec.true_idle_until = None
+    rec.true_idle_reason = None
+    rec.true_idle_pre_disabled = False
+    rec.true_idle_disable_applied = False
+    rec.true_idle_disable_error = None
+    rec.true_idle_request_baseline = None
+
+
 def is_account_quota_throttled(rec: ProtectionAccountRecord | dict[str, Any] | None, now_ts: float) -> bool:
     if not bool(_get_field(rec, "quota_throttled")):
         return False
@@ -411,6 +427,8 @@ def _should_probe_quota_in_background(
     now_ts: float,
 ) -> tuple[bool, str]:
     """Decide whether an account needs a wham/usage probe during scheduled background sync."""
+    if is_account_in_true_idle(rec, now_ts):
+        return False, "true_idle"
     if bool(cred.get("disabled")):
         return False, "disabled"
     if bool(cred.get("requires_sign_in")) or (rec is not None and rec.auth_status == "requires_sign_in"):
@@ -520,6 +538,25 @@ class ArbiterDecision:
     managed_excluded_models: list[str] = field(default_factory=list)
 
 
+def apply_account_display_overrides(row: dict[str, Any], live_work: dict[str, Any] | None = None) -> None:
+    """Adjust user-facing labels using live traffic signals (does not change routing arbiter)."""
+    lw = live_work if live_work is not None else row.get("live_work") or {}
+    if row.get("protection_state") != "true_idle":
+        return
+    if not row.get("true_idle_disable_applied"):
+        row["protection_label"] = "真静置未生效"
+        return
+    if lw.get("is_working"):
+        row["protection_label"] = "真静置未生效"
+        row["protection_reason"] = "禁用后仍检测到近期请求或活跃会话"
+        return
+    baseline = row.get("true_idle_request_baseline")
+    current = row.get("last_seen_request_total")
+    if baseline is not None and current is not None and int(current) > int(baseline):
+        row["protection_label"] = "真静置未生效"
+        row["protection_reason"] = "禁用后请求计数仍在增长"
+
+
 def compute_account_verdict(
     cred: dict[str, Any],
     rec: ProtectionAccountRecord | None,
@@ -529,8 +566,8 @@ def compute_account_verdict(
     """Resolve an account's single canonical protection state and target routing.
 
     Strict precedence:
-      disabled > requires_sign_in > locked > cooldown > quota_brake
-      > health_degraded > overload_529 > healthy
+      true_idle (cockpit-timed) > disabled > requires_sign_in > fast_drain > locked
+      > cooldown > quota_brake > health_degraded > overload_529 > healthy
     """
     cpa_name = str(cred.get("name") or (rec.cpa_name if rec else ""))
     window_cutoff = now_ts - float(policy.overload_529.window_minutes) * 60.0
@@ -546,6 +583,26 @@ def compute_account_verdict(
     deg_w = policy.routing.degraded_weight if policy.routing.sync_weight else None
     norm_p = policy.routing.normal_priority
     norm_w = policy.routing.normal_weight if policy.routing.sync_weight else None
+    in_ti = is_account_in_true_idle(rec, now_ts)
+
+    if in_ti and rec is not None and not rec.true_idle_pre_disabled:
+        ti_reason = (rec.true_idle_reason or "定时停止承接新请求").strip()
+        if rec.true_idle_disable_applied:
+            ti_label = VERDICT_LABELS["true_idle"]
+        else:
+            ti_label = "真静置未生效"
+            ti_reason = (rec.true_idle_disable_error or "未能通过 CPA 禁用凭证")[:200]
+        return ArbiterDecision(
+            state="true_idle",
+            label=ti_label,
+            reason=ti_reason,
+            target_priority=None,
+            target_weight=None,
+            controllable=False,
+            window_529_hits=window_hits,
+            in_cooldown=in_cd,
+            quota_throttled=q_thr,
+        )
 
     if bool(cred.get("disabled")):
         return ArbiterDecision(
@@ -633,7 +690,7 @@ def compute_account_verdict(
         return ArbiterDecision(
             state="cooldown",
             label=VERDICT_LABELS["cooldown"],
-            reason=(rec.cooldown_reason if rec and rec.cooldown_reason else "静置隔离中"),
+            reason=(rec.cooldown_reason if rec and rec.cooldown_reason else "低优先调度中"),
             target_priority=deg_p,
             target_weight=deg_w,
             controllable=True,
@@ -1143,6 +1200,7 @@ class ProtectionEngine:
             "overload_529": 0,
             "quota_brake": 0,
             "cooldown": 0,
+            "true_idle": 0,
             "health_degraded": 0,
             "requires_sign_in": 0,
             "locked": 0,
@@ -1171,8 +1229,16 @@ class ProtectionEngine:
                 }
             )
             accounts_out[name] = dump
-            if dec.state in ("cooldown", "quota_brake", "health_degraded"):
-                until_iso = rec.cooldown_until if dec.in_cooldown else (rec.quota_throttled_until if dec.quota_throttled else None)
+            if dec.state in ("cooldown", "true_idle", "quota_brake", "health_degraded"):
+                until_iso = (
+                    rec.true_idle_until
+                    if dec.state == "true_idle"
+                    else (
+                        rec.cooldown_until
+                        if dec.in_cooldown
+                        else (rec.quota_throttled_until if dec.quota_throttled else None)
+                    )
+                )
                 quarantine_queue.append(
                     {
                         "cpa_name": name,
@@ -1180,7 +1246,11 @@ class ProtectionEngine:
                         "label": dec.label,
                         "reason": dec.reason,
                         "until": until_iso,
-                        "started_at": rec.cooldown_started_at if dec.in_cooldown else rec.quota_updated_at,
+                        "started_at": (
+                            rec.true_idle_started_at
+                            if dec.state == "true_idle"
+                            else (rec.cooldown_started_at if dec.in_cooldown else rec.quota_updated_at)
+                        ),
                         "weekly_used_pct": rec.weekly_used_pct,
                         "five_hour_used_pct": rec.five_hour_used_pct,
                         "audio_status": rec.audio_status,
@@ -1188,7 +1258,14 @@ class ProtectionEngine:
                     }
                 )
 
-        quarantine_queue.sort(key=lambda q: (0 if q["state"] == "cooldown" else (1 if q["state"] == "health_degraded" else 2), q["cpa_name"]))
+        quarantine_queue.sort(
+            key=lambda q: (
+                0
+                if q["state"] == "true_idle"
+                else (1 if q["state"] == "cooldown" else (2 if q["state"] == "health_degraded" else 3)),
+                q["cpa_name"],
+            )
+        )
 
         def _iso_or_none(ts: float | None) -> str | None:
             return datetime.fromtimestamp(ts, tz=timezone.utc).isoformat() if ts else None
@@ -1269,6 +1346,12 @@ class ProtectionEngine:
                 "in_cooldown": dec.in_cooldown,
                 "cooldown_until": rec.cooldown_until if (rec and dec.in_cooldown) else None,
                 "cooldown_reason": rec.cooldown_reason if (rec and dec.in_cooldown) else None,
+                "in_true_idle": is_account_in_true_idle(rec, now_ts) if rec else False,
+                "true_idle_until": rec.true_idle_until if (rec and is_account_in_true_idle(rec, now_ts)) else None,
+                "true_idle_reason": rec.true_idle_reason if (rec and is_account_in_true_idle(rec, now_ts)) else None,
+                "true_idle_disable_applied": bool(rec.true_idle_disable_applied) if rec else False,
+                "true_idle_request_baseline": rec.true_idle_request_baseline if rec else None,
+                "last_seen_request_total": rec.last_seen_request_total if rec else None,
                 "five_hour_used_pct": rec.five_hour_used_pct if rec else None,
                 "five_hour_reset_at": rec.five_hour_reset_at if rec else None,
                 "weekly_used_pct": rec.weekly_used_pct if rec else None,
@@ -1658,7 +1741,7 @@ class ProtectionEngine:
         cpa_names: list[str],
         *,
         hours: float,
-        reason: str = "手动静置",
+        reason: str = "手动低优先",
         restore_routing: bool = True,
     ) -> dict[str, Any]:
         names = [n.strip() for n in cpa_names if n and n.strip()]
@@ -1677,14 +1760,14 @@ class ProtectionEngine:
             if hours > 0:
                 rec.cooldown_started_at = datetime.fromtimestamp(now_ts, tz=timezone.utc).isoformat()
                 rec.cooldown_until = datetime.fromtimestamp(now_ts + float(hours) * 3600.0, tz=timezone.utc).isoformat()
-                rec.cooldown_reason = (reason or "手动静置").strip()[:160]
+                rec.cooldown_reason = (reason or "手动低优先").strip()[:160]
                 self._append_event(
                     st,
                     ProtectionEvent(
                         cpa_name=name,
                         category="cooldown",
                         kind="entered",
-                        message=f"进入静置隔离 {hours:g}h（{rec.cooldown_reason}）",
+                        message=f"进入低优先 {hours:g}h（{rec.cooldown_reason}）",
                     ),
                 )
             else:
@@ -1699,7 +1782,7 @@ class ProtectionEngine:
                         cpa_name=name,
                         category="cooldown",
                         kind="released",
-                        message="已手动提前解除静置隔离",
+                        message="已手动提前解除低优先",
                     ),
                 )
 
@@ -1709,6 +1792,165 @@ class ProtectionEngine:
                     await self._reconcile_routing(cpa, cred, rec, st.policy, now_ts, st)
                 except Exception as exc:
                     errors.append(f"{name}: {exc}")
+
+        st.last_error = "; ".join(errors) if errors else None
+        await self.store.save_protection_state(st)
+        return self.get_snapshot(state=st)
+
+    async def _release_true_idle_account(
+        self,
+        cpa: CPAClient,
+        cred: dict[str, Any] | None,
+        rec: ProtectionAccountRecord,
+        policy: ProtectionPolicy,
+        now_ts: float,
+        st: ProtectionState,
+        *,
+        message: str,
+        restore_routing: bool,
+    ) -> None:
+        was_applied = bool(rec.true_idle_disable_applied)
+        pre_disabled = bool(rec.true_idle_pre_disabled)
+        cpa_name = str(cred.get("name") if cred else rec.cpa_name)
+        _clear_true_idle_fields(rec)
+        self._append_event(
+            st,
+            ProtectionEvent(
+                cpa_name=cpa_name,
+                category="true_idle",
+                kind="released",
+                message=message,
+            ),
+        )
+        if cred is not None and was_applied and not pre_disabled:
+            try:
+                await cpa.patch_credential_disabled(cpa_name, False)
+                cred["disabled"] = False
+            except Exception as exc:
+                rec.true_idle_disable_error = str(exc)[:200]
+                raise
+        if cred is not None and restore_routing:
+            await self._reconcile_routing(cpa, cred, rec, policy, now_ts, st)
+
+    async def expire_due_true_idle(self, *, state: ProtectionState | None = None) -> int:
+        """Re-enable credentials whose timed true-idle window has ended."""
+        st = state or self.store.get_protection_state()
+        now_ts = self._now()
+        due = [
+            (name, rec)
+            for name, rec in st.accounts.items()
+            if rec.true_idle_until is not None
+            and not is_account_in_true_idle(rec, now_ts)
+        ]
+        if not due:
+            return 0
+
+        cpa = self._cpa_client_provider()
+        try:
+            creds = await cpa.list_codex_credentials(include_proxy_url=False)
+        except Exception:
+            creds = []
+        cred_map = {str(c.get("name")): c for c in creds if c.get("name")}
+        errors: list[str] = []
+
+        for name, rec in due:
+            cred = cred_map.get(name)
+            try:
+                await self._release_true_idle_account(
+                    cpa,
+                    cred,
+                    rec,
+                    st.policy,
+                    now_ts,
+                    st,
+                    message="真静置定时结束，已恢复此前调度",
+                    restore_routing=True,
+                )
+            except Exception as exc:
+                errors.append(f"{name}: {exc}")
+
+        if errors:
+            st.last_error = "; ".join(errors)
+        await self.store.save_protection_state(st)
+        return len(due)
+
+    async def set_true_idle_batch(
+        self,
+        cpa_names: list[str],
+        *,
+        hours: float,
+        reason: str = "手动真静置",
+        restore_routing: bool = True,
+    ) -> dict[str, Any]:
+        names = [n.strip() for n in cpa_names if n and n.strip()]
+        if not names:
+            return self.get_snapshot()
+
+        await self.expire_due_true_idle()
+        cpa = self._cpa_client_provider()
+        creds = await cpa.list_codex_credentials(include_proxy_url=False)
+        cred_map = {str(c.get("name")): c for c in creds if c.get("name")}
+        st = self.store.get_protection_state()
+        now_ts = self._now()
+        errors: list[str] = []
+
+        for name in names:
+            rec = self._ensure_record(st, name)
+            cred = cred_map.get(name)
+            if hours <= 0:
+                if not is_account_in_true_idle(rec, now_ts) and rec.true_idle_until is None:
+                    continue
+                try:
+                    await self._release_true_idle_account(
+                        cpa,
+                        cred,
+                        rec,
+                        st.policy,
+                        now_ts,
+                        st,
+                        message="已手动提前解除真静置",
+                        restore_routing=restore_routing,
+                    )
+                except Exception as exc:
+                    errors.append(f"{name}: {exc}")
+                continue
+
+            rec.true_idle_started_at = datetime.fromtimestamp(now_ts, tz=timezone.utc).isoformat()
+            rec.true_idle_until = datetime.fromtimestamp(
+                now_ts + float(hours) * 3600.0,
+                tz=timezone.utc,
+            ).isoformat()
+            rec.true_idle_reason = (reason or "手动真静置").strip()[:160]
+            rec.true_idle_pre_disabled = bool(cred.get("disabled")) if cred else False
+            rec.true_idle_disable_applied = False
+            rec.true_idle_disable_error = None
+            rec.true_idle_request_baseline = rec.last_seen_request_total
+
+            if cred is not None and not rec.true_idle_pre_disabled:
+                try:
+                    await cpa.patch_credential_disabled(name, True)
+                    cred["disabled"] = True
+                    rec.true_idle_disable_applied = True
+                except Exception as exc:
+                    rec.true_idle_disable_applied = False
+                    rec.true_idle_disable_error = str(exc)[:200]
+                    errors.append(f"{name}: {exc}")
+            elif rec.true_idle_pre_disabled:
+                rec.true_idle_disable_error = "账号在 CPA 中已为禁用状态，不重复写入"
+
+            self._append_event(
+                st,
+                ProtectionEvent(
+                    cpa_name=name,
+                    category="true_idle",
+                    kind="entered",
+                    message=(
+                        f"进入真静置 {hours:g}h（{rec.true_idle_reason}）"
+                        if rec.true_idle_disable_applied
+                        else f"真静置 {hours:g}h 未生效：{rec.true_idle_disable_error or '未知原因'}"
+                    ),
+                ),
+            )
 
         st.last_error = "; ".join(errors) if errors else None
         await self.store.save_protection_state(st)
@@ -1730,6 +1972,7 @@ class ProtectionEngine:
         async with self._lock_quota:
             self._quota_running = True
             try:
+                await self.expire_due_true_idle()
                 cpa = self._cpa_client_provider()
                 creds = await cpa.list_codex_credentials(include_proxy_url=False)
                 if cpa_names:
@@ -2000,7 +2243,7 @@ class ProtectionEngine:
                             cpa_name=cpa_name,
                             category="cooldown",
                             kind="entered",
-                            message=f"窗口内 529={window_hits} 次 ≥ {cd_threshold} → 进入 {pol.cooldown.hours}h 静置隔离",
+                            message=f"窗口内 529={window_hits} 次 ≥ {cd_threshold} → 进入 {pol.cooldown.hours}h 低优先",
                         ),
                     )
                 try:
@@ -2171,9 +2414,13 @@ class ProtectionEngine:
                         skipped_free += 1
                         continue
                     existing = st.accounts.get(name)
+                    if target_set is None and is_account_in_true_idle(existing, now_ts):
+                        skipped_cooldown += 1
+                        self._push_log(f"[真静置] {name} 中，跳过探针唤醒")
+                        continue
                     if target_set is None and pol.cooldown.skip_probes_in_cooldown and is_account_in_cooldown(existing, now_ts):
                         skipped_cooldown += 1
-                        self._push_log(f"[静置保护] {name} 冷却中，跳过探针唤醒")
+                        self._push_log(f"[低优先] {name} 冷却中，跳过探针唤醒")
                         continue
                     if target_set is None and is_account_quota_throttled(existing, now_ts):
                         skipped_quota += 1
@@ -2189,7 +2436,7 @@ class ProtectionEngine:
                 self._progress["total"] = total_steps
                 self._progress["done"] = 0
                 self._push_log(
-                    f"目标账号 {len(scoped)} 个（跳过 Free {skipped_free} / 静置 {skipped_cooldown} / 额度休眠 {skipped_quota}）"
+                    f"目标账号 {len(scoped)} 个（跳过 Free {skipped_free} / 低优先 {skipped_cooldown} / 额度休眠 {skipped_quota}）"
                 )
 
                 # Phase 1: Audio probe
@@ -2359,7 +2606,7 @@ class ProtectionEngine:
                                     cpa_name=name,
                                     category="cooldown",
                                     kind="entered",
-                                    message=f"进入 {pol.cooldown.hours}h 静置隔离（{reason_text}）",
+                                    message=f"进入 {pol.cooldown.hours}h 低优先（{reason_text}）",
                                 ),
                             )
                     else:
@@ -2402,7 +2649,7 @@ class ProtectionEngine:
 
                 st.last_health_run_at = utc_now_iso()
                 st.last_health_summary = (
-                    f"巡检 {len(scoped)} 号（跳过 Free {skipped_free} / 静置 {skipped_cooldown} / 额度休眠 {skipped_quota}），"
+                    f"巡检 {len(scoped)} 号（跳过 Free {skipped_free} / 低优先 {skipped_cooldown} / 额度休眠 {skipped_quota}），"
                     f"降权 {len(degraded_notes)}，恢复 {len(recovered_notes)}"
                 )
                 st.last_error = "; ".join(errors) if errors else None
