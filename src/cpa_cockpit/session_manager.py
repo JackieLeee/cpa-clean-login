@@ -50,6 +50,11 @@ from .protection_engine import (
 from .proxies import compute_proxy_occupancy, normalize_proxy_url_key, probe_proxies_batch
 from .proxy_scoring import score_all_proxies
 from .storage import StateStore, make_account_key
+from .token_importer import (
+    build_cpa_credential_json,
+    parse_token_import_payload,
+    to_public_preview,
+)
 
 
 class SessionError(Exception):
@@ -824,6 +829,218 @@ class SessionManager:
             pass
         st.dot_bridge = st.dot_bridge.model_copy(update={"active_cpa_name": None})
         await self.store.save_protection_state(st)
+
+    async def preview_token_import(self, req: Any) -> dict[str, Any]:
+        """Parse Sub2API / CPA / raw token payloads into a safe preview (never returns raw tokens)."""
+        raw_files = [{"filename": f.filename, "content": f.content} for f in (req.files or [])]
+        parsed = parse_token_import_payload(text=req.text, files=raw_files)
+        items = parsed["items"]
+
+        existing_names: set[str] = set()
+        account_id_to_name: dict[str, str] = {}
+        try:
+            creds = await self.get_cached_codex_credentials(include_proxy_url=False)
+            for c in creds:
+                cname = str(c.get("name") or "").strip()
+                if cname:
+                    existing_names.add(cname)
+                aid = str(c.get("account_id") or "").strip()
+                if aid and cname:
+                    account_id_to_name[aid] = cname
+        except Exception:
+            pass
+
+        previews = []
+        for item in items:
+            matched_name = (
+                account_id_to_name.get(item.account_id)
+                if item.account_id
+                else None
+            ) or (item.suggested_name if item.suggested_name in existing_names else None)
+            previews.append(
+                to_public_preview(
+                    item,
+                    exists=bool(matched_name),
+                    existing_cpa_name=matched_name,
+                )
+            )
+        return {
+            "items": previews,
+            "skipped": parsed["skipped"],
+            "total": len(previews),
+        }
+
+    async def execute_token_import(self, req: Any) -> dict[str, Any]:
+        """Upload parsed Sub2API / CPA / raw token accounts into CPA and register local bindings."""
+        raw_files = [{"filename": f.filename, "content": f.content} for f in (req.files or [])]
+        parsed = parse_token_import_payload(text=req.text, files=raw_files)
+        items = parsed["items"]
+        if not items:
+            return {
+                "ok": True,
+                "imported": 0,
+                "skipped": len(parsed["skipped"]),
+                "failed": 0,
+                "results": [],
+                "parse_skipped": parsed["skipped"],
+            }
+
+        cpa = self.get_cpa_client()
+        existing_creds: list[dict[str, Any]] = []
+        existing_names: set[str] = set()
+        account_id_to_name: dict[str, str] = {}
+        try:
+            existing_creds = await self.get_cached_codex_credentials(include_proxy_url=True)
+            for c in existing_creds:
+                cname = str(c.get("name") or "").strip()
+                if cname:
+                    existing_names.add(cname)
+                aid = str(c.get("account_id") or "").strip()
+                if aid and cname:
+                    account_id_to_name[aid] = cname
+        except Exception:
+            existing_creds = []
+
+        proxies = self.store.list_proxies()
+        proxy_by_id = {p.id: p for p in proxies}
+        url_to_proxy = {
+            normalize_proxy_url_key(p.build_url(redact=False)): p
+            for p in proxies
+        }
+        auto_queue: list[Any] = []
+        if req.proxy_mode == "auto_clean" and proxies:
+            occupancy = compute_proxy_occupancy(proxies, self.store.list_accounts(), existing_creds)
+            scores, _ = score_all_proxies(proxies, occupancy)
+            enabled_proxies = [p for p in proxies if getattr(p, "enabled", True)]
+            free = [p for p in enabled_proxies if len(occupancy.get(p.id) or []) == 0]
+            pool = free if free else enabled_proxies
+            pool.sort(
+                key=lambda p: (
+                    1 if (scores.get(p.id) and scores[p.id].reachable) else 0,
+                    -(len(occupancy.get(p.id) or [])),
+                    float(scores[p.id].total) if scores.get(p.id) else 0.0,
+                ),
+                reverse=True,
+            )
+            auto_queue = list(pool)
+
+        fixed_proxy = proxy_by_id.get(req.fixed_proxy_id) if (req.proxy_mode == "fixed" and req.fixed_proxy_id) else None
+        default_os = self.store.get_config().default_os
+        results: list[dict[str, Any]] = []
+        imported_count = 0
+        skipped_count = 0
+        failed_count = 0
+
+        for item in items:
+            matched_name = (
+                account_id_to_name.get(item.account_id)
+                if item.account_id
+                else None
+            ) or (item.suggested_name if item.suggested_name in existing_names else None)
+
+            if matched_name and req.skip_existing:
+                skipped_count += 1
+                results.append(
+                    {
+                        "suggested_name": item.suggested_name,
+                        "label": item.label,
+                        "email": item.email,
+                        "status": "skipped",
+                        "reason": f"已存在相同账号 ({matched_name})",
+                    }
+                )
+                continue
+
+            assigned_proxy = None
+            proxy_url: str | None = None
+            if req.proxy_mode == "auto_clean":
+                if auto_queue:
+                    assigned_proxy = auto_queue.pop(0)
+                    proxy_url = assigned_proxy.build_url(redact=False)
+            elif req.proxy_mode == "fixed":
+                if fixed_proxy is not None:
+                    assigned_proxy = fixed_proxy
+                    proxy_url = fixed_proxy.build_url(redact=False)
+            elif req.proxy_mode == "keep_json":
+                proxy_url = item.proxy_url
+                if proxy_url:
+                    assigned_proxy = url_to_proxy.get(normalize_proxy_url_key(proxy_url))
+
+            prio = 500 if req.fast_drain else item.priority
+            wt = 100 if req.fast_drain else item.weight
+            cpa_json = build_cpa_credential_json(
+                item,
+                proxy_url=proxy_url,
+                websockets=bool(req.enable_websockets),
+                priority=prio,
+                weight=wt,
+            )
+
+            try:
+                await cpa.upload_codex_credential(item.suggested_name, cpa_json)
+            except Exception as exc:
+                failed_count += 1
+                results.append(
+                    {
+                        "suggested_name": item.suggested_name,
+                        "label": item.label,
+                        "email": item.email,
+                        "status": "failed",
+                        "error": str(exc),
+                    }
+                )
+                continue
+
+            existing_names.add(item.suggested_name)
+            if item.account_id:
+                account_id_to_name[item.account_id] = item.suggested_name
+
+            rec = AccountRecord(
+                account_key=make_account_key("codex", item.suggested_name),
+                provider="codex",
+                cpa_name=item.suggested_name,
+                email=item.email,
+                account_id=item.account_id,
+                proxy_id=assigned_proxy.id if assigned_proxy else None,
+                os_family=default_os,
+            )
+            await self.store.save_account(rec)
+
+            if req.fast_drain:
+                try:
+                    await self.protection.set_fast_drain([item.suggested_name], True)
+                except Exception:
+                    pass
+            if req.dot_enabled:
+                try:
+                    await self.protection.set_account_dot_enabled([item.suggested_name], True)
+                except Exception:
+                    pass
+
+            imported_count += 1
+            results.append(
+                {
+                    "suggested_name": item.suggested_name,
+                    "label": item.label,
+                    "email": item.email,
+                    "account_id": item.account_id,
+                    "plan_type": item.plan_type,
+                    "proxy_label": assigned_proxy.label if assigned_proxy else (redact_proxy_secrets(proxy_url) if proxy_url else None),
+                    "fast_drain": bool(req.fast_drain),
+                    "dot_enabled": bool(req.dot_enabled),
+                    "status": "imported",
+                }
+            )
+
+        self.invalidate_cpa_cache()
+        return {
+            "ok": True,
+            "imported": imported_count,
+            "skipped": skipped_count,
+            "failed": failed_count,
+            "results": results,
+            "parse_skipped": parsed["skipped"],
+        }
 
     async def list_merged_accounts(self) -> dict[str, Any]:
         """Merge live CPA Codex credentials with local CPA Cockpit bindings."""

@@ -1018,6 +1018,27 @@ class AccountFastDrainRequest(BaseModel):
     cpa_names: list[str] | None = None
 
 
+class TokenImportFileItem(BaseModel):
+    filename: str = ""
+    content: str = ""
+
+
+class TokenImportPreviewRequest(BaseModel):
+    text: str | None = None
+    files: list[TokenImportFileItem] = Field(default_factory=list)
+
+
+class TokenImportExecuteRequest(BaseModel):
+    text: str | None = None
+    files: list[TokenImportFileItem] = Field(default_factory=list)
+    proxy_mode: Literal["auto_clean", "keep_json", "fixed", "none"] = "auto_clean"
+    fixed_proxy_id: str | None = None
+    enable_websockets: bool = True
+    fast_drain: bool = False
+    dot_enabled: bool = False
+    skip_existing: bool = True
+
+
 class SafetyApplyRequest(BaseModel):
     harden_cockpit: bool = True
     enable_websockets: bool = True

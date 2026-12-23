@@ -2979,6 +2979,180 @@ async function loadVaultEntryIntoWorkspace(email, { syncTotp = true } = {}) {
   }
 }
 
+function openTokenImportModal() {
+  const proxyOpts = (state.proxies || [])
+    .map((p) => `<option value="${escapeHtml(p.id)}">${escapeHtml(p.label)} (${escapeHtml(p.host || '')}:${escapeHtml(p.port || '')})</option>`)
+    .join('');
+
+  openModal(
+    '导入 Sub2API / CPA 凭据（无需邮箱密码）',
+    `
+    <div style="display:flex;flex-direction:column;gap:12px;">
+      <p class="muted" style="font-size:12px;margin:0;">
+        支持 <strong>Sub2API 导出 JSON</strong>、<strong>CPA 凭据 JSON</strong>、<strong>Codex CLI auth.json</strong> 及 <strong>裸 Token JSON / JSONL</strong>。没有邮箱或密码也可导入，系统会自动从 JWT 解码 <code>account_id</code>、套餐与过期时间。
+      </p>
+      <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
+        <input type="file" id="tiFileInput" accept=".json,.txt,.jsonl" multiple style="width:auto;">
+        <span id="tiFileCount" class="pill pill-muted pill-xs">未选择文件</span>
+      </div>
+      <label style="display:flex;flex-direction:column;gap:4px;">
+        <span class="muted" style="font-size:12px;">或直接粘贴 JSON / JSON 数组 / JSONL（可与文件同时使用）</span>
+        <textarea id="tiTextInput" rows="5" spellcheck="false" placeholder='粘贴 Sub2API 导出 JSON、CPA {"type":"codex","access_token":"...","refresh_token":"..."} 或裸 Token JSON...'></textarea>
+      </label>
+      <div class="form-grid-2">
+        <label>
+          <span>出口代理分配策略</span>
+          <select id="tiProxyMode">
+            <option value="auto_clean">自动分配最干净的空闲 Clash 代理</option>
+            <option value="keep_json">保留 JSON 自带的 proxy_url</option>
+            <option value="fixed">统一指定代理节点</option>
+            <option value="none">暂不绑定代理</option>
+          </select>
+        </label>
+        <label id="tiFixedProxyWrap" class="hidden">
+          <span>指定代理节点</span>
+          <select id="tiFixedProxySelect">${proxyOpts || '<option value="">暂无代理节点</option>'}</select>
+        </label>
+      </div>
+      <div style="display:flex;gap:14px;flex-wrap:wrap;font-size:12.5px;">
+        <label class="inline-check"><input type="checkbox" id="tiWsCb" checked><span>默认开启 WebSockets</span></label>
+        <label class="inline-check"><input type="checkbox" id="tiSkipExistingCb" checked><span>跳过已存在账号</span></label>
+        <label class="inline-check"><input type="checkbox" id="tiFastDrainCb"><span>导入为 ⚡ 速刷号 (P:500)</span></label>
+        <label class="inline-check"><input type="checkbox" id="tiDotEnabledCb"><span>同时授权 🟣 ChatGPT Dot</span></label>
+      </div>
+      <div class="btn-row" style="justify-content:flex-end;gap:8px;">
+        <button type="button" class="btn btn-secondary btn-sm" id="tiPreviewBtn">解析预览</button>
+        <button type="button" class="btn btn-primary btn-sm" id="tiImportBtn" disabled>确认导入到 CPA</button>
+      </div>
+      <div id="tiPreviewWrap"></div>
+    </div>
+    `,
+    (root) => {
+      const fileInp = root.querySelector('#tiFileInput');
+      const fileCountEl = root.querySelector('#tiFileCount');
+      const textInp = root.querySelector('#tiTextInput');
+      const proxyModeSel = root.querySelector('#tiProxyMode');
+      const fixedWrap = root.querySelector('#tiFixedProxyWrap');
+      const fixedSel = root.querySelector('#tiFixedProxySelect');
+      const previewBtn = root.querySelector('#tiPreviewBtn');
+      const importBtn = root.querySelector('#tiImportBtn');
+      const previewWrap = root.querySelector('#tiPreviewWrap');
+
+      const readPayload = async () => {
+        const files = [];
+        for (const f of Array.from(fileInp?.files || [])) {
+          const content = await f.text();
+          files.push({ filename: f.name, content });
+        }
+        return { text: textInp?.value || '', files };
+      };
+
+      fileInp?.addEventListener('change', () => {
+        const n = fileInp.files?.length || 0;
+        if (fileCountEl) {
+          fileCountEl.textContent = n ? `已选 ${n} 个文件` : '未选择文件';
+          fileCountEl.className = n ? 'pill pill-info pill-xs' : 'pill pill-muted pill-xs';
+        }
+      });
+
+      proxyModeSel?.addEventListener('change', () => {
+        if (fixedWrap) fixedWrap.classList.toggle('hidden', proxyModeSel.value !== 'fixed');
+      });
+
+      const renderPreview = (data) => {
+        const items = data.items || [];
+        const skipped = data.skipped || [];
+        if (!items.length) {
+          importBtn.disabled = true;
+          const skHtml = skipped.length
+            ? `<div class="muted" style="font-size:11.5px;margin-top:6px;">跳过明细：${skipped.map((s) => `${escapeHtml(s.source)}: ${escapeHtml(s.reason)}`).join('；')}</div>`
+            : '';
+          previewWrap.innerHTML = `<div class="alert alert-warn">未解析到可导入的 OpenAI / Codex 令牌账号。${skHtml}</div>`;
+          return;
+        }
+        importBtn.disabled = false;
+        const rows = items.map((it) => {
+          const tokFlags = [
+            it.has_access_token ? 'AT' : '',
+            it.has_refresh_token ? 'RT' : '',
+            it.has_id_token ? 'ID' : '',
+          ].filter(Boolean).join('/');
+          const warnHtml = (it.warnings || []).length
+            ? `<div class="muted" style="font-size:10.5px;">${escapeHtml(it.warnings.join(' · '))}</div>`
+            : '';
+          return `<tr>
+            <td><span class="pill pill-muted pill-xs">${escapeHtml(it.source_format)}</span></td>
+            <td><strong>${escapeHtml(it.label)}</strong><div class="muted" style="font-size:10.5px;">${escapeHtml(it.suggested_name)}</div>${warnHtml}</td>
+            <td>${escapeHtml(it.plan_type || '-')}</td>
+            <td><code>${escapeHtml(tokFlags || '-')}</code></td>
+            <td>${it.exists ? `<span class="pill pill-warn pill-xs" title="${escapeHtml(it.existing_cpa_name || '')}">已存在</span>` : '<span class="pill pill-ok pill-xs">新账号</span>'}</td>
+          </tr>`;
+        }).join('');
+        const skipBanner = skipped.length
+          ? `<div class="muted" style="font-size:11.5px;margin-top:6px;">已跳过 ${skipped.length} 条：${skipped.slice(0, 6).map((s) => `${escapeHtml(s.source)}(${escapeHtml(s.reason)})`).join('，')}${skipped.length > 6 ? '…' : ''}</div>`
+          : '';
+        previewWrap.innerHTML = `<div class="dot-usage-table-wrap" style="max-height:260px;overflow:auto;"><table class="dot-usage-table">
+          <thead><tr><th>格式</th><th>标识 / 文件名</th><th>套餐</th><th>令牌</th><th>状态</th></tr></thead>
+          <tbody>${rows}</tbody>
+        </table></div>${skipBanner}`;
+      };
+
+      previewBtn?.addEventListener('click', async () => {
+        previewBtn.disabled = true;
+        previewBtn.textContent = '解析中...';
+        try {
+          const payload = await readPayload();
+          const res = await api('/api/accounts/import-tokens/preview', { method: 'POST', body: payload });
+          renderPreview(res);
+        } catch (err) {
+          showToast(`解析失败：${err.message}`, true);
+        } finally {
+          previewBtn.disabled = false;
+          previewBtn.textContent = '解析预览';
+        }
+      });
+
+      importBtn?.addEventListener('click', async () => {
+        importBtn.disabled = true;
+        importBtn.textContent = '导入中...';
+        try {
+          const payload = await readPayload();
+          const res = await api('/api/accounts/import-tokens', {
+            method: 'POST',
+            body: {
+              ...payload,
+              proxy_mode: proxyModeSel?.value || 'auto_clean',
+              fixed_proxy_id: fixedSel?.value || null,
+              enable_websockets: Boolean(root.querySelector('#tiWsCb')?.checked),
+              skip_existing: Boolean(root.querySelector('#tiSkipExistingCb')?.checked),
+              fast_drain: Boolean(root.querySelector('#tiFastDrainCb')?.checked),
+              dot_enabled: Boolean(root.querySelector('#tiDotEnabledCb')?.checked),
+            },
+          });
+          showToast(`导入完成：成功 ${res.imported} · 跳过 ${res.skipped} · 失败 ${res.failed}`, res.failed > 0 && res.imported === 0);
+          const resultRows = (res.results || []).map((r) => {
+            const cls = r.status === 'imported' ? 'pill-ok' : r.status === 'skipped' ? 'pill-warn' : 'pill-danger';
+            const note = r.status === 'imported'
+              ? (r.proxy_label ? `代理 ${escapeHtml(r.proxy_label)}` : '未绑代理')
+              : escapeHtml(r.reason || r.error || '');
+            return `<tr><td><strong>${escapeHtml(r.label || r.suggested_name)}</strong></td><td><span class="pill ${cls} pill-xs">${escapeHtml(r.status)}</span></td><td>${note}</td></tr>`;
+          }).join('');
+          previewWrap.innerHTML = `<div class="dot-usage-table-wrap" style="max-height:240px;overflow:auto;"><table class="dot-usage-table">
+            <thead><tr><th>账号</th><th>结果</th><th>说明</th></tr></thead>
+            <tbody>${resultRows}</tbody>
+          </table></div>`;
+          await Promise.all([loadAccounts({ refreshProtection: true }), dotCtrl?.load().catch(() => {})]);
+        } catch (err) {
+          showToast(`导入失败：${err.message}`, true);
+        } finally {
+          importBtn.disabled = false;
+          importBtn.textContent = '确认导入到 CPA';
+        }
+      });
+    }
+  );
+}
+
 function openVaultManagerModal() {
   const rows = state.vaultList.length
     ? state.vaultList
@@ -4060,6 +4234,7 @@ function bindEvents() {
     }
   });
   $('openVaultModalBtn').addEventListener('click', openVaultManagerModal);
+  $('openTokenImportModalBtn')?.addEventListener('click', openTokenImportModal);
   $('wsOpenVaultBtn').addEventListener('click', openVaultManagerModal);
   $('syncQuotasBtn')?.addEventListener('click', async () => {
     const btn = $('syncQuotasBtn');

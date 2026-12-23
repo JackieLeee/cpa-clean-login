@@ -60,6 +60,8 @@ from .models import (
     SafetyApplyRequest,
     SavedAccountCredential,
     SettingsUpdateRequest,
+    TokenImportExecuteRequest,
+    TokenImportPreviewRequest,
     TotpRequest,
     VaultImportRequest,
     VaultParseRequest,
@@ -529,6 +531,14 @@ def create_app(
             )
         except (ValueError, FileNotFoundError, PermissionError, OSError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/accounts/import-tokens/preview", dependencies=[Depends(require_admin)])
+    async def api_accounts_import_tokens_preview(body: TokenImportPreviewRequest) -> dict[str, Any]:
+        return await manager.preview_token_import(body)
+
+    @app.post("/api/accounts/import-tokens", dependencies=[Depends(require_admin)])
+    async def api_accounts_import_tokens(body: TokenImportExecuteRequest) -> dict[str, Any]:
+        return await manager.execute_token_import(body)
 
     @app.post("/api/accounts/fast-drain-batch", dependencies=[Depends(require_admin)])
     async def api_accounts_fast_drain_batch(body: AccountFastDrainRequest) -> dict[str, Any]:

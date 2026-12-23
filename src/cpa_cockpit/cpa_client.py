@@ -635,6 +635,27 @@ class CPAClient:
                 raise CPAClientError("Unexpected credential payload")
             return data
 
+    async def upload_codex_credential(self, name: str, payload: dict[str, Any]) -> dict[str, Any]:
+        """Upload a Codex credential JSON to CPA v8 (falling back to v0 auth-files on 404/405)."""
+        clean_name = (name or "").strip()
+        if not clean_name or not clean_name.lower().endswith(".json") or "/" in clean_name or "\\" in clean_name:
+            raise CPAClientError("Credential name must be a safe .json filename")
+        async with self._client() as client:
+            resp = await client.post(
+                "/v8/management/credentials",
+                params={"name": clean_name},
+                json=payload,
+            )
+            if resp.status_code in (404, 405):
+                resp = await client.post(
+                    "/v0/management/auth-files",
+                    params={"name": clean_name},
+                    json=payload,
+                )
+            if resp.status_code >= 400:
+                raise CPAClientError(_extract_error_message(resp), status_code=resp.status_code)
+            return resp.json() if resp.content else {"ok": True, "name": clean_name}
+
     async def clear_session_affinity(self, name: str) -> dict[str, Any]:
         """Clear sticky session-affinity bindings for a credential (URL-encodes `+` safely)."""
         clean_name = (name or "").strip()
