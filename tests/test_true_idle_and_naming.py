@@ -271,6 +271,34 @@ async def test_true_idle_release_retries_after_prior_failure(tmp_store: StateSto
 
 
 @pytest.mark.asyncio
+async def test_failed_manual_early_release_retries_before_original_end(tmp_store: StateStore) -> None:
+    mock = _MockCPA()
+    now_box = {"ts": datetime(2026, 6, 1, 12, 0, tzinfo=timezone.utc).timestamp()}
+    engine = ProtectionEngine(tmp_store, lambda: mock, now_fn=lambda: now_box["ts"])  # type: ignore[arg-type]
+
+    await engine.set_true_idle_batch(["a.json"], hours=48, reason="start")
+    assert mock.creds[0]["disabled"] is True
+    active = tmp_store.get_protection_state().accounts["a.json"]
+    assert active.true_idle_disable_applied is True
+    assert is_account_in_true_idle(active, now_box["ts"])
+
+    mock.patch_raises_once = RuntimeError("fail manual re-enable")
+    await engine.set_true_idle_batch(["a.json"], hours=0, restore_routing=False)
+    pending = tmp_store.get_protection_state().accounts["a.json"]
+    assert pending.true_idle_release_pending is True
+    assert is_account_in_true_idle(pending, now_box["ts"])
+    assert mock.creds[0]["disabled"] is True
+
+    now_box["ts"] += 3600
+    assert await engine.expire_due_true_idle() == 1
+    assert ("a.json", False) in mock.patch_calls
+    assert mock.creds[0]["disabled"] is False
+    done = tmp_store.get_protection_state().accounts["a.json"]
+    assert done.true_idle_release_pending is False
+    assert done.true_idle_until is None
+
+
+@pytest.mark.asyncio
 async def test_new_timed_true_idle_after_failed_release_keeps_window(tmp_store: StateStore) -> None:
     """Regression: renewing true idle must not clear a new window via stale release_pending."""
     mock = _MockCPA()

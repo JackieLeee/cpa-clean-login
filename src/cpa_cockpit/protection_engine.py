@@ -409,10 +409,10 @@ def account_needs_true_idle_release(
 ) -> bool:
     if rec is None:
         return False
-    if is_account_in_true_idle(rec, now_ts):
-        return False
     if rec.true_idle_release_pending:
         return True
+    if is_account_in_true_idle(rec, now_ts):
+        return False
     return rec.true_idle_until is not None
 
 
