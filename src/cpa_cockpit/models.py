@@ -611,6 +611,7 @@ ProtectionVerdictState = Literal[
     "requires_sign_in",
     "fast_drain",
     "locked",
+    "true_idle",
     "cooldown",
     "quota_brake",
     "health_degraded",
@@ -621,6 +622,7 @@ ProtectionEventCategory = Literal[
     "routing",
     "quota",
     "cooldown",
+    "true_idle",
     "overload_529",
     "health",
     "audit",
@@ -939,6 +941,15 @@ class ProtectionAccountRecord(BaseModel):
     cooldown_started_at: str | None = None
     cooldown_until: str | None = None
     cooldown_reason: str | None = None
+    # Timed true idle (CPA credential disabled for duration; separate from low-priority cooldown)
+    true_idle_started_at: str | None = None
+    true_idle_until: str | None = None
+    true_idle_reason: str | None = None
+    true_idle_pre_disabled: bool = False
+    true_idle_disable_applied: bool = False
+    true_idle_disable_error: str | None = None
+    true_idle_release_pending: bool = False
+    true_idle_request_baseline: int | None = None
     # Health probes
     audio_status: AudioProbeStatus | None = None
     audio_http_status: int | None = None
@@ -1005,7 +1016,14 @@ class ProtectionInspectRequest(BaseModel):
 class ProtectionCooldownBatchRequest(BaseModel):
     cpa_names: list[str] = Field(min_length=1)
     hours: float = Field(ge=0.0, le=720.0)
-    reason: str = "手动静置"
+    reason: str = "手动低优先"
+    restore_routing: bool = True
+
+
+class ProtectionTrueIdleBatchRequest(BaseModel):
+    cpa_names: list[str] = Field(min_length=1)
+    hours: float = Field(ge=0.0, le=720.0)
+    reason: str = "手动真静置"
     restore_routing: bool = True
 
 

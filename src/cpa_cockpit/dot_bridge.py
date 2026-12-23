@@ -341,7 +341,7 @@ def pick_best_dot_account(
         if rec is None or not rec.dot_enabled:
             continue
         dec = compute_account_verdict(cred, rec, policy, now_ts)
-        if dec.state in ("disabled", "requires_sign_in", "cooldown", "quota_brake"):
+        if dec.state in ("disabled", "requires_sign_in", "true_idle", "cooldown", "quota_brake"):
             continue
         is_pref = 1 if (preferred_name and name == preferred_name) else 0
         is_fd = 1 if rec.fast_drain else 0

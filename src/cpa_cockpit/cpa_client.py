@@ -500,6 +500,10 @@ class CPAClient:
         """Enable or disable per-credential websockets transport flag on CPA."""
         return await self.patch_credential_fields(name, {"websockets": bool(enabled)})
 
+    async def patch_credential_disabled(self, name: str, disabled: bool) -> dict[str, Any]:
+        """Enable or disable a credential for routing via PATCH /v8/management/credentials/fields."""
+        return await self.patch_credential_fields(name, {"disabled": bool(disabled)})
+
     async def patch_credential_routing(
         self,
         name: str,

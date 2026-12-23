@@ -29,7 +29,7 @@ LANE_LABELS: dict[str, str] = {
     "warning_5h": "5h 预警低优",
     "overload_529": "529 降权",
     "quota_brake": "额度休眠",
-    "cooldown": "静置隔离",
+    "cooldown": "低优先",
     "offline": "需续登 / 禁用",
 }
 

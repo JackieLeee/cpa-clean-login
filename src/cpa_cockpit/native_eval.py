@@ -558,9 +558,10 @@ class NativeEvalService:
             if not run_all and name not in target_set:
                 continue
             if run_all and pst is not None:
-                from .protection_engine import is_account_in_cooldown
+                from .protection_engine import is_account_in_cooldown, is_account_in_true_idle
 
-                if is_account_in_cooldown(pst.accounts.get(name), now_ts):
+                prec = pst.accounts.get(name)
+                if is_account_in_true_idle(prec, now_ts) or is_account_in_cooldown(prec, now_ts):
                     continue
             if name in self._running:
                 busy += 1
