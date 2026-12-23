@@ -206,6 +206,40 @@ def test_extract_multiline_grouped_secret() -> None:
     assert any(normalize_pending_secret(x) == NEW_SECRET for x in found)
 
 
+@pytest.mark.parametrize(
+    "blob",
+    [
+        "GEZD GNBV GY3T QOJQ GEZD GNBV GY3T QOJQ",
+        "gezd gnbv gy3t qojq gezd gnbv gy3t qojq",
+        "GEZD\tGNBV\tGY3T\tQOJQ\tGEZD\tGNBV\tGY3T\tQOJQ",
+        "GEZD-GNBV-GY3T-QOJQ-GEZD-GNBV-GY3T-QOJQ",
+        "GEZD GNBV GY3T QOJQ GEZD GNBV GY3T QOJQ COPY",
+    ],
+)
+def test_extract_one_line_eight_group_secret(blob: str) -> None:
+    found = extract_totp_candidates_from_text(blob)
+    assert [normalize_pending_secret(x) for x in found] == [NEW_SECRET]
+
+
+@pytest.mark.parametrize(
+    "blob",
+    [
+        "JBSW Y3DP EHPK 3PXP.",
+        "JBSW Y3DP EHPK 3PXP,",
+        "JBSW Y3DP EHPK 3PXP:",
+        "(JBSW Y3DP EHPK 3PXP)",
+    ],
+)
+def test_extract_grouped_secret_beside_punctuation(blob: str) -> None:
+    found = extract_totp_candidates_from_text(blob)
+    assert [normalize_pending_secret(x) for x in found] == [OLD_SECRET]
+
+
+def test_extract_no_shifted_fragment_after_copy_code() -> None:
+    found = extract_totp_candidates_from_text("JBSW Y3DP EHPK 3PXP COPY CODE")
+    assert [normalize_pending_secret(x) for x in found] == [OLD_SECRET]
+
+
 def test_extract_ignores_common_word_quad_runs() -> None:
     assert extract_totp_candidates_from_text("Please read THIS HELP PAGE NEXT TIME") == []
     assert extract_totp_candidates_from_text("THIS HELP PAGE NEXT") == []

@@ -68,6 +68,13 @@ def _is_b32_quad(token: str) -> bool:
     return all(ch.upper() in _B32_CHARS for ch in token)
 
 
+def _token_to_quad(token: str) -> str | None:
+    cleaned = token.strip().lstrip("([{\"'").rstrip(".,;:!?)]}\"'")
+    if _is_b32_quad(cleaned):
+        return cleaned
+    return None
+
+
 def _strip_markup(line: str) -> str:
     return re.sub(r"<[^>]*>", " ", line)
 
@@ -75,14 +82,19 @@ def _strip_markup(line: str) -> str:
 def _quads_on_line(line: str) -> list[str]:
     cleaned = _strip_markup(line)
     parts = [part for part in re.split(r"[\s\-]+", cleaned.strip()) if part]
-    return [part for part in parts if _is_b32_quad(part)]
+    quads: list[str] = []
+    for part in parts:
+        quad = _token_to_quad(part)
+        if quad is not None:
+            quads.append(quad)
+    return quads
 
 
 def _line_single_quad(line: str) -> str | None:
     parts = [part for part in re.split(r"[\s\-]+", _strip_markup(line).strip()) if part]
-    if len(parts) != 1 or not _is_b32_quad(parts[0]):
+    if len(parts) != 1:
         return None
-    return parts[0]
+    return _token_to_quad(parts[0])
 
 
 def _grouped_secret_is_plausible(groups: list[str]) -> bool:
@@ -117,37 +129,34 @@ def _try_add_grouped_run(groups: list[str], results: list[str], seen: set[str]) 
     results.append(norm)
 
 
+def _trailing_are_ui_quads(quads: list[str]) -> bool:
+    return bool(quads) and all(item.upper() in _COMMON_B32_QUADS for item in quads)
+
+
 def _candidate_windows_on_line(quads: list[str]) -> list[list[str]]:
     n = len(quads)
     if n < 4:
         return []
-    if n in (4, 8):
+
+    if quads[0].upper() in _COMMON_B32_QUADS:
+        wins: list[list[str]] = []
+        if n >= 5 and _grouped_secret_is_plausible(quads[1:5]):
+            wins.append(quads[1:5])
+        if n >= 9 and _grouped_secret_is_plausible(quads[1:9]) and _trailing_are_ui_quads(quads[9:]):
+            wins.append(quads[1:9])
+        return wins
+
+    if n == 4:
+        return [quads]
+    if n == 8:
         return [quads]
     if n == 5:
-        if quads[0].upper() in _COMMON_B32_QUADS:
-            return [quads[1:5]]
         return [quads[0:4]]
-    return [quads[0:4], quads[n - 4 : n]]
-
-
-def _window_is_plausible(groups: list[str], line_quads: list[str]) -> bool:
-    if not _grouped_secret_is_plausible(groups):
-        return False
-    n = len(line_quads)
-    if n <= 4:
-        return True
-    start = -1
-    for idx in range(n - 3):
-        if line_quads[idx : idx + 4] == groups:
-            start = idx
-            break
-    if start < 0:
-        return False
-    if start > 0 and groups[0].upper() in _COMMON_B32_QUADS:
-        return False
-    if start + 4 < n and groups[-1].upper() in _COMMON_B32_QUADS:
-        return False
-    return True
+    if n == 6 and quads[4].upper() in _COMMON_B32_QUADS:
+        return [quads[0:4]]
+    if n > 8 and _grouped_secret_is_plausible(quads[0:8]) and _trailing_are_ui_quads(quads[8:]):
+        return [quads[0:8]]
+    return []
 
 
 def _extract_grouped_base32_secrets(text: str) -> list[str]:
@@ -189,8 +198,6 @@ def _extract_grouped_base32_secrets(text: str) -> list[str]:
             continue
 
         for group in _candidate_windows_on_line(quads):
-            if not _window_is_plausible(group, quads):
-                continue
             _try_add_grouped_run(group, results, seen)
 
     return results
