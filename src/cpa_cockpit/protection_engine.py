@@ -409,9 +409,11 @@ def account_needs_true_idle_release(
 ) -> bool:
     if rec is None:
         return False
+    if is_account_in_true_idle(rec, now_ts):
+        return False
     if rec.true_idle_release_pending:
         return True
-    return rec.true_idle_until is not None and not is_account_in_true_idle(rec, now_ts)
+    return rec.true_idle_until is not None
 
 
 class TrueIdleReleaseError(RuntimeError):
@@ -1962,28 +1964,48 @@ class ProtectionEngine:
                     errors.append(f"{name}: {exc}")
                 continue
 
+            cockpit_owns_disable = bool(
+                rec.true_idle_release_pending or rec.true_idle_disable_applied
+            )
             rec.true_idle_started_at = datetime.fromtimestamp(now_ts, tz=timezone.utc).isoformat()
             rec.true_idle_until = datetime.fromtimestamp(
                 now_ts + float(hours) * 3600.0,
                 tz=timezone.utc,
             ).isoformat()
             rec.true_idle_reason = (reason or "手动真静置").strip()[:160]
-            rec.true_idle_pre_disabled = bool(cred.get("disabled")) if cred else False
-            rec.true_idle_disable_applied = False
             rec.true_idle_disable_error = None
+            rec.true_idle_release_pending = False
             rec.true_idle_request_baseline = rec.last_seen_request_total
 
-            if cred is not None and not rec.true_idle_pre_disabled:
-                try:
-                    await cpa.patch_credential_disabled(name, True)
-                    cred["disabled"] = True
+            if cockpit_owns_disable:
+                # CPA may still be disabled from an earlier cockpit true idle — not user pre-disabled.
+                if cred is not None and cred.get("disabled"):
                     rec.true_idle_disable_applied = True
-                except Exception as exc:
-                    rec.true_idle_disable_applied = False
-                    rec.true_idle_disable_error = str(exc)[:200]
-                    errors.append(f"{name}: {exc}")
-            elif rec.true_idle_pre_disabled:
-                rec.true_idle_disable_error = "账号在 CPA 中已为禁用状态，不重复写入"
+                elif cred is not None and not rec.true_idle_pre_disabled:
+                    try:
+                        await cpa.patch_credential_disabled(name, True)
+                        cred["disabled"] = True
+                        rec.true_idle_disable_applied = True
+                    except Exception as exc:
+                        rec.true_idle_disable_applied = False
+                        rec.true_idle_disable_error = str(exc)[:200]
+                        errors.append(f"{name}: {exc}")
+                else:
+                    rec.true_idle_disable_applied = bool(cred and cred.get("disabled"))
+            else:
+                rec.true_idle_pre_disabled = bool(cred.get("disabled")) if cred else False
+                rec.true_idle_disable_applied = False
+                if cred is not None and not rec.true_idle_pre_disabled:
+                    try:
+                        await cpa.patch_credential_disabled(name, True)
+                        cred["disabled"] = True
+                        rec.true_idle_disable_applied = True
+                    except Exception as exc:
+                        rec.true_idle_disable_applied = False
+                        rec.true_idle_disable_error = str(exc)[:200]
+                        errors.append(f"{name}: {exc}")
+                elif rec.true_idle_pre_disabled:
+                    rec.true_idle_disable_error = "账号在 CPA 中已为禁用状态，不重复写入"
 
             self._append_event(
                 st,

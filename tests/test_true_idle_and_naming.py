@@ -268,3 +268,73 @@ async def test_true_idle_release_retries_after_prior_failure(tmp_store: StateSto
     assert rec.true_idle_until is None
     assert rec.true_idle_release_pending is False
     assert rec.true_idle_disable_applied is False
+
+
+@pytest.mark.asyncio
+async def test_new_timed_true_idle_after_failed_release_keeps_window(tmp_store: StateStore) -> None:
+    """Regression: renewing true idle must not clear a new window via stale release_pending."""
+    mock = _MockCPA()
+    mock.creds[0]["disabled"] = True
+    mock.patch_raises_once = RuntimeError("reject first release")
+    now_box = {"ts": datetime(2026, 6, 1, 12, 0, tzinfo=timezone.utc).timestamp()}
+    engine = ProtectionEngine(tmp_store, lambda: mock, now_fn=lambda: now_box["ts"])  # type: ignore[arg-type]
+
+    past = datetime(2026, 6, 1, 10, 0, tzinfo=timezone.utc).isoformat()
+    st = tmp_store.get_protection_state()
+    st.accounts["a.json"] = ProtectionAccountRecord(
+        cpa_name="a.json",
+        true_idle_until=past,
+        true_idle_disable_applied=True,
+        true_idle_pre_disabled=False,
+    )
+    await tmp_store.save_protection_state(st)
+
+    assert await engine.expire_due_true_idle() == 0
+    failed = tmp_store.get_protection_state().accounts["a.json"]
+    assert failed.true_idle_release_pending is True
+    assert failed.true_idle_disable_applied is True
+    assert failed.true_idle_pre_disabled is False
+
+    await engine.set_true_idle_batch(["a.json"], hours=48, reason="renew")
+    renewed = tmp_store.get_protection_state().accounts["a.json"]
+    assert renewed.true_idle_release_pending is False
+    assert renewed.true_idle_pre_disabled is False
+    assert renewed.true_idle_disable_applied is True
+    assert is_account_in_true_idle(renewed, now_box["ts"])
+    assert mock.creds[0]["disabled"] is True
+
+    assert await engine.expire_due_true_idle() == 0
+    mid = tmp_store.get_protection_state().accounts["a.json"]
+    assert is_account_in_true_idle(mid, now_box["ts"])
+    assert mid.true_idle_disable_applied is True
+    assert mock.creds[0]["disabled"] is True
+
+    now_box["ts"] += 49 * 3600
+    assert await engine.expire_due_true_idle() == 1
+    assert mock.creds[0]["disabled"] is False
+    final = tmp_store.get_protection_state().accounts["a.json"]
+    assert final.true_idle_until is None
+    assert final.true_idle_release_pending is False
+
+
+@pytest.mark.asyncio
+async def test_renew_true_idle_does_not_overwrite_original_pre_disabled(tmp_store: StateStore) -> None:
+    mock = _MockCPA()
+    mock.creds[0]["disabled"] = True
+    engine = ProtectionEngine(tmp_store, lambda: mock)  # type: ignore[arg-type]
+    st = tmp_store.get_protection_state()
+    st.accounts["a.json"] = ProtectionAccountRecord(
+        cpa_name="a.json",
+        true_idle_pre_disabled=True,
+        true_idle_disable_applied=False,
+        true_idle_release_pending=True,
+        true_idle_until="2020-01-01T00:00:00+00:00",
+    )
+    await tmp_store.save_protection_state(st)
+
+    await engine.set_true_idle_batch(["a.json"], hours=24, reason="extend")
+    rec = tmp_store.get_protection_state().accounts["a.json"]
+    assert rec.true_idle_pre_disabled is True
+    assert rec.true_idle_release_pending is False
+    assert rec.true_idle_disable_applied is False
+    assert mock.patch_calls == []
