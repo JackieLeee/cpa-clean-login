@@ -223,17 +223,6 @@ def parse_xwininfo_largest_window(
     return best
 
 
-XVFB_MAX_WIDTH = 2560
-XVFB_MAX_HEIGHT = 1600
-
-
-def compute_virtual_screen_size(width: int, height: int) -> tuple[int, int]:
-    """Bound the Xvfb framebuffer to reduce RAM on headless hosts (VNC clip is separate)."""
-    w = max(int(width), 1280)
-    h = max(int(height), 820)
-    return min(w, XVFB_MAX_WIDTH), min(h, XVFB_MAX_HEIGHT)
-
-
 def detect_browser_window_geometry(
     display: str,
     max_w: int,
@@ -276,7 +265,8 @@ def _run_login_mode(
 ) -> None:
     width = int(payload.get("display_width", 1280))
     height = int(payload.get("display_height", 820))
-    xvfb_w, xvfb_h = compute_virtual_screen_size(width, height)
+    xvfb_w = max(width, 1920)
+    xvfb_h = max(height, 1200)
     vnc_port = find_free_loopback_port()
 
     xvfb_bin = shutil.which("Xvfb")
@@ -408,9 +398,7 @@ def _run_login_mode(
             page.on("load", lambda _p: publish_pages())
 
             geom = detect_browser_window_geometry(display_str, xvfb_w, xvfb_h, timeout=2.5)
-            win_w, win_h, win_x, win_y = geom if geom else (min(width, xvfb_w), min(height, xvfb_h), 0, 0)
-            win_w = min(win_w, xvfb_w)
-            win_h = min(win_h, xvfb_h)
+            win_w, win_h, win_x, win_y = geom if geom else (width, height, 0, 0)
 
             vnc_proc = subprocess.Popen(
                 [
@@ -722,7 +710,8 @@ def _run_standby_mode(
     """
     width = int(payload.get("display_width", 1280))
     height = int(payload.get("display_height", 820))
-    xvfb_w, xvfb_h = compute_virtual_screen_size(width, height)
+    xvfb_w = max(width, 1920)
+    xvfb_h = max(height, 1200)
 
     xvfb_bin = shutil.which("Xvfb")
     openbox_bin = shutil.which("openbox")

@@ -11,6 +11,7 @@ from cpa_cockpit.cpa_client import (
     CPAClient,
     CPAClientError,
     diff_new_credential,
+    hydrate_matched_credential,
     slim_credentials_for_reconcile,
 )
 
@@ -216,6 +217,32 @@ def test_slim_credentials_for_reconcile_strips_secrets() -> None:
         }
     ]
     assert diff_new_credential(slim, after)["name"] == "codex-b.json"
+
+
+def test_hydrate_matched_credential_restores_identity_fields() -> None:
+    before = slim_credentials_for_reconcile(
+        [{"name": "codex-a.json", "last_refresh": "2026-12-01", "proxy_url": "http://127.0.0.1:7890"}]
+    )
+    after_full = [
+        {"name": "codex-a.json", "last_refresh": "2026-12-01", "proxy_url": "http://127.0.0.1:7890"},
+        {
+            "name": "codex-new@example.com.json",
+            "proxy_url": "http://127.0.0.1:7892",
+            "last_refresh": "2026-12-18",
+            "email": "new@example.com",
+            "account_id": "acct-99",
+            "access_token": "must-not-appear-in-slim-diff",
+        },
+    ]
+    slim_after = slim_credentials_for_reconcile(after_full)
+    matched_slim = diff_new_credential(before, slim_after, expected_proxy_url="http://127.0.0.1:7892")
+    assert matched_slim is not None
+    assert matched_slim.get("email") is None
+    matched = hydrate_matched_credential(matched_slim, after_full)
+    assert matched is not None
+    assert matched["email"] == "new@example.com"
+    assert matched["account_id"] == "acct-99"
+    assert matched["access_token"] == "must-not-appear-in-slim-diff"
 
 
 def test_diff_new_credential() -> None:

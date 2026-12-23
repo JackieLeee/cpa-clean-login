@@ -1039,6 +1039,22 @@ def slim_credentials_for_reconcile(creds: list[dict[str, Any]]) -> list[dict[str
     return slim
 
 
+def hydrate_matched_credential(
+    matched: dict[str, Any] | None,
+    full_creds: list[dict[str, Any]],
+) -> dict[str, Any] | None:
+    """Reattach identity fields (email, account_id, etc.) dropped from slim diff inputs."""
+    if not matched:
+        return None
+    name = matched.get("name")
+    if not name:
+        return matched
+    for item in full_creds:
+        if item.get("name") == name:
+            return item
+    return matched
+
+
 def diff_new_credential(
     before: list[dict[str, Any]],
     after: list[dict[str, Any]],

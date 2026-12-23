@@ -3862,14 +3862,20 @@ function startSessionPolling() {
         showToast(doneMsg, doneSess.siwc_status === 'skipped_error' || doneSess.siwc_status === 'error');
         await Promise.all([loadAccounts(), loadProxies()]);
         clearInterval(state.pollTimer);
+        state.pollTimer = null;
         if (doneSess.auto_check_job_id) {
           watchAutoIdentityCheck(doneSess);
         }
-      } else if (['error', 'cancelled'].includes(res.session.status)) {
+        return;
+      }
+      if (['error', 'cancelled', 'done'].includes(res.session.status)) {
         clearInterval(state.pollTimer);
+        state.pollTimer = null;
+        return;
       }
     } catch {
       clearInterval(state.pollTimer);
+      state.pollTimer = null;
       return;
     }
     clearInterval(state.pollTimer);

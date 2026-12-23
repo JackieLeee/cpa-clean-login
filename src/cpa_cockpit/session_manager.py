@@ -19,6 +19,7 @@ from .cpa_client import (
     CPAClientError,
     diff_new_credential,
     extract_live_work_by_account,
+    hydrate_matched_credential,
     slim_credentials_for_reconcile,
 )
 from .cpa_config_editor import (
@@ -2519,10 +2520,13 @@ class SessionManager:
                         self.invalidate_cpa_cache()
                         return rt.state
 
-                    matched = diff_new_credential(
-                        rt.before_snapshot,
-                        slim_credentials_for_reconcile(after_creds),
-                        expected_proxy_url=rt.proxy_url,
+                    matched = hydrate_matched_credential(
+                        diff_new_credential(
+                            rt.before_snapshot,
+                            slim_credentials_for_reconcile(after_creds),
+                            expected_proxy_url=rt.proxy_url,
+                        ),
+                        after_creds,
                     )
                     rt.before_snapshot.clear()
                     if not matched:
