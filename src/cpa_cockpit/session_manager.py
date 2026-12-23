@@ -25,6 +25,7 @@ from .dot_bridge import DotBridgeClient, DotBridgeError, mask_api_key, pick_best
 from .identity import generate_pinned_identity, is_firefox_fingerprint, summarize_identity
 from .model_routing import evaluate_pool_routing
 from .native_eval import NativeEvalService
+from .oauth_callback import normalize_codex_oauth_redirect_url
 from .models import (
     AccountBindRequest,
     AccountRecord,
@@ -2318,6 +2319,12 @@ class SessionManager:
             rt.state.status = "callback_captured"
             rt.state.updated_at = utc_now_iso()
             cpa = self.get_cpa_client()
+
+            siwc_flow = rt.state.mode == "siwc_bind"
+            normalized = normalize_codex_oauth_redirect_url(redirect_url, siwc=siwc_flow)
+            if not normalized:
+                raise SessionError("Invalid OAuth callback URL", status_code=400)
+            redirect_url = normalized
 
             try:
                 await cpa.submit_oauth_callback(redirect_url=redirect_url, provider="codex")

@@ -27,6 +27,7 @@ from typing import Any
 from urllib.parse import urlparse
 
 from .browser_adapter import build_camoucat_launch_kwargs, import_camou_sync_api
+from .oauth_callback import is_codex_loopback_callback_url
 
 CALLBACK_CAPTURED_HTML = """<!doctype html>
 <html lang="zh-CN">
@@ -58,17 +59,8 @@ def emit_event(event: str, **payload: Any) -> None:
 
 
 def is_codex_callback_url(url: str) -> bool:
-    """Return True if URL is OpenAI's localhost:1455 OAuth callback."""
-    try:
-        parsed = urlparse(url)
-    except Exception:
-        return False
-    return (
-        parsed.scheme in ("http", "https")
-        and parsed.hostname in ("localhost", "127.0.0.1")
-        and parsed.port == 1455
-        and parsed.path.startswith("/auth/callback")
-    )
+    """Return True if URL is OpenAI's loopback port-1455 OAuth callback."""
+    return is_codex_loopback_callback_url(url)
 
 
 class _ReusableCallbackServer(ThreadingHTTPServer):
@@ -87,7 +79,10 @@ def start_local_callback_server(
     class _Handler(BaseHTTPRequestHandler):
         def do_GET(self) -> None:  # noqa: N802
             actual_port = int(self.server.server_address[1])
-            full_url = f"http://localhost:{actual_port}{self.path}"
+            host_header = (self.headers.get("Host") or "").split(",", 1)[0].strip()
+            if not host_header:
+                host_header = f"127.0.0.1:{actual_port}"
+            full_url = f"http://{host_header}{self.path}"
             if is_codex_callback_url(full_url) or self.path.startswith("/auth/callback"):
                 try:
                     on_callback(full_url)

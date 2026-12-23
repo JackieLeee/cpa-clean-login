@@ -93,6 +93,7 @@ class MockHealthCPA:
         self.api_calls: list[dict[str, Any]] = []
         self.siwc_bind_calls: list[dict[str, Any]] = []
         self.oauth_sessions: dict[str, dict[str, Any]] = {}
+        self.oauth_callback_urls: list[str] = []
         self.siwc_status_by_name: dict[str, str] = {}
 
     def transport(self) -> httpx.MockTransport:
@@ -216,15 +217,22 @@ class MockHealthCPA:
                 body = json.loads(request.content.decode("utf-8"))
                 self.siwc_bind_calls.append(body)
                 st = f"siwc-st-{len(self.siwc_bind_calls)}"
-                self.oauth_sessions[st] = {"name": body["name"], "status": "wait"}
+                self.oauth_sessions[st] = {"name": body["name"], "status": "wait", "siwc": True}
                 return httpx.Response(
                     200,
                     json={"state": st, "url": f"https://auth.openai.com/siwc?state={st}"},
                 )
             if path == "/v8/management/oauth/callback" and request.method == "POST":
                 body = json.loads(request.content.decode("utf-8"))
+                redirect_url = str(body.get("redirect_url") or "")
+                self.oauth_callback_urls.append(redirect_url)
                 for st, info in self.oauth_sessions.items():
-                    if st in body.get("redirect_url", ""):
+                    if st in redirect_url:
+                        if info.get("siwc") and redirect_url.startswith("http://localhost:1455/"):
+                            return httpx.Response(
+                                400,
+                                json={"status": "error", "error": "unexpected SIWC callback URL"},
+                            )
                         info["status"] = "ok"
                         self.siwc_status_by_name[info["name"]] = "valid"
                 return httpx.Response(200, json={"status": "ok"})
@@ -456,6 +464,7 @@ def test_siwc_bind_isolated_flow_and_health_endpoints(
             json={"redirect_url": f"http://localhost:1455/auth/callback?code=c1&state={sess['oauth_state']}"},
         )
         assert cb.status_code == 200
+        assert mock_cpa.oauth_callback_urls[-1].startswith("http://127.0.0.1:1455/auth/callback?")
         done = cb.json()["session"]
         assert done["status"] == "done"
         assert done["siwc_status"] == "valid"
