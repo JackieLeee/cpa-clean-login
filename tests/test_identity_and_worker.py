@@ -11,6 +11,7 @@ import pytest
 
 from cpa_cockpit.browser_adapter import build_camoucat_launch_kwargs, parse_proxy_for_playwright
 from cpa_cockpit.worker import (
+    compute_virtual_screen_size,
     is_codex_callback_url,
     parse_xwininfo_largest_window,
     write_openbox_maximize_rc,
@@ -64,6 +65,11 @@ def test_write_openbox_maximize_rc() -> None:
         assert '<position force="yes">' in xml
     finally:
         rc_path.unlink(missing_ok=True)
+
+
+def test_compute_virtual_screen_size_caps_large_displays() -> None:
+    assert compute_virtual_screen_size(3024, 1964) == (2560, 1600)
+    assert compute_virtual_screen_size(1280, 820) == (1280, 820)
 
 
 def test_parse_xwininfo_largest_window() -> None:

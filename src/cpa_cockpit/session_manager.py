@@ -14,7 +14,13 @@ from pathlib import Path
 from typing import Any, Callable
 
 from .browser_adapter import check_environment
-from .cpa_client import CPAClient, CPAClientError, diff_new_credential, extract_live_work_by_account
+from .cpa_client import (
+    CPAClient,
+    CPAClientError,
+    diff_new_credential,
+    extract_live_work_by_account,
+    slim_credentials_for_reconcile,
+)
 from .cpa_config_editor import (
     RECOMMENDED_CPA_YAML,
     apply_cpa_routing_hardening,
@@ -92,6 +98,15 @@ _INTERACTIVE_LOGIN_ACTIVE_STATUSES = frozenset(
         "reconciling",
         "conflict",
     }
+)
+
+_TERMINAL_LOGIN_STATUSES = frozenset({"done", "error", "cancelled"})
+
+_WORKER_READY_TIMEOUT_SEC = 45.0
+_WORKER_READY_TIMEOUT_MESSAGE = (
+    "登录浏览器在 45 秒内未进入可远程操控状态。"
+    "常见原因：办公网出口加载 auth.openai.com 过慢，或主机内存不足触发 swap。"
+    "可稍后重试、更换出口，或暂时关闭 standby 预热以降低内存争用。"
 )
 
 
@@ -297,8 +312,26 @@ class SessionManager:
         active = self.get_active_login_state()
         return active is not None and active.status in _INTERACTIVE_LOGIN_ACTIVE_STATUSES
 
+    def _trim_finished_login_runtimes(self) -> None:
+        """Drop heavy in-memory login payloads once a session is no longer interactive."""
+        if self._active_session_id:
+            active_rt = self._sessions.get(self._active_session_id)
+            if active_rt and active_rt.state.status in _TERMINAL_LOGIN_STATUSES:
+                self._active_session_id = None
+        for rt in self._sessions.values():
+            if rt.state.status not in _TERMINAL_LOGIN_STATUSES:
+                continue
+            rt.before_snapshot.clear()
+            if rt.proxy_url:
+                rt.proxy_url = ""
+            if rt.vnc_port is not None:
+                rt.vnc_port = None
+            if rt.state.pages:
+                rt.state.pages = []
+
     def _schedule_prewarm_if_idle(self) -> None:
         """Start standby prewarm only when no interactive login holds the login slot."""
+        self._trim_finished_login_runtimes()
         if self._interactive_login_active():
             return
         self.start_prewarm()
@@ -2017,7 +2050,7 @@ class SessionManager:
             rt = ActiveLoginRuntime(
                 state=state,
                 proxy_url=raw_proxy_url,
-                before_snapshot=cpa_creds,
+                before_snapshot=slim_credentials_for_reconcile(cpa_creds),
                 os_family=target_os,
             )
             self._sessions[session_id] = rt
@@ -2039,7 +2072,7 @@ class SessionManager:
                 rt.generation += 1
                 gen = rt.generation
                 rt.reader_task = asyncio.create_task(self._read_login_worker_events(session_id, proc, gen))
-                await asyncio.wait_for(rt.ready_event.wait(), timeout=45.0)
+                await asyncio.wait_for(rt.ready_event.wait(), timeout=_WORKER_READY_TIMEOUT_SEC)
                 if rt.state.status == "error":
                     raise SessionError(rt.state.error or "Browser worker failed to start", status_code=502, code="worker_failed")
 
@@ -2049,7 +2082,18 @@ class SessionManager:
                 await self._cleanup_failed_session(session_id)
                 if isinstance(exc, SessionError):
                     raise
-                raise SessionError(redact_proxy_secrets(str(exc), [proxy]), status_code=502, code="worker_launch_failed") from exc
+                if isinstance(exc, asyncio.TimeoutError):
+                    raise SessionError(
+                        _WORKER_READY_TIMEOUT_MESSAGE,
+                        status_code=502,
+                        code="worker_ready_timeout",
+                    ) from exc
+                detail = str(exc).strip() or type(exc).__name__
+                raise SessionError(
+                    redact_proxy_secrets(detail, [proxy]),
+                    status_code=502,
+                    code="worker_launch_failed",
+                ) from exc
 
     async def rotate_active_login_fingerprint(
         self,
@@ -2176,7 +2220,7 @@ class SessionManager:
                 rt.process = proc
                 gen = rt.generation
                 rt.reader_task = asyncio.create_task(self._read_login_worker_events(session_id, proc, gen))
-                await asyncio.wait_for(rt.ready_event.wait(), timeout=45.0)
+                await asyncio.wait_for(rt.ready_event.wait(), timeout=_WORKER_READY_TIMEOUT_SEC)
                 if rt.state.status == "error":
                     self._schedule_prewarm_if_idle()
                     return rt.state
@@ -2186,7 +2230,11 @@ class SessionManager:
                 await self._kill_process_group(rt.process)
                 rt.process = None
                 rt.state.status = "error"
-                rt.state.error = redact_proxy_secrets(str(exc), [proxy])
+                if isinstance(exc, asyncio.TimeoutError):
+                    rt.state.error = _WORKER_READY_TIMEOUT_MESSAGE
+                else:
+                    detail = str(exc).strip() or type(exc).__name__
+                    rt.state.error = redact_proxy_secrets(detail, [proxy])
                 rt.state.updated_at = utc_now_iso()
                 self._schedule_prewarm_if_idle()
                 return rt.state
@@ -2266,8 +2314,10 @@ class SessionManager:
                     rt.state.updated_at = utc_now_iso()
                     rt.ready_event.set()
                 elif ev_name == "pages_updated":
-                    rt.state.pages = list(ev.get("pages") or [])
-                    rt.state.updated_at = utc_now_iso()
+                    new_pages = ev.get("pages") or []
+                    if new_pages != rt.state.pages:
+                        rt.state.pages = list(new_pages)
+                        rt.state.updated_at = utc_now_iso()
                 elif ev_name == "callback_captured":
                     redirect_url = str(ev.get("redirect_url") or "")
                     asyncio.create_task(self.complete_oauth_callback(session_id, redirect_url))
@@ -2471,9 +2521,10 @@ class SessionManager:
 
                     matched = diff_new_credential(
                         rt.before_snapshot,
-                        after_creds,
+                        slim_credentials_for_reconcile(after_creds),
                         expected_proxy_url=rt.proxy_url,
                     )
+                    rt.before_snapshot.clear()
                     if not matched:
                         raise SessionError(
                             "OAuth succeeded in CPA, but could not identify the new Codex credential automatically",

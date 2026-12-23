@@ -223,6 +223,17 @@ def parse_xwininfo_largest_window(
     return best
 
 
+XVFB_MAX_WIDTH = 2560
+XVFB_MAX_HEIGHT = 1600
+
+
+def compute_virtual_screen_size(width: int, height: int) -> tuple[int, int]:
+    """Bound the Xvfb framebuffer to reduce RAM on headless hosts (VNC clip is separate)."""
+    w = max(int(width), 1280)
+    h = max(int(height), 820)
+    return min(w, XVFB_MAX_WIDTH), min(h, XVFB_MAX_HEIGHT)
+
+
 def detect_browser_window_geometry(
     display: str,
     max_w: int,
@@ -265,8 +276,7 @@ def _run_login_mode(
 ) -> None:
     width = int(payload.get("display_width", 1280))
     height = int(payload.get("display_height", 820))
-    xvfb_w = max(width, 1920)
-    xvfb_h = max(height, 1200)
+    xvfb_w, xvfb_h = compute_virtual_screen_size(width, height)
     vnc_port = find_free_loopback_port()
 
     xvfb_bin = shutil.which("Xvfb")
@@ -333,7 +343,14 @@ def _run_login_mode(
             callback_sent = False
             callback_lock = threading.Lock()
 
-            def publish_pages() -> None:
+            last_pages_emit = 0.0
+
+            def publish_pages(*, force: bool = False) -> None:
+                nonlocal last_pages_emit
+                now = time.monotonic()
+                if not force and (now - last_pages_emit) < 0.35:
+                    return
+                last_pages_emit = now
                 summary = []
                 for idx, p in enumerate(pages_ref):
                     try:
@@ -389,10 +406,11 @@ def _run_login_mode(
                 pages_ref.append(page)
 
             page.on("load", lambda _p: publish_pages())
-            page.goto(payload["auth_url"], wait_until="domcontentloaded", timeout=60_000)
 
-            geom = detect_browser_window_geometry(display_str, xvfb_w, xvfb_h)
-            win_w, win_h, win_x, win_y = geom if geom else (width, height, 0, 0)
+            geom = detect_browser_window_geometry(display_str, xvfb_w, xvfb_h, timeout=2.5)
+            win_w, win_h, win_x, win_y = geom if geom else (min(width, xvfb_w), min(height, xvfb_h), 0, 0)
+            win_w = min(win_w, xvfb_w)
+            win_h = min(win_h, xvfb_h)
 
             vnc_proc = subprocess.Popen(
                 [
@@ -415,8 +433,15 @@ def _run_login_mode(
             )
             wait_for_tcp_port(vnc_port)
 
-            publish_pages()
+            publish_pages(force=True)
             emit_event("ready", display=display_str, vnc_port=vnc_port, window_size=[win_w, win_h])
+
+            try:
+                page.goto(payload["auth_url"], wait_until="domcontentloaded", timeout=60_000)
+                publish_pages(force=True)
+            except Exception as nav_exc:
+                emit_event("error", message=f"Failed to open auth page: {nav_exc}")
+                stop_event.set()
 
             while not stop_event.is_set():
                 pending: list[dict[str, Any]] = []
@@ -697,8 +722,7 @@ def _run_standby_mode(
     """
     width = int(payload.get("display_width", 1280))
     height = int(payload.get("display_height", 820))
-    xvfb_w = max(width, 1920)
-    xvfb_h = max(height, 1200)
+    xvfb_w, xvfb_h = compute_virtual_screen_size(width, height)
 
     xvfb_bin = shutil.which("Xvfb")
     openbox_bin = shutil.which("openbox")

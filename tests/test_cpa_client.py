@@ -7,7 +7,12 @@ import json
 import httpx
 import pytest
 
-from cpa_cockpit.cpa_client import CPAClient, CPAClientError, diff_new_credential
+from cpa_cockpit.cpa_client import (
+    CPAClient,
+    CPAClientError,
+    diff_new_credential,
+    slim_credentials_for_reconcile,
+)
 
 
 @pytest.mark.asyncio
@@ -180,6 +185,37 @@ async def test_callback_status_cancel_and_patch_proxy() -> None:
         "/v8/management/credentials/fields",
         {"name": "codex-a.json", "proxy_url": "http://127.0.0.1:7899"},
     )
+
+
+def test_slim_credentials_for_reconcile_strips_secrets() -> None:
+    full = [
+        {
+            "name": "codex-a.json",
+            "proxy_url": "http://127.0.0.1:7890",
+            "last_refresh": "2026-12-01",
+            "access_token": "secret-token",
+            "refresh_token": "secret-refresh",
+        }
+    ]
+    slim = slim_credentials_for_reconcile(full)
+    assert slim == [
+        {
+            "name": "codex-a.json",
+            "proxy_url": "http://127.0.0.1:7890",
+            "last_refresh": "2026-12-01",
+            "updated_at": None,
+            "access_token_expires_at": None,
+            "requires_sign_in": None,
+        }
+    ]
+    after = slim + [
+        {
+            "name": "codex-b.json",
+            "proxy_url": "http://127.0.0.1:7892",
+            "last_refresh": "2026-12-18",
+        }
+    ]
+    assert diff_new_credential(slim, after)["name"] == "codex-b.json"
 
 
 def test_diff_new_credential() -> None:

@@ -3792,7 +3792,11 @@ function renderWorkspace() {
     );
   });
 
-  if (['awaiting_login', 'callback_captured', 'exchanging'].includes(s.status)) {
+  const prevVncToken = state.connectedVncToken;
+  if (['starting', 'awaiting_login', 'callback_captured', 'exchanging'].includes(s.status)) {
+    if (prevVncToken && s.vnc_ws_token && prevVncToken !== s.vnc_ws_token) {
+      disconnectVnc();
+    }
     connectVnc(s);
   } else if (['done', 'error', 'cancelled', 'conflict'].includes(s.status)) {
     disconnectVnc();
@@ -3820,9 +3824,18 @@ async function watchAutoIdentityCheck(session) {
   }
 }
 
+function sessionPollIntervalMs(session) {
+  if (!session) return 1500;
+  if (['callback_captured', 'exchanging', 'reconciling'].includes(session.status)) return 1200;
+  if (session.status === 'awaiting_login' && state.rfb && state.connectedVncToken === session.vnc_ws_token) {
+    return 3000;
+  }
+  return 1500;
+}
+
 function startSessionPolling() {
   clearInterval(state.pollTimer);
-  state.pollTimer = setInterval(async () => {
+  const tick = async () => {
     if (!state.activeSession) {
       clearInterval(state.pollTimer);
       return;
@@ -3857,8 +3870,12 @@ function startSessionPolling() {
       }
     } catch {
       clearInterval(state.pollTimer);
+      return;
     }
-  }, 1500);
+    clearInterval(state.pollTimer);
+    state.pollTimer = setInterval(tick, sessionPollIntervalMs(state.activeSession));
+  };
+  state.pollTimer = setInterval(tick, sessionPollIntervalMs(state.activeSession));
 }
 
 async function pollJobUntilDone(jobId) {
