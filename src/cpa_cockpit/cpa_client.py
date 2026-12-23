@@ -1018,6 +1018,43 @@ def extract_live_work_by_account(
     return per_account, summary
 
 
+_RECONCILE_SNAPSHOT_KEYS = (
+    "name",
+    "proxy_url",
+    "last_refresh",
+    "updated_at",
+    "access_token_expires_at",
+    "requires_sign_in",
+)
+
+
+def slim_credentials_for_reconcile(creds: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Drop token-heavy CPA fields; keep only what diff_new_credential needs."""
+    slim: list[dict[str, Any]] = []
+    for item in creds:
+        name = item.get("name")
+        if not name:
+            continue
+        slim.append({k: item.get(k) for k in _RECONCILE_SNAPSHOT_KEYS})
+    return slim
+
+
+def hydrate_matched_credential(
+    matched: dict[str, Any] | None,
+    full_creds: list[dict[str, Any]],
+) -> dict[str, Any] | None:
+    """Reattach identity fields (email, account_id, etc.) dropped from slim diff inputs."""
+    if not matched:
+        return None
+    name = matched.get("name")
+    if not name:
+        return matched
+    for item in full_creds:
+        if item.get("name") == name:
+            return item
+    return matched
+
+
 def diff_new_credential(
     before: list[dict[str, Any]],
     after: list[dict[str, Any]],

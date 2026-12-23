@@ -482,6 +482,51 @@ if first.get("mode") == "standby":
         client.post(f"/api/login/{sess['session_id']}/cancel", headers=_headers())
 
 
+def test_login_start_reports_ready_timeout_detail(
+    tmp_store: StateStore,
+    tmp_path: Path,
+    python_exe: str,
+    identity_generator: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import cpa_cockpit.session_manager as sm
+
+    monkeypatch.setattr(sm, "_WORKER_READY_TIMEOUT_SEC", 0.25)
+    slow_script = tmp_path / "slow_ready_worker.py"
+    slow_script.write_text(
+        """import json, sys, time
+json.loads(sys.stdin.readline())
+time.sleep(2)
+""",
+        encoding="utf-8",
+    )
+    fake_cpa = FakeCPAServer()
+    manager = SessionManager(
+        tmp_store,
+        cpa_client_factory=lambda base_url, key: CPAClient(base_url, key, transport=fake_cpa.transport()),
+        identity_generator=identity_generator,
+        worker_command=[python_exe, str(slow_script)],
+        enable_prewarm=False,
+        auto_probe_enabled=False,
+    )
+    app = create_app(store=tmp_store, session_manager=manager)
+    with TestClient(app) as client:
+        px = client.post(
+            "/api/proxies",
+            headers=_headers(),
+            json={"label": "slow", "protocol": "http", "host": "127.0.0.1", "port": 10022},
+        ).json()["proxy"]
+        res = client.post(
+            "/api/login/start",
+            headers=_headers(),
+            json={"mode": "new", "proxy_id": px["id"]},
+        )
+        assert res.status_code == 502
+        body = res.json()
+        assert body.get("code") == "worker_ready_timeout"
+        assert "45 秒" in body.get("error", "")
+
+
 def test_prewarm_deferred_while_login_active(tmp_store: StateStore, tmp_path: Path, python_exe: str, identity_generator: Any) -> None:
     """Standby prewarm must not respawn while an interactive login session is active."""
     standby_script = tmp_path / "defer_prewarm_worker.py"
