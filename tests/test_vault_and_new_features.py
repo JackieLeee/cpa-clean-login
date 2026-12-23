@@ -480,3 +480,66 @@ if first.get("mode") == "standby":
         ).json()["session"]
         assert sess["status"] == "awaiting_login"
         client.post(f"/api/login/{sess['session_id']}/cancel", headers=_headers())
+
+
+def test_prewarm_deferred_while_login_active(tmp_store: StateStore, tmp_path: Path, python_exe: str, identity_generator: Any) -> None:
+    """Standby prewarm must not respawn while an interactive login session is active."""
+    standby_script = tmp_path / "defer_prewarm_worker.py"
+    standby_script.write_text(
+        """import json, socket, sys
+first = json.loads(sys.stdin.readline())
+if first.get("mode") == "standby":
+    sys.stdout.write(json.dumps({"event": "standby_ready", "display": ":199"}) + "\\n")
+    sys.stdout.flush()
+    cmd = json.loads(sys.stdin.readline())
+    assert cmd["cmd"] == "launch_login"
+    s = socket.socket()
+    s.bind(("127.0.0.1", 0))
+    s.listen(1)
+    sys.stdout.write(json.dumps({"event": "ready", "vnc_port": s.getsockname()[1]}) + "\\n")
+    sys.stdout.flush()
+    for line in sys.stdin:
+        if json.loads(line).get("cmd") == "close":
+            break
+    s.close()
+""",
+        encoding="utf-8",
+    )
+    fake_cpa = FakeCPAServer()
+    manager = SessionManager(
+        tmp_store,
+        cpa_client_factory=lambda base_url, key: CPAClient(base_url, key, transport=fake_cpa.transport()),
+        identity_generator=identity_generator,
+        worker_command=[python_exe, str(standby_script)],
+        enable_prewarm=True,
+        auto_probe_enabled=False,
+    )
+    app = create_app(store=tmp_store, session_manager=manager)
+    with TestClient(app) as client:
+        for _ in range(40):
+            if manager.get_prewarm_status()["ready"]:
+                break
+            time.sleep(0.05)
+        assert manager.get_prewarm_status()["ready"] is True
+
+        px = client.post(
+            "/api/proxies",
+            headers=_headers(),
+            json={"label": "pw-defer", "protocol": "http", "host": "127.0.0.1", "port": 10021},
+        ).json()["proxy"]
+        sess = client.post(
+            "/api/login/start",
+            headers=_headers(),
+            json={"mode": "new", "proxy_id": px["id"]},
+        ).json()["session"]
+        assert sess["status"] == "awaiting_login"
+        pw = manager.get_prewarm_status()
+        assert pw["ready"] is False
+        assert pw["warming"] is False
+
+        client.post(f"/api/login/{sess['session_id']}/cancel", headers=_headers())
+        for _ in range(40):
+            if manager.get_prewarm_status()["ready"]:
+                break
+            time.sleep(0.05)
+        assert manager.get_prewarm_status()["ready"] is True
