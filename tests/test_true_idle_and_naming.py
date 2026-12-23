@@ -118,11 +118,19 @@ class _MockCPA:
     def __init__(self) -> None:
         self.creds = [{"name": "a.json", "disabled": False, "requires_sign_in": False, "priority": 100, "weight": 10}]
         self.patch_calls: list[tuple[str, bool]] = []
+        self.list_raises: Exception | None = None
+        self.patch_raises_once: Exception | None = None
 
     async def list_codex_credentials(self, include_proxy_url: bool = False) -> list[dict]:
+        if self.list_raises is not None:
+            raise self.list_raises
         return [dict(c) for c in self.creds]
 
     async def patch_credential_disabled(self, name: str, disabled: bool) -> dict:
+        if self.patch_raises_once is not None:
+            exc = self.patch_raises_once
+            self.patch_raises_once = None
+            raise exc
         self.patch_calls.append((name, disabled))
         for c in self.creds:
             if c["name"] == name:
@@ -180,3 +188,83 @@ async def test_true_idle_expiry_reenables_without_touching_pre_disabled(tmp_stor
     assert n == 1
     assert mock.patch_calls == []
     assert mock.creds[0]["disabled"] is True
+    after = tmp_store.get_protection_state().accounts["a.json"]
+    assert after.true_idle_until is None
+    assert after.true_idle_release_pending is False
+
+
+@pytest.mark.asyncio
+async def test_true_idle_release_keeps_state_when_credential_list_fails(tmp_store: StateStore) -> None:
+    mock = _MockCPA()
+    mock.creds[0]["disabled"] = True
+    mock.list_raises = RuntimeError("cpa down")
+    engine = ProtectionEngine(tmp_store, lambda: mock)  # type: ignore[arg-type]
+    past = datetime(2020, 1, 1, tzinfo=timezone.utc).isoformat()
+    st = tmp_store.get_protection_state()
+    st.accounts["a.json"] = ProtectionAccountRecord(
+        cpa_name="a.json",
+        true_idle_until=past,
+        true_idle_disable_applied=True,
+    )
+    await tmp_store.save_protection_state(st)
+
+    n = await engine.expire_due_true_idle()
+    assert n == 0
+    assert mock.patch_calls == []
+    assert mock.creds[0]["disabled"] is True
+    rec = tmp_store.get_protection_state().accounts["a.json"]
+    assert rec.true_idle_release_pending is True
+    assert rec.true_idle_disable_applied is True
+    assert rec.true_idle_until == past
+
+
+@pytest.mark.asyncio
+async def test_true_idle_release_keeps_state_when_reenable_patch_fails(tmp_store: StateStore) -> None:
+    mock = _MockCPA()
+    mock.creds[0]["disabled"] = True
+    mock.patch_raises_once = RuntimeError("patch rejected")
+    engine = ProtectionEngine(tmp_store, lambda: mock)  # type: ignore[arg-type]
+    past = datetime(2020, 1, 1, tzinfo=timezone.utc).isoformat()
+    st = tmp_store.get_protection_state()
+    st.accounts["a.json"] = ProtectionAccountRecord(
+        cpa_name="a.json",
+        true_idle_until=past,
+        true_idle_disable_applied=True,
+    )
+    await tmp_store.save_protection_state(st)
+
+    n = await engine.expire_due_true_idle()
+    assert n == 0
+    assert mock.creds[0]["disabled"] is True
+    rec = tmp_store.get_protection_state().accounts["a.json"]
+    assert rec.true_idle_release_pending is True
+    assert rec.true_idle_disable_applied is True
+    assert rec.true_idle_until == past
+
+
+@pytest.mark.asyncio
+async def test_true_idle_release_retries_after_prior_failure(tmp_store: StateStore) -> None:
+    mock = _MockCPA()
+    mock.creds[0]["disabled"] = True
+    mock.patch_raises_once = RuntimeError("transient")
+    engine = ProtectionEngine(tmp_store, lambda: mock)  # type: ignore[arg-type]
+    past = datetime(2020, 1, 1, tzinfo=timezone.utc).isoformat()
+    st = tmp_store.get_protection_state()
+    st.accounts["a.json"] = ProtectionAccountRecord(
+        cpa_name="a.json",
+        true_idle_until=past,
+        true_idle_disable_applied=True,
+    )
+    await tmp_store.save_protection_state(st)
+
+    assert await engine.expire_due_true_idle() == 0
+    rec_mid = tmp_store.get_protection_state().accounts["a.json"]
+    assert rec_mid.true_idle_release_pending is True
+
+    assert await engine.expire_due_true_idle() == 1
+    assert ("a.json", False) in mock.patch_calls
+    assert mock.creds[0]["disabled"] is False
+    rec = tmp_store.get_protection_state().accounts["a.json"]
+    assert rec.true_idle_until is None
+    assert rec.true_idle_release_pending is False
+    assert rec.true_idle_disable_applied is False

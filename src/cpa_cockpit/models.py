@@ -948,6 +948,7 @@ class ProtectionAccountRecord(BaseModel):
     true_idle_pre_disabled: bool = False
     true_idle_disable_applied: bool = False
     true_idle_disable_error: str | None = None
+    true_idle_release_pending: bool = False
     true_idle_request_baseline: int | None = None
     # Health probes
     audio_status: AudioProbeStatus | None = None

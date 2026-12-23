@@ -399,7 +399,23 @@ def _clear_true_idle_fields(rec: ProtectionAccountRecord) -> None:
     rec.true_idle_pre_disabled = False
     rec.true_idle_disable_applied = False
     rec.true_idle_disable_error = None
+    rec.true_idle_release_pending = False
     rec.true_idle_request_baseline = None
+
+
+def account_needs_true_idle_release(
+    rec: ProtectionAccountRecord | None,
+    now_ts: float,
+) -> bool:
+    if rec is None:
+        return False
+    if rec.true_idle_release_pending:
+        return True
+    return rec.true_idle_until is not None and not is_account_in_true_idle(rec, now_ts)
+
+
+class TrueIdleReleaseError(RuntimeError):
+    """Timed or manual true-idle release could not re-enable the CPA credential yet."""
 
 
 def is_account_quota_throttled(rec: ProtectionAccountRecord | dict[str, Any] | None, now_ts: float) -> bool:
@@ -1812,6 +1828,35 @@ class ProtectionEngine:
         was_applied = bool(rec.true_idle_disable_applied)
         pre_disabled = bool(rec.true_idle_pre_disabled)
         cpa_name = str(cred.get("name") if cred else rec.cpa_name)
+
+        if not was_applied or pre_disabled:
+            _clear_true_idle_fields(rec)
+            self._append_event(
+                st,
+                ProtectionEvent(
+                    cpa_name=cpa_name,
+                    category="true_idle",
+                    kind="released",
+                    message=message,
+                ),
+            )
+            if cred is not None and restore_routing:
+                await self._reconcile_routing(cpa, cred, rec, policy, now_ts, st)
+            return
+
+        if cred is None:
+            rec.true_idle_release_pending = True
+            rec.true_idle_disable_error = "解除真静置失败：无法在 CPA 中定位凭证"
+            raise TrueIdleReleaseError(rec.true_idle_disable_error)
+
+        try:
+            await cpa.patch_credential_disabled(cpa_name, False)
+            cred["disabled"] = False
+        except Exception as exc:
+            rec.true_idle_release_pending = True
+            rec.true_idle_disable_error = str(exc)[:200]
+            raise TrueIdleReleaseError(rec.true_idle_disable_error) from exc
+
         _clear_true_idle_fields(rec)
         self._append_event(
             st,
@@ -1822,14 +1867,7 @@ class ProtectionEngine:
                 message=message,
             ),
         )
-        if cred is not None and was_applied and not pre_disabled:
-            try:
-                await cpa.patch_credential_disabled(cpa_name, False)
-                cred["disabled"] = False
-            except Exception as exc:
-                rec.true_idle_disable_error = str(exc)[:200]
-                raise
-        if cred is not None and restore_routing:
+        if restore_routing:
             await self._reconcile_routing(cpa, cred, rec, policy, now_ts, st)
 
     async def expire_due_true_idle(self, *, state: ProtectionState | None = None) -> int:
@@ -1839,19 +1877,21 @@ class ProtectionEngine:
         due = [
             (name, rec)
             for name, rec in st.accounts.items()
-            if rec.true_idle_until is not None
-            and not is_account_in_true_idle(rec, now_ts)
+            if account_needs_true_idle_release(rec, now_ts)
         ]
         if not due:
             return 0
 
         cpa = self._cpa_client_provider()
+        list_error: str | None = None
         try:
             creds = await cpa.list_codex_credentials(include_proxy_url=False)
-        except Exception:
+        except Exception as exc:
             creds = []
+            list_error = str(exc)
         cred_map = {str(c.get("name")): c for c in creds if c.get("name")}
         errors: list[str] = []
+        released = 0
 
         for name, rec in due:
             cred = cred_map.get(name)
@@ -1866,13 +1906,16 @@ class ProtectionEngine:
                     message="真静置定时结束，已恢复此前调度",
                     restore_routing=True,
                 )
-            except Exception as exc:
+                released += 1
+            except TrueIdleReleaseError as exc:
                 errors.append(f"{name}: {exc}")
 
+        if list_error:
+            errors.insert(0, f"list_credentials: {list_error}")
         if errors:
             st.last_error = "; ".join(errors)
         await self.store.save_protection_state(st)
-        return len(due)
+        return released
 
     async def set_true_idle_batch(
         self,
@@ -1898,7 +1941,11 @@ class ProtectionEngine:
             rec = self._ensure_record(st, name)
             cred = cred_map.get(name)
             if hours <= 0:
-                if not is_account_in_true_idle(rec, now_ts) and rec.true_idle_until is None:
+                if not (
+                    is_account_in_true_idle(rec, now_ts)
+                    or rec.true_idle_release_pending
+                    or rec.true_idle_until is not None
+                ):
                     continue
                 try:
                     await self._release_true_idle_account(
@@ -1911,7 +1958,7 @@ class ProtectionEngine:
                         message="已手动提前解除真静置",
                         restore_routing=restore_routing,
                     )
-                except Exception as exc:
+                except TrueIdleReleaseError as exc:
                     errors.append(f"{name}: {exc}")
                 continue
 
