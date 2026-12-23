@@ -5,6 +5,8 @@ from __future__ import annotations
 import os
 import stat
 from pathlib import Path
+from typing import Any
+from unittest.mock import AsyncMock, patch
 
 import pytest
 from fastapi.testclient import TestClient
@@ -13,12 +15,18 @@ from cpa_cockpit.app import create_app
 from cpa_cockpit.cpa_client import CPAClient
 from cpa_cockpit.session_manager import SessionManager
 from cpa_cockpit.storage import StateStore
-from cpa_cockpit.totp_rotation import extract_totp_candidates_from_text, normalize_pending_secret
+from cpa_cockpit.totp_rotation import (
+    distinct_new_secrets_from_vault,
+    extract_totp_candidates_from_text,
+    normalize_pending_secret,
+    resolve_capture_from_candidates,
+)
 from test_app_and_vnc import FakeCPAServer, _headers
 
 
 OLD_SECRET = "JBSWY3DPEHPK3PXP"
 NEW_SECRET = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ"
+OTHER_SECRET = "MFRGG43FMZQXIZLT"
 EMAIL = "rotate-2fa@example.com"
 
 
@@ -51,6 +59,28 @@ def test_pending_secret_does_not_overwrite_vault(vault_client: TestClient) -> No
     )
     assert pending.status_code == 200
     assert pending.json()["totp_rotation"]["has_pending_secret"] is True
+
+    full = vault_client.get(f"/api/vault/{EMAIL}", headers=_headers()).json()
+    assert full["entry"]["totp_secret"] == OLD_SECRET
+
+
+def test_start_again_preserves_pending_secret(vault_client: TestClient, tmp_store: StateStore) -> None:
+    vault_client.post(f"/api/vault/{EMAIL}/totp-rotation/start", headers=_headers(), json={})
+    vault_client.put(
+        f"/api/vault/{EMAIL}/totp-rotation/pending",
+        headers=_headers(),
+        json={"secret": NEW_SECRET},
+    )
+
+    again = vault_client.post(f"/api/vault/{EMAIL}/totp-rotation/start", headers=_headers(), json={})
+    assert again.status_code == 200
+    rot = again.json()["totp_rotation"]
+    assert rot["has_pending_secret"] is True
+    assert rot["pending_secret"] == NEW_SECRET
+
+    stored = tmp_store.get_totp_rotation(EMAIL)
+    assert stored is not None
+    assert stored.pending_new_secret == NEW_SECRET
 
     full = vault_client.get(f"/api/vault/{EMAIL}", headers=_headers()).json()
     assert full["entry"]["totp_secret"] == OLD_SECRET
@@ -132,9 +162,76 @@ def test_extract_otpauth_from_text() -> None:
     assert any(normalize_pending_secret(x) == OLD_SECRET for x in found)
 
 
+@pytest.mark.parametrize(
+    "blob",
+    [
+        "Your secret key\nJBSW Y3DP EHPK 3PXP\n",
+        "jbsw y3dp ehpk 3pxp",
+        "<div class=\"secret\">JBSW-Y3DP-EHPK-3PXP</div>",
+    ],
+)
+def test_extract_grouped_base32_secrets(blob: str) -> None:
+    found = extract_totp_candidates_from_text(blob)
+    assert any(normalize_pending_secret(x) == OLD_SECRET for x in found)
+
+
+def test_extract_ignores_ordinary_words() -> None:
+    prose = (
+        "OpenAI Account Security Settings\n"
+        "Manage your password and sign-in methods here.\n"
+        "Contact support if you cannot access your email.\n"
+    )
+    assert extract_totp_candidates_from_text(prose) == []
+
+
+def test_capture_ambiguous_when_multiple_new_secrets(vault_client: TestClient) -> None:
+    vault_client.post(f"/api/vault/{EMAIL}/totp-rotation/start", headers=_headers(), json={})
+    vault_client.put(
+        f"/api/vault/{EMAIL}/totp-rotation/pending",
+        headers=_headers(),
+        json={"secret": NEW_SECRET},
+    )
+
+    manager = vault_client.app.state.manager  # type: ignore[attr-defined]
+
+    with patch.object(
+        manager,
+        "extract_totp_candidates_from_session",
+        new=AsyncMock(return_value=[NEW_SECRET, OTHER_SECRET]),
+    ):
+        cap = vault_client.post(
+            f"/api/vault/{EMAIL}/totp-rotation/capture-from-session",
+            headers=_headers(),
+            json={"session_id": "sess-test-123"},
+        )
+    assert cap.status_code == 200
+    body = cap.json()
+    assert body["captured"] is False
+    assert body.get("ambiguous") is True
+    assert body["totp_rotation"]["pending_secret"] == NEW_SECRET
+
+    full = vault_client.get(f"/api/vault/{EMAIL}", headers=_headers()).json()
+    assert full["entry"]["totp_secret"] == OLD_SECRET
+    rot = _store_from_client(vault_client).get_totp_rotation(EMAIL)
+    assert rot is not None
+    assert rot.pending_new_secret == NEW_SECRET
+
+
+def _store_from_client(client: TestClient) -> StateStore:
+    return client.app.state.store  # type: ignore[attr-defined]
+
+
+def test_resolve_capture_single_vs_ambiguous() -> None:
+    assert resolve_capture_from_candidates([NEW_SECRET], current_vault_secret=OLD_SECRET) == ("saved", NEW_SECRET)
+    assert resolve_capture_from_candidates([], current_vault_secret=OLD_SECRET) == ("none", None)
+    amb = resolve_capture_from_candidates([NEW_SECRET, OTHER_SECRET], current_vault_secret=OLD_SECRET)
+    assert amb == ("ambiguous", None)
+    assert distinct_new_secrets_from_vault([OLD_SECRET, NEW_SECRET], current_vault_secret=OLD_SECRET) == [NEW_SECRET]
+
+
 def test_capture_from_session_persists_pending(
     tmp_store: StateStore,
-    identity_generator: object,
+    identity_generator: Any,
     fake_worker_script: Path,
     python_exe: str,
 ) -> None:
@@ -148,6 +245,14 @@ def test_capture_from_session_persists_pending(
     )
     app = create_app(store=tmp_store, session_manager=manager)
     with TestClient(app) as client:
+        imp = client.post(
+            "/api/proxies/import-range",
+            headers=_headers(),
+            json={"host": "127.0.0.1", "start_port": 7901, "count": 1, "protocol": "http"},
+        )
+        assert imp.status_code == 200
+        proxy_id = client.get("/api/proxies", headers=_headers()).json()["proxies"][0]["id"]
+
         client.patch(
             f"/api/vault/{EMAIL}",
             headers=_headers(),
@@ -155,23 +260,12 @@ def test_capture_from_session_persists_pending(
         )
         client.post(f"/api/vault/{EMAIL}/totp-rotation/start", headers=_headers(), json={})
 
-        proxies = client.get("/api/proxies", headers=_headers()).json().get("proxies") or []
-        if not proxies:
-            pytest.skip("no proxies in test store")
-        proxy_id = proxies[0]["id"]
-
         login = client.post(
             "/api/login/start",
             headers=_headers(),
-            json={
-                "mode": "relogin",
-                "cpa_name": "codex-rotate@example.com.json",
-                "proxy_id": proxy_id,
-                "email": EMAIL,
-            },
+            json={"mode": "new", "proxy_id": proxy_id},
         )
-        if login.status_code != 200:
-            pytest.skip("login start not available in this fixture context")
+        assert login.status_code == 200
         session_id = login.json()["session"]["session_id"]
 
         cap = client.post(
@@ -183,6 +277,19 @@ def test_capture_from_session_persists_pending(
         assert cap.json()["captured"] is True
         entry = client.get(f"/api/vault/{EMAIL}", headers=_headers()).json()["entry"]
         assert entry["totp_secret"] == OLD_SECRET
-        assert client.get(f"/api/vault/{EMAIL}/totp-rotation", headers=_headers()).json()["totp_rotation"][
-            "has_pending_secret"
-        ]
+        rot = client.get(f"/api/vault/{EMAIL}/totp-rotation", headers=_headers()).json()["totp_rotation"]
+        assert rot["has_pending_secret"] is True
+        assert rot["pending_secret"] == NEW_SECRET
+
+
+def test_vault_list_does_not_expose_pending_secret(vault_client: TestClient) -> None:
+    vault_client.post(f"/api/vault/{EMAIL}/totp-rotation/start", headers=_headers(), json={})
+    vault_client.put(
+        f"/api/vault/{EMAIL}/totp-rotation/pending",
+        headers=_headers(),
+        json={"secret": NEW_SECRET},
+    )
+    listed = vault_client.get("/api/vault", headers=_headers()).json()["entries"]
+    row = next(e for e in listed if e["email"] == EMAIL)
+    assert "pending_secret" not in row
+    assert row.get("totp_rotation_has_pending") is True

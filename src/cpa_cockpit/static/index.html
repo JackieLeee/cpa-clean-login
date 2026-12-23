@@ -1038,9 +1038,16 @@
                     <button id="wsTotpRotationSavePendingBtn" class="btn btn-secondary btn-sm" style="flex:1;" type="button">保存为待确认</button>
                     <button id="wsTotpRotationCaptureBtn" class="btn btn-secondary btn-sm" style="flex:1;" type="button">从页面尝试抓取</button>
                   </div>
+                  <div id="wsTotpRotationPendingSecretBox" class="hidden" style="display:flex;flex-direction:column;gap:6px;">
+                    <div class="totp-meta" style="margin:0;">
+                      <span class="muted">待确认新密钥</span>
+                      <button id="wsTotpRotationPendingSecretToggleBtn" class="btn btn-ghost btn-sm" type="button">显示</button>
+                    </div>
+                    <input id="wsTotpRotationPendingSecretDisplay" type="password" readonly autocomplete="off" spellcheck="false" class="mono-input" style="width:100%;font-size:12px;">
+                  </div>
                   <div id="wsTotpRotationPendingBox" class="totp-box hidden">
                     <div class="totp-meta">
-                      <span class="muted">待确认新 2FA</span>
+                      <span class="muted">待确认新 2FA 验证码</span>
                       <span id="wsTotpRotationPendingCountdown" class="pill pill-muted">--s</span>
                     </div>
                     <div id="wsTotpRotationPendingCode" class="totp-code">--- ---</div>

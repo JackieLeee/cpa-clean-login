@@ -6,10 +6,15 @@ import re
 from typing import Any
 
 from .models import SavedAccountCredential, VaultTotpRotationRecord, utc_now_iso
-from .totp import generate_totp, parse_totp_input
+from .totp import parse_totp_input
 
 _OTPAUTH_TOTP_RE = re.compile(r"otpauth://totp[^\s\"'<>]+", re.IGNORECASE)
 _BASE32_CANDIDATE_RE = re.compile(r"\b[A-Z2-7]{16,}\b")
+# Common authenticator setup UIs show secrets as 4-char Base32 groups (spaces or hyphens).
+_GROUPED_BASE32_RE = re.compile(
+    r"(?:[A-Za-z2-7]{4})(?:[\s\-]+(?:[A-Za-z2-7]{4})){3,}",
+    re.IGNORECASE,
+)
 
 
 def normalize_pending_secret(raw: str) -> str:
@@ -62,6 +67,9 @@ def extract_totp_candidates_from_text(text: str) -> list[str]:
     for match in _OTPAUTH_TOTP_RE.finditer(text):
         _add(match.group(0))
 
+    for match in _GROUPED_BASE32_RE.finditer(text):
+        _add(match.group(0))
+
     upper = text.upper()
     for match in _BASE32_CANDIDATE_RE.finditer(upper):
         _add(match.group(0))
@@ -69,22 +77,49 @@ def extract_totp_candidates_from_text(text: str) -> list[str]:
     return found
 
 
-def pick_new_secret_candidate(
+def distinct_new_secrets_from_vault(
     candidates: list[str],
     *,
     current_vault_secret: str,
-) -> str | None:
-    """Choose the best new secret that differs from the saved vault secret."""
+) -> list[str]:
+    """Return normalized secrets that differ from the vault entry, de-duplicated by key material."""
     current = (current_vault_secret or "").strip()
+    distinct: list[str] = []
+    seen_keys: list[bytes] = []
     for cand in candidates:
-        if not current:
-            return cand
-        if not secrets_equivalent(cand, current):
-            return cand
-    return None
+        if current and secrets_equivalent(cand, current):
+            continue
+        try:
+            norm = normalize_pending_secret(cand)
+            key_bytes = parse_totp_input(norm)["key_bytes"]
+        except ValueError:
+            continue
+        if any(key_bytes == existing for existing in seen_keys):
+            continue
+        seen_keys.append(key_bytes)
+        distinct.append(norm)
+    return distinct
 
 
-def rotation_status_payload(record: VaultTotpRotationRecord | None) -> dict[str, Any]:
+def resolve_capture_from_candidates(
+    candidates: list[str],
+    *,
+    current_vault_secret: str,
+) -> tuple[str, str | None]:
+    """Return (outcome, secret) where outcome is saved | none | ambiguous."""
+    distinct = distinct_new_secrets_from_vault(candidates, current_vault_secret=current_vault_secret)
+    if len(distinct) == 1:
+        return "saved", distinct[0]
+    if len(distinct) > 1:
+        return "ambiguous", None
+    return "none", None
+
+
+def rotation_status_payload(
+    record: VaultTotpRotationRecord | None,
+    *,
+    include_pending_secret: bool = False,
+) -> dict[str, Any]:
     if not record:
         return {
             "active": False,
@@ -92,12 +127,15 @@ def rotation_status_payload(record: VaultTotpRotationRecord | None) -> dict[str,
             "started_at": None,
             "session_id": None,
         }
-    return {
+    payload: dict[str, Any] = {
         "active": True,
         "has_pending_secret": bool(record.pending_new_secret),
         "started_at": record.started_at,
         "session_id": record.session_id,
     }
+    if include_pending_secret and record.pending_new_secret:
+        payload["pending_secret"] = record.pending_new_secret
+    return payload
 
 
 def apply_rotation_confirm(

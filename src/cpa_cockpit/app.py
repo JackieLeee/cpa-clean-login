@@ -92,7 +92,7 @@ from .totp import generate_totp
 from .totp_rotation import (
     apply_rotation_confirm,
     normalize_pending_secret,
-    pick_new_secret_candidate,
+    resolve_capture_from_candidates,
     rotation_status_payload,
 )
 
@@ -918,7 +918,7 @@ def create_app(
         rot = state_store.get_totp_rotation(email)
         return {
             "entry": entry.model_dump(mode="json"),
-            "totp_rotation": rotation_status_payload(rot),
+            "totp_rotation": rotation_status_payload(rot, include_pending_secret=True),
         }
 
     @app.post("/api/vault/parse", dependencies=[Depends(require_admin)])
@@ -1018,7 +1018,7 @@ def create_app(
         if not entry:
             raise HTTPException(status_code=404, detail="Vault entry not found")
         rot = state_store.get_totp_rotation(target)
-        return {"totp_rotation": rotation_status_payload(rot)}
+        return {"totp_rotation": rotation_status_payload(rot, include_pending_secret=True)}
 
     @app.post("/api/vault/{email}/totp-rotation/start", dependencies=[Depends(require_admin)])
     async def api_totp_rotation_start(email: str, body: VaultTotpRotationStartRequest | None = None) -> dict[str, Any]:
@@ -1033,13 +1033,20 @@ def create_app(
             sess = manager.get_session_state(session_id)
             if not sess:
                 raise HTTPException(status_code=404, detail="登录会话不存在")
-        record = VaultTotpRotationRecord(
-            email=entry.email,
-            session_id=session_id,
-            pending_new_secret="",
-        )
+        existing_rot = state_store.get_totp_rotation(target)
+        if existing_rot:
+            updates: dict[str, Any] = {}
+            if session_id:
+                updates["session_id"] = session_id
+            record = existing_rot.model_copy(update=updates) if updates else existing_rot
+        else:
+            record = VaultTotpRotationRecord(
+                email=entry.email,
+                session_id=session_id,
+                pending_new_secret="",
+            )
         saved = await state_store.upsert_totp_rotation(record)
-        return {"totp_rotation": rotation_status_payload(saved)}
+        return {"totp_rotation": rotation_status_payload(saved, include_pending_secret=True)}
 
     @app.put("/api/vault/{email}/totp-rotation/pending", dependencies=[Depends(require_admin)])
     async def api_totp_rotation_set_pending(email: str, body: VaultTotpRotationPendingRequest) -> dict[str, Any]:
@@ -1057,7 +1064,7 @@ def create_app(
         updated = await state_store.upsert_totp_rotation(
             rot.model_copy(update={"pending_new_secret": norm})
         )
-        return {"totp_rotation": rotation_status_payload(updated)}
+        return {"totp_rotation": rotation_status_payload(updated, include_pending_secret=True)}
 
     @app.post("/api/vault/{email}/totp-rotation/pending-totp", dependencies=[Depends(require_admin)])
     async def api_totp_rotation_pending_totp(email: str) -> dict[str, Any]:
@@ -1083,12 +1090,23 @@ def create_app(
             raw_candidates = await manager.extract_totp_candidates_from_session(body.session_id)
         except SessionError as exc:
             raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
-        chosen = pick_new_secret_candidate(raw_candidates, current_vault_secret=entry.totp_secret)
-        if not chosen:
+        outcome, chosen = resolve_capture_from_candidates(
+            raw_candidates,
+            current_vault_secret=entry.totp_secret,
+        )
+        if outcome == "ambiguous":
             return {
                 "captured": False,
                 "candidate_count": len(raw_candidates),
-                "totp_rotation": rotation_status_payload(rot),
+                "ambiguous": True,
+                "totp_rotation": rotation_status_payload(rot, include_pending_secret=True),
+                "message": "页面上发现多个可能的新 2FA 密钥，请手动粘贴其中一个",
+            }
+        if outcome != "saved" or not chosen:
+            return {
+                "captured": False,
+                "candidate_count": len(raw_candidates),
+                "totp_rotation": rotation_status_payload(rot, include_pending_secret=True),
                 "message": "页面上未找到与当前不同的新 2FA 密钥，请手动粘贴",
             }
         updated = await state_store.upsert_totp_rotation(
@@ -1097,7 +1115,7 @@ def create_app(
         return {
             "captured": True,
             "candidate_count": len(raw_candidates),
-            "totp_rotation": rotation_status_payload(updated),
+            "totp_rotation": rotation_status_payload(updated, include_pending_secret=True),
             "message": "已保存待确认的新 2FA 密钥",
         }
 

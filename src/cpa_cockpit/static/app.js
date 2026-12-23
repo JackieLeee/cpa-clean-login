@@ -121,6 +121,8 @@ const state = {
   totpRotation: {
     active: false,
     hasPending: false,
+    pendingSecret: '',
+    pendingSecretRevealed: false,
     pending: { code: '', remaining: 0, period: 30, timer: null },
   },
   totp: {
@@ -3070,9 +3072,34 @@ function applyTotpRotationPayload(payload) {
   const rot = payload || {};
   state.totpRotation.active = Boolean(rot.active);
   state.totpRotation.hasPending = Boolean(rot.has_pending_secret);
+  if (typeof rot.pending_secret === 'string' && rot.pending_secret) {
+    state.totpRotation.pendingSecret = rot.pending_secret;
+  } else if (!state.totpRotation.hasPending) {
+    state.totpRotation.pendingSecret = '';
+    state.totpRotation.pendingSecretRevealed = false;
+  }
   if (!state.totpRotation.hasPending) {
     stopPendingTotpTimer();
     state.totpRotation.pending.code = '';
+  }
+}
+
+function renderTotpRotationPendingSecret() {
+  const box = $('wsTotpRotationPendingSecretBox');
+  const inp = $('wsTotpRotationPendingSecretDisplay');
+  const toggle = $('wsTotpRotationPendingSecretToggleBtn');
+  if (!box || !inp) return;
+  const secret = state.totpRotation.pendingSecret;
+  if (!state.totpRotation.hasPending || !secret) {
+    box.classList.add('hidden');
+    inp.value = '';
+    return;
+  }
+  box.classList.remove('hidden');
+  inp.type = state.totpRotation.pendingSecretRevealed ? 'text' : 'password';
+  inp.value = secret;
+  if (toggle) {
+    toggle.textContent = state.totpRotation.pendingSecretRevealed ? '隐藏' : '显示';
   }
 }
 
@@ -3140,6 +3167,7 @@ function renderTotpRotationUi() {
   $('wsTotpRotationCancelBtn').disabled = !state.totpRotation.active || busy;
 
   renderPendingTotpBox();
+  renderTotpRotationPendingSecret();
 }
 
 async function loadVaultEntryIntoWorkspace(email, { syncTotp = true } = {}) {
@@ -4634,12 +4662,19 @@ function bindEvents() {
     try {
       const res = await api(`${base}/pending`, { method: 'PUT', body: { secret } });
       applyTotpRotationPayload(res.totp_rotation);
+      state.totpRotation.pendingSecretRevealed = false;
       $('wsTotpRotationPendingInput').value = '';
       await refreshPendingTotpCode();
       showToast('已保存待确认的新 2FA 密钥（凭据库尚未更新）');
     } catch (err) {
       showToast(err.message, true);
     }
+  });
+
+  $('wsTotpRotationPendingSecretToggleBtn')?.addEventListener('click', () => {
+    if (!state.totpRotation.pendingSecret) return;
+    state.totpRotation.pendingSecretRevealed = !state.totpRotation.pendingSecretRevealed;
+    renderTotpRotationPendingSecret();
   });
 
   $('wsTotpRotationCaptureBtn')?.addEventListener('click', async () => {
@@ -4655,6 +4690,7 @@ function bindEvents() {
       });
       applyTotpRotationPayload(res.totp_rotation);
       if (res.captured) {
+        state.totpRotation.pendingSecretRevealed = false;
         await refreshPendingTotpCode();
       }
       showToast(res.message || (res.captured ? '抓取成功' : '未抓取到新密钥'), !res.captured);
