@@ -209,6 +209,25 @@ def test_extract_multiline_grouped_secret() -> None:
 def test_extract_ignores_common_word_quad_runs() -> None:
     assert extract_totp_candidates_from_text("Please read THIS HELP PAGE NEXT TIME") == []
     assert extract_totp_candidates_from_text("THIS HELP PAGE NEXT") == []
+    assert extract_totp_candidates_from_text("AUTH ENTI CATO RAPP") == []
+
+
+@pytest.mark.parametrize(
+    "blob",
+    [
+        "JBSW Y3DP EHPK 3PXP SHOW",
+        "JBSW Y3DP EHPK 3PXP TYPE",
+        "JBSW Y3DP EHPK 3PXP COPY",
+        "JBSW Y3DP EHPK 3PXP DONE",
+        "JBSW Y3DP EHPK 3PXP NEXT",
+        "JBSW Y3DP EHPK 3PXP  CODE",
+        "key JBSW Y3DP EHPK 3PXP code",
+        "Copy JBSW Y3DP EHPK 3PXP",
+    ],
+)
+def test_extract_grouped_secret_ignores_same_line_adjacent_words(blob: str) -> None:
+    found = extract_totp_candidates_from_text(blob)
+    assert [normalize_pending_secret(x) for x in found] == [OLD_SECRET]
 
 
 def test_capture_does_not_store_prose_only_candidates(vault_client: TestClient) -> None:

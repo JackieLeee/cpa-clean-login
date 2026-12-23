@@ -11,7 +11,8 @@ from .totp import parse_totp_input
 _OTPAUTH_TOTP_RE = re.compile(r"otpauth://totp[^\s\"'<>]+", re.IGNORECASE)
 _BASE32_CANDIDATE_RE = re.compile(r"\b[A-Z2-7]{16,}\b")
 _B32_CHARS = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZ234567")
-_GROUP_SEPARATORS = " \t\r-"
+_B32_DIGITS = frozenset("234567")
+_VALID_GROUPED_LENGTHS = (4, 8)
 # Quad tokens that decode as Base32 but are usually UI / instruction words, not secrets.
 _COMMON_B32_QUADS = frozenset(
     {
@@ -67,12 +68,21 @@ def _is_b32_quad(token: str) -> bool:
     return all(ch.upper() in _B32_CHARS for ch in token)
 
 
-def _line_has_grouped_quad_run(line: str) -> bool:
-    """True when the line looks like a continuation of space/hyphen grouped Base32 quads."""
-    parts = [part for part in re.split(r"[\s\-]+", line.strip()) if part]
-    if len(parts) < 2:
-        return False
-    return all(_is_b32_quad(part) for part in parts)
+def _strip_markup(line: str) -> str:
+    return re.sub(r"<[^>]*>", " ", line)
+
+
+def _quads_on_line(line: str) -> list[str]:
+    cleaned = _strip_markup(line)
+    parts = [part for part in re.split(r"[\s\-]+", cleaned.strip()) if part]
+    return [part for part in parts if _is_b32_quad(part)]
+
+
+def _line_single_quad(line: str) -> str | None:
+    parts = [part for part in re.split(r"[\s\-]+", _strip_markup(line).strip()) if part]
+    if len(parts) != 1 or not _is_b32_quad(parts[0]):
+        return None
+    return parts[0]
 
 
 def _grouped_secret_is_plausible(groups: list[str]) -> bool:
@@ -82,76 +92,107 @@ def _grouped_secret_is_plausible(groups: list[str]) -> bool:
     common_hits = sum(1 for g in upper_groups if g in _COMMON_B32_QUADS)
     if common_hits >= max(3, (len(upper_groups) + 1) // 2):
         return False
+    joined = "".join(upper_groups)
+    if not any(ch in _B32_DIGITS for ch in joined):
+        return False
+    if all(part.isalpha() and not any(ch in _B32_DIGITS for ch in part) for part in upper_groups):
+        return False
     return True
 
 
-def _parse_grouped_secret_at(text: str, start: int) -> tuple[str | None, int]:
-    """Parse a grouped Base32 display starting at ``start``; return (secret, end_index)."""
-    end = start
-    if start + 4 > len(text) or not _is_b32_quad(text[start : start + 4]):
-        return None, start + 1
-    groups: list[str] = [text[start : start + 4]]
-    i = start + 4
-    while True:
-        j = i
-        saw_newline = False
-        while j < len(text) and text[j] in _GROUP_SEPARATORS:
-            j += 1
-        while j < len(text) and text[j] == "\n":
-            saw_newline = True
-            j += 1
-        while j < len(text) and text[j] in _GROUP_SEPARATORS:
-            j += 1
-        if j == i:
-            break
-        if saw_newline and len(groups) >= 4:
-            line_end = text.find("\n", j)
-            next_line = text[j:line_end] if line_end != -1 else text[j:]
-            if not _line_has_grouped_quad_run(next_line):
-                break
-        if j + 4 > len(text):
-            break
-        quad = text[j : j + 4]
-        if not _is_b32_quad(quad):
-            break
-        after = j + 4
-        if after < len(text) and text[after] not in _GROUP_SEPARATORS + "\n" and text[after].upper() in _B32_CHARS:
-            break
-        groups.append(quad)
-        i = j + 4
-
-    if len(groups) < 4:
-        return None, start + 1
+def _try_add_grouped_run(groups: list[str], results: list[str], seen: set[str]) -> None:
+    if len(groups) not in _VALID_GROUPED_LENGTHS:
+        return
     if not _grouped_secret_is_plausible(groups):
-        return None, start + 1
+        return
     joined = "".join(g.upper() for g in groups)
     try:
-        secret = normalize_pending_secret(joined)
+        norm = normalize_pending_secret(joined)
     except ValueError:
-        return None, start + 1
-    end = i
-    return secret, end
+        return
+    key = norm.lower()
+    if key in seen:
+        return
+    seen.add(key)
+    results.append(norm)
+
+
+def _candidate_windows_on_line(quads: list[str]) -> list[list[str]]:
+    n = len(quads)
+    if n < 4:
+        return []
+    if n in (4, 8):
+        return [quads]
+    if n == 5:
+        if quads[0].upper() in _COMMON_B32_QUADS:
+            return [quads[1:5]]
+        return [quads[0:4]]
+    return [quads[0:4], quads[n - 4 : n]]
+
+
+def _window_is_plausible(groups: list[str], line_quads: list[str]) -> bool:
+    if not _grouped_secret_is_plausible(groups):
+        return False
+    n = len(line_quads)
+    if n <= 4:
+        return True
+    start = -1
+    for idx in range(n - 3):
+        if line_quads[idx : idx + 4] == groups:
+            start = idx
+            break
+    if start < 0:
+        return False
+    if start > 0 and groups[0].upper() in _COMMON_B32_QUADS:
+        return False
+    if start + 4 < n and groups[-1].upper() in _COMMON_B32_QUADS:
+        return False
+    return True
 
 
 def _extract_grouped_base32_secrets(text: str) -> list[str]:
     results: list[str] = []
     seen: set[str] = set()
-    i = 0
-    length = len(text)
-    while i <= length - 4:
-        if not _is_b32_quad(text[i : i + 4]):
-            i += 1
+    lines = text.splitlines()
+
+    idx = 0
+    while idx < len(lines):
+        single_run: list[str] = []
+        cursor = idx
+        while cursor < len(lines):
+            quad = _line_single_quad(lines[cursor])
+            if quad is None:
+                break
+            single_run.append(quad)
+            cursor += 1
+        if len(single_run) in _VALID_GROUPED_LENGTHS:
+            _try_add_grouped_run(single_run, results, seen)
+        idx = cursor if cursor > idx else idx + 1
+
+    skip_line_indexes: set[int] = set()
+    for line_index, line in enumerate(lines):
+        if line_index in skip_line_indexes:
             continue
-        if i > 0 and text[i - 1].upper() in _B32_CHARS and text[i - 1] not in _GROUP_SEPARATORS + "\n":
-            i += 1
+        quads = _quads_on_line(line)
+        if not quads:
             continue
-        secret, next_i = _parse_grouped_secret_at(text, i)
-        if secret and secret.lower() not in seen:
-            seen.add(secret.lower())
-            results.append(secret)
-            i = max(next_i, i + 1)
+
+        paired_next = False
+        if len(quads) == 4 and line_index + 1 < len(lines):
+            next_quads = _quads_on_line(lines[line_index + 1])
+            if len(next_quads) == 4:
+                _try_add_grouped_run(quads + next_quads, results, seen)
+                paired_next = True
+                skip_line_indexes.add(line_index + 1)
+
+        if paired_next and len(quads) == 4:
             continue
-        i += 1
+
+        for group in _candidate_windows_on_line(quads):
+            if not _window_is_plausible(group, quads):
+                continue
+            _try_add_grouped_run(group, results, seen)
+
     return results
 
 
