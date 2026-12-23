@@ -184,6 +184,56 @@ def test_extract_ignores_ordinary_words() -> None:
     assert extract_totp_candidates_from_text(prose) == []
 
 
+@pytest.mark.parametrize(
+    "blob",
+    [
+        "JBSW Y3DP EHPK 3PXP\nEnter code",
+        "JBSW Y3DP EHPK 3PXP Enter the code",
+        "JBSW Y3DP EHPK 3PXP\nNEXT",
+    ],
+)
+def test_extract_grouped_secret_does_not_swallow_following_words(blob: str) -> None:
+    found = extract_totp_candidates_from_text(blob)
+    norms = [normalize_pending_secret(x) for x in found]
+    assert OLD_SECRET in norms
+    assert "JBSWY3DPEHPK3PXPENTE" not in norms
+    assert "JBSWY3DPEHPK3PXPNEXT" not in norms
+
+
+def test_extract_multiline_grouped_secret() -> None:
+    blob = "GEZD GNBV GY3T QOJQ\nGEZD GNBV GY3T QOJQ"
+    found = extract_totp_candidates_from_text(blob)
+    assert any(normalize_pending_secret(x) == NEW_SECRET for x in found)
+
+
+def test_extract_ignores_common_word_quad_runs() -> None:
+    assert extract_totp_candidates_from_text("Please read THIS HELP PAGE NEXT TIME") == []
+    assert extract_totp_candidates_from_text("THIS HELP PAGE NEXT") == []
+
+
+def test_capture_does_not_store_prose_only_candidates(vault_client: TestClient) -> None:
+    vault_client.post(f"/api/vault/{EMAIL}/totp-rotation/start", headers=_headers(), json={})
+    manager = vault_client.app.state.manager  # type: ignore[attr-defined]
+    prose_candidates = extract_totp_candidates_from_text(
+        "OpenAI settings\nManage your password here.\nTHIS HELP PAGE NEXT\n"
+    )
+    assert prose_candidates == []
+
+    with patch.object(
+        manager,
+        "extract_totp_candidates_from_session",
+        new=AsyncMock(return_value=prose_candidates),
+    ):
+        cap = vault_client.post(
+            f"/api/vault/{EMAIL}/totp-rotation/capture-from-session",
+            headers=_headers(),
+            json={"session_id": "sess-test-prose"},
+        )
+    assert cap.status_code == 200
+    assert cap.json()["captured"] is False
+    assert _store_from_client(vault_client).get_totp_rotation(EMAIL).pending_new_secret == ""
+
+
 def test_capture_ambiguous_when_multiple_new_secrets(vault_client: TestClient) -> None:
     vault_client.post(f"/api/vault/{EMAIL}/totp-rotation/start", headers=_headers(), json={})
     vault_client.put(
