@@ -90,6 +90,7 @@ class ActiveLoginRuntime:
     callback_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     generation: int = 0
     pending_new_record: AccountRecord | None = None
+    pending_worker_responses: dict[str, asyncio.Future[Any]] = field(default_factory=dict)
 
 
 _INTERACTIVE_LOGIN_ACTIVE_STATUSES = frozenset(
@@ -2334,6 +2335,11 @@ class SessionManager:
                 elif ev_name == "callback_captured":
                     redirect_url = str(ev.get("redirect_url") or "")
                     asyncio.create_task(self.complete_oauth_callback(session_id, redirect_url))
+                elif ev_name == "totp_extract_result":
+                    req_id = str(ev.get("request_id") or "")
+                    fut = rt.pending_worker_responses.pop(req_id, None)
+                    if fut and not fut.done():
+                        fut.set_result(list(ev.get("candidates") or []))
                 elif ev_name == "error":
                     rt.state.status = "error"
                     rt.state.error = str(ev.get("message") or "Browser worker error")
@@ -2733,6 +2739,33 @@ class SessionManager:
             raise SessionError("Login browser is not running", status_code=409)
         rt.process.stdin.write((json.dumps(cmd) + "\n").encode("utf-8"))
         await rt.process.stdin.drain()
+
+    async def extract_totp_candidates_from_session(
+        self,
+        session_id: str,
+        *,
+        timeout_sec: float = 8.0,
+    ) -> list[str]:
+        import secrets as _secrets
+
+        rt = self._sessions.get(session_id)
+        if not rt or not rt.process or rt.process.returncode is not None:
+            raise SessionError("Login browser is not running", status_code=409)
+        request_id = _secrets.token_hex(8)
+        loop = asyncio.get_running_loop()
+        fut: asyncio.Future[Any] = loop.create_future()
+        rt.pending_worker_responses[request_id] = fut
+        try:
+            await self.send_worker_command(
+                session_id,
+                {"cmd": "extract_totp_secrets", "request_id": request_id},
+            )
+            return await asyncio.wait_for(fut, timeout=timeout_sec)
+        except asyncio.TimeoutError as exc:
+            rt.pending_worker_responses.pop(request_id, None)
+            raise SessionError("读取浏览器页面超时", status_code=504) from exc
+        finally:
+            rt.pending_worker_responses.pop(request_id, None)
 
     async def cancel_login(self, session_id: str) -> LoginSessionState:
         rt = self._sessions.get(session_id)

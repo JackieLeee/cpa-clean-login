@@ -67,6 +67,10 @@ from .models import (
     VaultImportRequest,
     VaultParseRequest,
     VaultPatchRequest,
+    VaultTotpRotationCaptureRequest,
+    VaultTotpRotationPendingRequest,
+    VaultTotpRotationRecord,
+    VaultTotpRotationStartRequest,
     VaultUpsertRequest,
 )
 from .proxies import (
@@ -85,6 +89,12 @@ from .proxy_scoring import score_all_proxies, sync_proxy_account_ledger
 from .session_manager import SessionError, SessionManager
 from .storage import StateStore
 from .totp import generate_totp
+from .totp_rotation import (
+    apply_rotation_confirm,
+    normalize_pending_secret,
+    resolve_capture_from_candidates,
+    rotation_status_payload,
+)
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 
@@ -887,14 +897,29 @@ def create_app(
     @app.get("/api/vault", dependencies=[Depends(require_admin)])
     async def api_list_vault() -> dict[str, Any]:
         entries = state_store.list_vault_entries()
-        return {"entries": [summarize_vault_entry(e) for e in entries]}
+        rotations = state_store.list_totp_rotations()
+        summaries = []
+        for e in entries:
+            rot = rotations.get(e.email.strip().lower())
+            summaries.append(
+                summarize_vault_entry(
+                    e,
+                    totp_rotation_active=rot is not None,
+                    totp_rotation_has_pending=bool(rot and rot.pending_new_secret),
+                )
+            )
+        return {"entries": summaries}
 
     @app.get("/api/vault/{email}", dependencies=[Depends(require_admin)])
     async def api_get_vault_entry(email: str) -> dict[str, Any]:
         entry = state_store.get_vault_entry(email)
         if not entry:
             raise HTTPException(status_code=404, detail="Vault entry not found")
-        return {"entry": entry.model_dump(mode="json")}
+        rot = state_store.get_totp_rotation(email)
+        return {
+            "entry": entry.model_dump(mode="json"),
+            "totp_rotation": rotation_status_payload(rot, include_pending_secret=True),
+        }
 
     @app.post("/api/vault/parse", dependencies=[Depends(require_admin)])
     async def api_parse_vault(body: VaultParseRequest) -> dict[str, Any]:
@@ -977,7 +1002,158 @@ def create_app(
         deleted = await state_store.delete_vault_entry(email)
         if not deleted:
             raise HTTPException(status_code=404, detail="Vault entry not found")
+        await state_store.clear_totp_rotation(email)
         return {"deleted": True}
+
+    def _vault_email_key(email: str) -> str:
+        key = (email or "").strip()
+        if not key:
+            raise HTTPException(status_code=400, detail="Invalid email")
+        return key
+
+    @app.get("/api/vault/{email}/totp-rotation", dependencies=[Depends(require_admin)])
+    async def api_totp_rotation_status(email: str) -> dict[str, Any]:
+        target = _vault_email_key(email)
+        entry = state_store.get_vault_entry(target)
+        if not entry:
+            raise HTTPException(status_code=404, detail="Vault entry not found")
+        rot = state_store.get_totp_rotation(target)
+        return {"totp_rotation": rotation_status_payload(rot, include_pending_secret=True)}
+
+    @app.post("/api/vault/{email}/totp-rotation/start", dependencies=[Depends(require_admin)])
+    async def api_totp_rotation_start(email: str, body: VaultTotpRotationStartRequest | None = None) -> dict[str, Any]:
+        target = _vault_email_key(email)
+        entry = state_store.get_vault_entry(target)
+        if not entry:
+            raise HTTPException(status_code=404, detail="Vault entry not found")
+        if not entry.totp_secret:
+            raise HTTPException(status_code=400, detail="凭据库中尚无 2FA 密钥，无法开始更换流程")
+        session_id = (body.session_id if body else None) or None
+        if session_id:
+            sess = manager.get_session_state(session_id)
+            if not sess:
+                raise HTTPException(status_code=404, detail="登录会话不存在")
+        existing_rot = state_store.get_totp_rotation(target)
+        if existing_rot:
+            updates: dict[str, Any] = {}
+            if session_id:
+                updates["session_id"] = session_id
+            record = existing_rot.model_copy(update=updates) if updates else existing_rot
+        else:
+            record = VaultTotpRotationRecord(
+                email=entry.email,
+                session_id=session_id,
+                pending_new_secret="",
+            )
+        saved = await state_store.upsert_totp_rotation(record)
+        return {"totp_rotation": rotation_status_payload(saved, include_pending_secret=True)}
+
+    @app.put("/api/vault/{email}/totp-rotation/pending", dependencies=[Depends(require_admin)])
+    async def api_totp_rotation_set_pending(email: str, body: VaultTotpRotationPendingRequest) -> dict[str, Any]:
+        target = _vault_email_key(email)
+        entry = state_store.get_vault_entry(target)
+        if not entry:
+            raise HTTPException(status_code=404, detail="Vault entry not found")
+        rot = state_store.get_totp_rotation(target)
+        if not rot:
+            raise HTTPException(status_code=409, detail="尚未开始更换 2FA 流程")
+        try:
+            norm = normalize_pending_secret(body.secret)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        updated = await state_store.upsert_totp_rotation(
+            rot.model_copy(update={"pending_new_secret": norm})
+        )
+        return {"totp_rotation": rotation_status_payload(updated, include_pending_secret=True)}
+
+    @app.post("/api/vault/{email}/totp-rotation/pending-totp", dependencies=[Depends(require_admin)])
+    async def api_totp_rotation_pending_totp(email: str) -> dict[str, Any]:
+        target = _vault_email_key(email)
+        rot = state_store.get_totp_rotation(target)
+        if not rot or not rot.pending_new_secret:
+            raise HTTPException(status_code=409, detail="没有待确认的新 2FA 密钥")
+        try:
+            return generate_totp(rot.pending_new_secret)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/vault/{email}/totp-rotation/capture-from-session", dependencies=[Depends(require_admin)])
+    async def api_totp_rotation_capture(email: str, body: VaultTotpRotationCaptureRequest) -> dict[str, Any]:
+        target = _vault_email_key(email)
+        entry = state_store.get_vault_entry(target)
+        if not entry:
+            raise HTTPException(status_code=404, detail="Vault entry not found")
+        rot = state_store.get_totp_rotation(target)
+        if not rot:
+            raise HTTPException(status_code=409, detail="尚未开始更换 2FA 流程")
+        try:
+            raw_candidates = await manager.extract_totp_candidates_from_session(body.session_id)
+        except SessionError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
+        outcome, chosen = resolve_capture_from_candidates(
+            raw_candidates,
+            current_vault_secret=entry.totp_secret,
+        )
+        if outcome == "ambiguous":
+            return {
+                "captured": False,
+                "candidate_count": len(raw_candidates),
+                "ambiguous": True,
+                "totp_rotation": rotation_status_payload(rot, include_pending_secret=True),
+                "message": "页面上发现多个可能的新 2FA 密钥，请手动粘贴其中一个",
+            }
+        if outcome != "saved" or not chosen:
+            return {
+                "captured": False,
+                "candidate_count": len(raw_candidates),
+                "totp_rotation": rotation_status_payload(rot, include_pending_secret=True),
+                "message": "页面上未找到与当前不同的新 2FA 密钥，请手动粘贴",
+            }
+        updated = await state_store.upsert_totp_rotation(
+            rot.model_copy(update={"pending_new_secret": chosen, "session_id": body.session_id})
+        )
+        return {
+            "captured": True,
+            "candidate_count": len(raw_candidates),
+            "totp_rotation": rotation_status_payload(updated, include_pending_secret=True),
+            "message": "已保存待确认的新 2FA 密钥",
+        }
+
+    @app.post("/api/vault/{email}/totp-rotation/confirm", dependencies=[Depends(require_admin)])
+    async def api_totp_rotation_confirm(email: str) -> dict[str, Any]:
+        target = _vault_email_key(email)
+        entry = state_store.get_vault_entry(target)
+        if not entry:
+            raise HTTPException(status_code=404, detail="Vault entry not found")
+        rot = state_store.get_totp_rotation(target)
+        if not rot:
+            raise HTTPException(status_code=409, detail="尚未开始更换 2FA 流程")
+        try:
+            new_entry = apply_rotation_confirm(entry, rot)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        saved = await state_store.upsert_vault_entries([new_entry])
+        await state_store.clear_totp_rotation(target)
+        return {
+            "entry": saved[0].model_dump(mode="json"),
+            "summary": summarize_vault_entry(saved[0]),
+            "totp_rotation": rotation_status_payload(None),
+        }
+
+    @app.post("/api/vault/{email}/totp-rotation/cancel", dependencies=[Depends(require_admin)])
+    async def api_totp_rotation_cancel(email: str) -> dict[str, Any]:
+        target = _vault_email_key(email)
+        entry = state_store.get_vault_entry(target)
+        if not entry:
+            raise HTTPException(status_code=404, detail="Vault entry not found")
+        cleared = await state_store.clear_totp_rotation(target)
+        if not cleared:
+            raise HTTPException(status_code=409, detail="当前没有进行中的更换 2FA 流程")
+        return {
+            "cancelled": True,
+            "entry": entry.model_dump(mode="json"),
+            "totp_rotation": rotation_status_payload(None),
+        }
 
     @app.post("/api/vault/fetch-email-code", dependencies=[Depends(require_admin)])
     async def api_fetch_email_code(body: EmailCodeFetchRequest) -> dict[str, Any]:

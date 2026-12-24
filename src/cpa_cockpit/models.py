@@ -601,6 +601,27 @@ class EmailCodeFetchRequest(BaseModel):
     proxy_id: str | None = None
 
 
+class VaultTotpRotationRecord(BaseModel):
+    """Persisted pending state for assisted TOTP rotation (secrets stay off the vault until confirm)."""
+
+    email: str
+    started_at: str = Field(default_factory=utc_now_iso)
+    session_id: str | None = None
+    pending_new_secret: str = ""
+
+
+class VaultTotpRotationStartRequest(BaseModel):
+    session_id: str | None = None
+
+
+class VaultTotpRotationPendingRequest(BaseModel):
+    secret: str = Field(min_length=4, max_length=4096)
+
+
+class VaultTotpRotationCaptureRequest(BaseModel):
+    session_id: str = Field(min_length=8, max_length=128)
+
+
 # ---- Unified Protection Center v2 (Single Arbiter: Quota + 529 + Cooldown + Health + Alerts) ----
 
 AudioProbeStatus = Literal["ok", "unavailable", "error"]
