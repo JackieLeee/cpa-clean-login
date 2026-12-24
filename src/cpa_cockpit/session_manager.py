@@ -25,6 +25,7 @@ from .cpa_client import (
 from .cpa_config_editor import (
     RECOMMENDED_CPA_YAML,
     apply_cpa_routing_hardening,
+    read_local_cpa_dot_channel,
     read_local_cpa_routing,
     resolve_cpa_config_path,
 )
@@ -624,11 +625,19 @@ class SessionManager:
             )
         except DotBridgeError as exc:
             live["error"] = str(exc)
+
+        cpa_dot_channel: dict[str, Any] = {"available": False}
+        app_cfg = self.store.get_config()
+        path_info = resolve_cpa_config_path(app_cfg.cpa_config_path)
+        if path_info.get("exists") and path_info.get("resolved_path"):
+            cpa_dot_channel = read_local_cpa_dot_channel(Path(path_info["resolved_path"]))
+
         return {
             "config": cfg.model_dump(mode="json"),
             "enabled_accounts": enabled_accounts,
             "accounts_eval": accounts_eval,
             "live": live,
+            "cpa_dot_channel": cpa_dot_channel,
         }
 
     async def run_dot_bridge_eval(self, req: Any) -> dict[str, Any]:

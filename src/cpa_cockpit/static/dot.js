@@ -232,6 +232,14 @@ export function createDotController({
       const up = live.upstream || {};
       const parts = [];
       parts.push(`已授权账号：<strong>${authorized.length}</strong> 个${cfg.active_cpa_name ? ` · 当前绑定：<code>${escapeHtml(cfg.active_cpa_name)}</code>` : ''}`);
+      const cpaDot = info.cpa_dot_channel || {};
+      if (cpaDot.available) {
+        parts.push(
+          cpaDot.mounted
+            ? `CPA 挂载：<strong>已挂载</strong>（${escapeHtml(cpaDot.storage || 'unknown')} 布局，${cpaDot.model_count || 0} 个模型${cpaDot.has_direct_proxy ? '，proxy-url direct' : ''}）`
+            : 'CPA 挂载：<span class="muted">未挂载 chatgpt-dot</span>',
+        );
+      }
       if (live.reachable) {
         parts.push(`上游：${up.connected ? `已连接（${escapeHtml(up.email || up.plan || 'ok')}）` : '未登录'}${live.api_key_masked ? ` · 密钥 <code>${escapeHtml(live.api_key_masked)}</code>` : ''}${rlText ? ` · 上游额度：<strong>${escapeHtml(rlText)}</strong>` : ''}`);
         if (models.length) {
