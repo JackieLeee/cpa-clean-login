@@ -811,8 +811,8 @@ function renderCandyEval() {
                   <button type="button" class="btn btn-secondary btn-sm" data-eact="candy" data-name="${escapeHtml(r.cpa_name)}" ${isInactive ? 'disabled title="未启用账号"' : ''}>糖果</button>
                   <button type="button" class="btn btn-secondary btn-sm" data-eact="audio" data-name="${escapeHtml(r.cpa_name)}" ${isInactive ? 'disabled title="未启用账号"' : ''}>音频</button>
                   <button type="button" class="btn btn-ghost btn-sm" data-eact="pelican" data-name="${escapeHtml(r.cpa_name)}" title="画鹈鹕测试" ${isInactive ? 'disabled' : ''}>鹈鹕</button>
-                  ${pendingAudio ? `<button type="button" class="btn btn-primary btn-sm" data-eact="adopt" data-kind="audio" data-rid="${escapeHtml(pendingAudio.id)}" data-name="${escapeHtml(r.cpa_name)}" title="将手动音频结果写入风控">采纳</button>` : ''}
-                  ${pendingCandy && !pendingAudio ? `<button type="button" class="btn btn-primary btn-sm" data-eact="adopt" data-kind="candy" data-rid="${escapeHtml(pendingCandy.id)}" data-name="${escapeHtml(r.cpa_name)}">采纳</button>` : ''}
+                  ${pendingAudio ? `<button type="button" class="btn btn-primary btn-sm" data-eact="adopt" data-kind="audio" data-rid="${escapeHtml(pendingAudio.id)}" data-name="${escapeHtml(r.cpa_name)}" title="将手动音频结果写入风控">采纳音频</button>` : ''}
+                  ${pendingCandy ? `<button type="button" class="btn btn-primary btn-sm" data-eact="adopt" data-kind="candy" data-rid="${escapeHtml(pendingCandy.id)}" data-name="${escapeHtml(r.cpa_name)}" title="仅标准糖果题（答案 21）可采纳进风控">采纳糖果</button>` : ''}
                 `}
             </div>
           </td>
@@ -923,7 +923,7 @@ async function runEvalCompareSelected() {
     ).join('');
     openModal(
       `并排对比 · ${questionId}`,
-      `<p class="muted" style="font-size:12px;">结果仅记录在检测层；采纳进风控请在各行点击「采纳」。</p>
+      `<p class="muted" style="font-size:12px;">并排对比结果仅供展示，不会进入「待采纳」；只有评测页「标准糖果题」手动跑出的结果可点「采纳糖果」写入风控。</p>
        <table class="accounts-table"><thead><tr><th>账号</th><th>状态</th><th>摘录</th></tr></thead><tbody>${rows || '<tr><td colspan="3" class="muted">无结果</td></tr>'}</tbody></table>`
     );
     await loadCandyEval();

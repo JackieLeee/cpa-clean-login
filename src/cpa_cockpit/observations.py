@@ -6,7 +6,7 @@ from dataclasses import dataclass, field
 from typing import Any, Literal
 
 ObservationKind = Literal["audio", "candy", "pelican", "siwc", "compare", "attestation"]
-ObservationSource = Literal["manual", "health", "scheduled"]
+ObservationSource = Literal["manual", "health", "scheduled", "compare", "attestation"]
 
 
 @dataclass

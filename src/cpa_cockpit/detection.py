@@ -133,7 +133,7 @@ class DetectionService:
                     model=model,
                     effort=effort,
                     runs=1,
-                    source="manual",
+                    source="compare",
                     prompt=q.prompt,
                     expected_answer=exp,
                 )
@@ -158,7 +158,7 @@ class DetectionService:
                 obs = Observation(
                     cpa_name=name,
                     kind="compare",
-                    source="manual",
+                    source="compare",
                     record_id=rid,
                     created_at=utc_now_iso(),
                     model=model,
@@ -175,13 +175,14 @@ class DetectionService:
                 await self._native.persist_observation(name, obs)
                 t0_obs = obs
             else:
-                obs = await self.probe_audio(cred, model=model, source="manual")
+                obs = await self.probe_audio(cred, model=model, source="compare")
                 t0_obs = obs
             row = {
                 "cpa_name": name,
                 "observation_id": t0_obs.record_id if t0_obs else None,
                 "kind": q.kind,
                 "status": t0_obs.candy_status or t0_obs.audio_status if t0_obs else "error",
+                "adoptable_for_policy": False,
             }
             if t0_obs and t0_obs.kind == "candy":
                 row["answer"] = t0_obs.candy_answer
@@ -208,14 +209,19 @@ class DetectionService:
         effort: str,
     ) -> Observation:
         """Display-only model A/B candy latency fingerprint; default off at API layer."""
+        cpa = self._cpa_provider()
         cpa_name = str(cred.get("name") or "")
-        lst_a = await self.probe_candy(cred, model=model_a, effort=effort, runs=1, source="manual")
-        lst_b = await self.probe_candy(cred, model=model_b, effort=effort, runs=1, source="manual")
+        lst_a = await self._native.run_candy_sync(
+            cpa, cred, model=model_a, effort=effort, runs=1, source="attestation", persist=False
+        )
+        lst_b = await self._native.run_candy_sync(
+            cpa, cred, model=model_b, effort=effort, runs=1, source="attestation", persist=False
+        )
         rid = f"att_{uuid.uuid4().hex[:8]}"
         obs = Observation(
             cpa_name=cpa_name,
             kind="attestation",
-            source="manual",
+            source="attestation",
             record_id=rid,
             created_at=utc_now_iso(),
             model=f"{model_a}|{model_b}",
@@ -223,10 +229,10 @@ class DetectionService:
             extra={
                 "model_a": model_a,
                 "model_b": model_b,
-                "answer_a": lst_a[-1].candy_answer if lst_a else None,
-                "answer_b": lst_b[-1].candy_answer if lst_b else None,
-                "status_a": lst_a[-1].candy_status if lst_a else None,
-                "status_b": lst_b[-1].candy_status if lst_b else None,
+                "answer_a": lst_a[-1].get("answer") if lst_a else None,
+                "answer_b": lst_b[-1].get("answer") if lst_b else None,
+                "status_a": lst_a[-1].get("status") if lst_a else None,
+                "status_b": lst_b[-1].get("status") if lst_b else None,
                 "display_only": True,
             },
         )

@@ -313,7 +313,22 @@ class NativeEvalService:
     def _stamp_eval_meta(rec: dict[str, Any], *, source: str = "manual") -> dict[str, Any]:
         rec.setdefault("source", source)
         rec.setdefault("policy_adopted_at", None)
+        if "expected" in rec:
+            rec["adoptable_for_policy"] = source == "manual" and rec.get("expected") == CANDY_EXPECTED_ANSWER
         return rec
+
+    @staticmethod
+    def is_record_adoptable_for_policy(rec: dict[str, Any], *, kind: str) -> bool:
+        src = rec.get("source")
+        if src is None or str(src) != "manual":
+            return False
+        if kind == "audio":
+            return True
+        if kind == "candy":
+            if rec.get("adoptable_for_policy") is False:
+                return False
+            return rec.get("expected") == CANDY_EXPECTED_ANSWER
+        return False
 
     async def persist_observation(self, cpa_name: str, obs: Any) -> None:
         from .observations import Observation
@@ -380,13 +395,16 @@ class NativeEvalService:
         """Latest manual observations not yet adopted into protection.json."""
         b = self._records.get(cpa_name) or {}
 
-        def _pending(rows: list[dict[str, Any]] | None) -> dict[str, Any] | None:
+        def _pending(rows: list[dict[str, Any]] | None, *, candy: bool = False) -> dict[str, Any] | None:
             if not rows:
                 return None
             for row in reversed(rows):
-                if str(row.get("source") or "manual") != "manual":
+                src = row.get("source")
+                if src is None or str(src) != "manual":
                     continue
                 if row.get("policy_adopted_at"):
+                    continue
+                if candy and not NativeEvalService.is_record_adoptable_for_policy(row, kind="candy"):
                     continue
                 return {
                     "id": row.get("id"),
@@ -398,7 +416,7 @@ class NativeEvalService:
 
         return {
             "audio": _pending(b.get("audio")),
-            "candy": _pending(b.get("candies")),
+            "candy": _pending(b.get("candies"), candy=True),
         }
 
     def get_account_eval_summary(self, cpa_name: str) -> dict[str, Any]:
@@ -508,8 +526,9 @@ class NativeEvalService:
         prompt: str | None = None,
         source: str = "health",
         expected_answer: int | None = None,
+        persist: bool = True,
     ) -> list[dict[str, Any]]:
-        """Run 1..N candy evals synchronously for one credential and persist results."""
+        """Run 1..N candy evals synchronously for one credential; optionally persist results."""
         cpa_name = str(cred.get("name") or "")
         out: list[dict[str, Any]] = []
         for _ in range(max(1, min(5, int(runs)))):
@@ -571,14 +590,16 @@ class NativeEvalService:
                     "created_at": utc_now_iso(),
                 }
                 self._stamp_eval_meta(rec, source=source)
-            if source == "health":
+            if source in ("health", "compare", "attestation"):
                 rec["policy_adopted_at"] = rec.get("created_at")
-            async with self._lock:
-                b = self._acct_bucket(cpa_name)
-                b["candies"].append(rec)
-                if len(b["candies"]) > MAX_RECORDS_PER_ACCOUNT:
-                    b["candies"] = b["candies"][-MAX_RECORDS_PER_ACCOUNT:]
-                await self._save()
+                rec["adoptable_for_policy"] = False
+            if persist:
+                async with self._lock:
+                    b = self._acct_bucket(cpa_name)
+                    b["candies"].append(rec)
+                    if len(b["candies"]) > MAX_RECORDS_PER_ACCOUNT:
+                        b["candies"] = b["candies"][-MAX_RECORDS_PER_ACCOUNT:]
+                    await self._save()
             out.append(rec)
         return out
 

@@ -49,6 +49,8 @@ class PolicyAdoptionService:
         now_ts = datetime.now(timezone.utc).timestamp()
 
         k = kind.strip().lower()
+        if not NativeEvalService.is_record_adoptable_for_policy(rec_row, kind=k if k in ("audio", "candy") else "audio"):
+            raise ValueError("该观测不可采纳进风控（非 manual 来源、历史遗留记录、对比/attest 或非标糖果题）")
         if k == "audio":
             status = rec_row.get("status")
             prec.audio_status = status  # type: ignore[assignment]
