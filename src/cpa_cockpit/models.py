@@ -962,6 +962,8 @@ class ProtectionAccountRecord(BaseModel):
     true_idle_next_checkpoint_at: str | None = None
     true_idle_checkpoint_index: int = 0
     true_idle_health_managed: bool = False
+    # Set when health-managed true idle hits the continuous cap; blocks re-entering true idle until recovery.
+    health_managed_cap_reached_at: str | None = None
     health_confirmation_pending: bool = False
     health_last_probe_at: str | None = None
     # Health probes

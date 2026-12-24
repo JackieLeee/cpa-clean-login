@@ -597,6 +597,10 @@ def _health_probe_model(policy: ProtectionPolicy) -> str:
     return (policy.health_probe.model or "gpt-6.3-astra").strip()
 
 
+def account_health_managed_cap_reached(rec: ProtectionAccountRecord | None) -> bool:
+    return rec is not None and bool(rec.health_managed_cap_reached_at)
+
+
 def account_health_warrants_probe_model_isolate(
     rec: ProtectionAccountRecord | None,
     policy: ProtectionPolicy,
@@ -2570,7 +2574,7 @@ class ProtectionEngine:
     ) -> HealthScreenSignals:
         name = str(cred["name"])
         hp = pol.health_probe
-        now_iso = utc_now_iso()
+        now_iso = datetime.fromtimestamp(self._now(), tz=timezone.utc).isoformat()
         rec = self._ensure_record(st, name)
         audio_stat: str | None = None
         if mode in ("full", "audio_only") and hp.enable_audio_probe:
@@ -2620,6 +2624,10 @@ class ProtectionEngine:
             outcome = "low_priority"
             reason = f"{reason}（529 低优先不升级真静置）"
 
+        if outcome == "true_idle" and account_health_managed_cap_reached(rec):
+            outcome = "low_priority"
+            reason = f"{reason}（健康真静置已达连续上限，维持低优先每日复核）"
+
         if _account_blocks_auto_protection(cred, rec, pol):
             return None
 
@@ -2631,6 +2639,7 @@ class ProtectionEngine:
                 rec.cooldown_until = None
                 rec.cooldown_reason = None
             rec.health_verdict = "healthy"
+            rec.health_managed_cap_reached_at = None
             return reason + "（误判复核通过）"
 
         if outcome in ("inconclusive_low_priority", "low_priority"):
@@ -2672,6 +2681,7 @@ class ProtectionEngine:
             except TrueIdleReleaseError:
                 return "release_failed"
             rec.health_verdict = "degraded"
+            rec.health_managed_cap_reached_at = datetime.fromtimestamp(now_ts, tz=timezone.utc).isoformat()
             if pol.cooldown.enabled:
                 rec.cooldown_started_at = datetime.fromtimestamp(now_ts, tz=timezone.utc).isoformat()
                 rec.cooldown_until = datetime.fromtimestamp(
@@ -3006,6 +3016,7 @@ class ProtectionEngine:
 
             try:
                 now_ts = self._now()
+                probe_clock_iso = datetime.fromtimestamp(now_ts, tz=timezone.utc).isoformat()
                 scoped: list[dict[str, Any]] = []
                 skipped_free = 0
                 skipped_cooldown = 0
@@ -3143,8 +3154,8 @@ class ProtectionEngine:
                             name = str(c["name"])
                             ans = first_map.get(name)
                             rec = self._ensure_record(st, name)
-                            rec.candy_checked_at = now_iso
-                            rec.health_last_probe_at = now_iso
+                            rec.candy_checked_at = probe_clock_iso
+                            rec.health_last_probe_at = probe_clock_iso
                             if ans is None:
                                 rec.candy_status = "inconclusive"
                                 rec.candy_message = "首测无有效结论"
@@ -3275,6 +3286,7 @@ class ProtectionEngine:
                         positive_c = c_stat == "pass"
                         if (positive_a or positive_c) and a_stat in (None, "ok") and c_stat in (None, "pass"):
                             rec.health_verdict = "healthy"
+                            rec.health_managed_cap_reached_at = None
                             if not (rec.cooldown_reason and "529" in rec.cooldown_reason):
                                 rec.cooldown_started_at = None
                                 rec.cooldown_until = None

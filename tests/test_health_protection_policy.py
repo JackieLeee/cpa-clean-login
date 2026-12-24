@@ -25,8 +25,11 @@ from cpa_cockpit.models import (
 )
 from cpa_cockpit.protection_engine import (
     ProtectionEngine,
+    account_health_managed_cap_reached,
     account_health_warrants_probe_model_isolate,
     compute_account_verdict,
+    is_account_in_cooldown,
+    is_account_in_true_idle,
     parse_iso_ts,
 )
 from cpa_cockpit.models import ProtectionPolicy
@@ -203,6 +206,125 @@ async def test_health_managed_series_timeline_with_expire(tmp_store) -> None:
     assert rec_after.cooldown_until is not None
     assert rec_after.cooldown_reason and "96h" in rec_after.cooldown_reason
     assert cred["disabled"] is False
+    assert account_health_managed_cap_reached(rec_after)
+
+
+async def _run_health_series_to_96h_cap(
+    tmp_store,
+    mock: MockHealthCPA,
+    engine: ProtectionEngine,
+    clock: list[float],
+) -> tuple[dict, ProtectionAccountRecord, float]:
+    await engine.update_policy(
+        ProtectionPolicyUpdate(
+            health_probe=HealthProbeUpdate(
+                enabled=True,
+                candy_recovery_delay_sec=0,
+                true_idle_max_continuous_hours=96,
+                true_idle_initial_hours=36,
+                low_priority_retest_hours=24,
+            ),
+        )
+    )
+    await engine.run_health_inspection(cpa_names=[NAME_BAD], mode="full")
+    cred = next(c for c in mock.credentials if c["name"] == NAME_BAD)
+    rec = tmp_store.get_protection_state().accounts[NAME_BAD]
+    series_ts = parse_iso_ts(rec.true_idle_series_started_at)
+    assert series_ts is not None
+    for offset_h in (24, 36, 60, 84):
+        clock[0] = series_ts + offset_h * 3600
+        await engine.run_true_idle_checkpoints()
+    clock[0] = series_ts + 96 * 3600
+    await engine.run_true_idle_checkpoints()
+    rec_cap = tmp_store.get_protection_state().accounts[NAME_BAD]
+    assert account_health_managed_cap_reached(rec_cap)
+    assert cred["disabled"] is False
+    return cred, rec_cap, series_ts
+
+
+@pytest.mark.asyncio
+async def test_scheduled_health_inspection_after_96h_cap_does_not_reenter_true_idle(tmp_store) -> None:
+    """After cap fallback, periodic scheduled inspection must stay enabled in low priority."""
+    mock = MockHealthCPA()
+    for c in mock.credentials:
+        c.setdefault("excluded_models", [])
+    clock = [parse_iso_ts(SERIES_START) or 0.0]
+    engine = ProtectionEngine(
+        tmp_store,
+        lambda: CPAClient("http://cpa.test", "k", transport=mock.transport()),
+        now_fn=lambda: clock[0],
+        sleep_fn=lambda _s: None,
+    )
+    cred, rec_cap, series_ts = await _run_health_series_to_96h_cap(tmp_store, mock, engine, clock)
+    probe_at_cap = parse_iso_ts(rec_cap.health_last_probe_at)
+    assert probe_at_cap is not None
+
+    clock[0] = series_ts + 120 * 3600
+    assert is_account_in_cooldown(rec_cap, clock[0])
+    assert (clock[0] - probe_at_cap) >= 24 * 3600
+
+    await engine.run_health_inspection(mode="full")
+
+    rec = tmp_store.get_protection_state().accounts[NAME_BAD]
+    assert cred["disabled"] is False
+    assert not is_account_in_true_idle(rec, clock[0])
+    assert rec.true_idle_health_managed is False
+    assert account_health_managed_cap_reached(rec)
+    assert is_account_in_cooldown(rec, clock[0])
+    assert "gpt-6.3-astra" in (cred.get("excluded_models") or [])
+    assert cred.get("priority") == 0
+
+
+@pytest.mark.asyncio
+async def test_targeted_inspection_after_96h_cap_stays_low_priority(tmp_store) -> None:
+    mock = MockHealthCPA()
+    for c in mock.credentials:
+        c.setdefault("excluded_models", [])
+    clock = [parse_iso_ts(SERIES_START) or 0.0]
+    engine = ProtectionEngine(
+        tmp_store,
+        lambda: CPAClient("http://cpa.test", "k", transport=mock.transport()),
+        now_fn=lambda: clock[0],
+        sleep_fn=lambda _s: None,
+    )
+    cred, _, series_ts = await _run_health_series_to_96h_cap(tmp_store, mock, engine, clock)
+
+    clock[0] = series_ts + 120 * 3600
+    await engine.run_health_inspection(cpa_names=[NAME_BAD], mode="full")
+
+    rec = tmp_store.get_protection_state().accounts[NAME_BAD]
+    assert cred["disabled"] is False
+    assert not is_account_in_true_idle(rec, clock[0])
+    assert account_health_managed_cap_reached(rec)
+
+
+@pytest.mark.asyncio
+async def test_after_cap_cooldown_expiry_scheduled_inspection_still_no_true_idle(tmp_store) -> None:
+    """48h low-priority window ending must not allow a new health-managed true-idle series."""
+    mock = MockHealthCPA()
+    for c in mock.credentials:
+        c.setdefault("excluded_models", [])
+    clock = [parse_iso_ts(SERIES_START) or 0.0]
+    engine = ProtectionEngine(
+        tmp_store,
+        lambda: CPAClient("http://cpa.test", "k", transport=mock.transport()),
+        now_fn=lambda: clock[0],
+        sleep_fn=lambda _s: None,
+    )
+    cred, rec_cap, series_ts = await _run_health_series_to_96h_cap(tmp_store, mock, engine, clock)
+    cooldown_until = parse_iso_ts(rec_cap.cooldown_until)
+    assert cooldown_until is not None
+
+    clock[0] = cooldown_until + 3600.0
+    assert not is_account_in_cooldown(tmp_store.get_protection_state().accounts[NAME_BAD], clock[0])
+
+    await engine.run_health_inspection(mode="full")
+
+    rec = tmp_store.get_protection_state().accounts[NAME_BAD]
+    assert cred["disabled"] is False
+    assert not is_account_in_true_idle(rec, clock[0])
+    assert account_health_managed_cap_reached(rec)
+    assert rec.health_verdict == "degraded"
 
 
 @pytest.mark.asyncio
@@ -433,3 +555,4 @@ async def test_low_priority_recovery_clears_managed_isolation(tmp_store) -> None
     assert rec2.cooldown_until is None
     assert cred.get("excluded_models") == []
     assert rec2.isolated_models == []
+    assert rec2.health_managed_cap_reached_at is None
