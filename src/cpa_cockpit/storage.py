@@ -19,6 +19,7 @@ from .models import (
     ProtectionState,
     ProxyEntry,
     SavedAccountCredential,
+    VaultTotpRotationRecord,
     utc_now_iso,
 )
 
@@ -78,6 +79,7 @@ class StateStore:
         self.proxies_path = self.data_dir / "proxies.json"
         self.protection_path = self.data_dir / "protection.json"
         self.vault_path = self.data_dir / "account_vault.json"
+        self.vault_totp_rotation_path = self.data_dir / "vault_totp_rotation.json"
         self._lock = asyncio.Lock()
         self._admin_token_generated_on_boot: str | None = None
         self._bootstrap_config()
@@ -340,13 +342,87 @@ class StateStore:
             if sdir.exists():
                 shutil.rmtree(sdir, ignore_errors=True)
 
-    async def delete_account(self, account_key: str) -> bool:
+    @property
+    def trash_root(self) -> Path:
+        return self.data_dir / "account_trash"
+
+    async def delete_account(self, account_key: str, *, permanent: bool = False) -> bool:
+        if permanent:
+            return await self._hard_delete_account(account_key)
+        return await self.soft_delete_account(account_key)
+
+    async def _hard_delete_account(self, account_key: str) -> bool:
         async with self._lock:
             target = self.account_dir(account_key)
             if not target.exists():
+                trash_tgt = self.trash_root / account_key
+                if trash_tgt.exists():
+                    shutil.rmtree(trash_tgt)
+                    return True
                 return False
             shutil.rmtree(target)
             return True
+
+    async def soft_delete_account(self, account_key: str) -> bool:
+        async with self._lock:
+            src = self.account_dir(account_key)
+            if not src.exists():
+                return False
+            ensure_dir(self.trash_root, 0o700)
+            dst = self.trash_root / account_key
+            if dst.exists():
+                shutil.rmtree(dst)
+            shutil.move(str(src), str(dst))
+            meta_path = self.trash_root / "trash_index.json"
+            index = read_json_if_exists(meta_path) or {"items": []}
+            items = list(index.get("items") or []) if isinstance(index, dict) else []
+            items = [i for i in items if not (isinstance(i, dict) and i.get("account_key") == account_key)]
+            items.append(
+                {
+                    "account_key": account_key,
+                    "trashed_at": utc_now_iso(),
+                }
+            )
+            atomic_write_json(meta_path, {"schema_version": 1, "items": items}, mode=0o600)
+            return True
+
+    async def restore_account_from_trash(self, account_key: str) -> bool:
+        async with self._lock:
+            src = self.trash_root / account_key
+            if not src.exists():
+                return False
+            dst = self.account_dir(account_key)
+            if dst.exists():
+                return False
+            shutil.move(str(src), str(dst))
+            meta_path = self.trash_root / "trash_index.json"
+            index = read_json_if_exists(meta_path) or {"items": []}
+            items = [i for i in (index.get("items") or []) if i.get("account_key") != account_key]
+            atomic_write_json(meta_path, {"schema_version": 1, "items": items}, mode=0o600)
+            return True
+
+    def list_trashed_accounts(self) -> list[dict[str, Any]]:
+        meta = read_json_if_exists(self.trash_root / "trash_index.json") or {}
+        items = meta.get("items") if isinstance(meta, dict) else []
+        if not isinstance(items, list):
+            return []
+        out: list[dict[str, Any]] = []
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            key = str(item.get("account_key") or "")
+            if not key:
+                continue
+            rec_raw = read_json_if_exists(self.trash_root / key / "record.json")
+            cpa_name = rec_raw.get("cpa_name") if isinstance(rec_raw, dict) else None
+            out.append(
+                {
+                    "account_key": key,
+                    "cpa_name": cpa_name,
+                    "trashed_at": item.get("trashed_at"),
+                }
+            )
+        return out
 
     # ---- Unified Protection Center v2 ----
 
@@ -421,6 +497,62 @@ class StateStore:
             atomic_write_json(
                 self.vault_path,
                 {"schema_version": 1, "updated_at": utc_now_iso(), "entries": items},
+                mode=0o600,
+            )
+            return True
+
+    # ---- Vault TOTP rotation (pending new secret until confirm) ----
+
+    def _read_totp_rotation_items(self) -> dict[str, Any]:
+        raw = read_json_if_exists(self.vault_totp_rotation_path)
+        if not isinstance(raw, dict) or not isinstance(raw.get("pending"), dict):
+            return {}
+        return dict(raw["pending"])
+
+    def get_totp_rotation(self, email: str) -> VaultTotpRotationRecord | None:
+        key = (email or "").strip().lower()
+        if not key:
+            return None
+        data = self._read_totp_rotation_items().get(key)
+        return VaultTotpRotationRecord.model_validate(data) if data else None
+
+    def list_totp_rotations(self) -> dict[str, VaultTotpRotationRecord]:
+        items = self._read_totp_rotation_items()
+        out: dict[str, VaultTotpRotationRecord] = {}
+        for k, v in items.items():
+            try:
+                out[k] = VaultTotpRotationRecord.model_validate(v)
+            except Exception:
+                continue
+        return out
+
+    async def upsert_totp_rotation(self, record: VaultTotpRotationRecord) -> VaultTotpRotationRecord:
+        key = record.email.strip().lower()
+        if not key:
+            raise ValueError("email required")
+        norm = record.model_copy(update={"email": record.email.strip()})
+        async with self._lock:
+            pending = self._read_totp_rotation_items()
+            pending[key] = norm.model_dump(mode="json")
+            atomic_write_json(
+                self.vault_totp_rotation_path,
+                {"schema_version": 1, "updated_at": utc_now_iso(), "pending": pending},
+                mode=0o600,
+            )
+            return norm
+
+    async def clear_totp_rotation(self, email: str) -> bool:
+        key = (email or "").strip().lower()
+        if not key:
+            return False
+        async with self._lock:
+            pending = self._read_totp_rotation_items()
+            if key not in pending:
+                return False
+            del pending[key]
+            atomic_write_json(
+                self.vault_totp_rotation_path,
+                {"schema_version": 1, "updated_at": utc_now_iso(), "pending": pending},
                 mode=0o600,
             )
             return True

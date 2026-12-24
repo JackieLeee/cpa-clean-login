@@ -296,11 +296,128 @@ class NativeEvalService:
     def _acct_bucket(self, cpa_name: str) -> dict[str, list[dict[str, Any]]]:
         b = self._records.get(cpa_name)
         if b is None:
-            b = {"candies": [], "pelicans": [], "audio": [], "siwc": []}
+            b = {
+                "candies": [],
+                "pelicans": [],
+                "audio": [],
+                "siwc": [],
+                "compares": [],
+                "attestations": [],
+            }
             self._records[cpa_name] = b
-        for k in ("candies", "pelicans", "audio", "siwc"):
+        for k in ("candies", "pelicans", "audio", "siwc", "compares", "attestations"):
             b.setdefault(k, [])
         return b
+
+    @staticmethod
+    def _stamp_eval_meta(rec: dict[str, Any], *, source: str = "manual") -> dict[str, Any]:
+        rec.setdefault("source", source)
+        rec.setdefault("policy_adopted_at", None)
+        if "expected" in rec:
+            rec["adoptable_for_policy"] = source == "manual" and rec.get("expected") == CANDY_EXPECTED_ANSWER
+        return rec
+
+    @staticmethod
+    def is_record_adoptable_for_policy(rec: dict[str, Any], *, kind: str) -> bool:
+        src = rec.get("source")
+        if src is None or str(src) != "manual":
+            return False
+        if kind == "audio":
+            return True
+        if kind == "candy":
+            if rec.get("adoptable_for_policy") is False:
+                return False
+            return rec.get("expected") == CANDY_EXPECTED_ANSWER
+        return False
+
+    async def persist_observation(self, cpa_name: str, obs: Any) -> None:
+        from .observations import Observation
+
+        if not isinstance(obs, Observation):
+            raise TypeError("obs must be Observation")
+        row = obs.to_eval_record()
+        kind_key = {
+            "audio": "audio",
+            "candy": "candies",
+            "pelican": "pelicans",
+            "siwc": "siwc",
+            "compare": "compares",
+            "attestation": "attestations",
+        }.get(obs.kind, "compares")
+        async with self._lock:
+            b = self._acct_bucket(cpa_name)
+            b[kind_key].append(row)
+            cap = MAX_RECORDS_PER_ACCOUNT if kind_key in ("candies", "audio") else 10
+            if len(b[kind_key]) > cap:
+                b[kind_key] = b[kind_key][-cap:]
+            await self._save()
+
+    async def mark_record_adopted(self, cpa_name: str, kind: str, record_id: str) -> bool:
+        key_map = {
+            "audio": "audio",
+            "candy": "candies",
+            "pelican": "pelicans",
+            "compare": "compares",
+            "attestation": "attestations",
+        }
+        bk = key_map.get(kind.strip().lower())
+        if not bk:
+            return False
+        async with self._lock:
+            b = self._acct_bucket(cpa_name)
+            changed = False
+            for row in b.get(bk) or []:
+                if str(row.get("id")) == record_id:
+                    row["policy_adopted_at"] = utc_now_iso()
+                    changed = True
+            if changed:
+                await self._save()
+            return changed
+
+    async def append_compare_session(self, session: dict[str, Any]) -> None:
+        async with self._lock:
+            if "_compare_sessions" not in self._records:
+                self._records["_compare_sessions"] = []
+            sessions = self._records["_compare_sessions"]
+            if not isinstance(sessions, list):
+                sessions = []
+                self._records["_compare_sessions"] = sessions
+            sessions.append(session)
+            if len(sessions) > 30:
+                self._records["_compare_sessions"] = sessions[-30:]
+            await self._save()
+
+    def list_compare_sessions(self) -> list[dict[str, Any]]:
+        raw = self._records.get("_compare_sessions")
+        return list(raw) if isinstance(raw, list) else []
+
+    def pending_manual_summary(self, cpa_name: str) -> dict[str, Any]:
+        """Latest manual observations not yet adopted into protection.json."""
+        b = self._records.get(cpa_name) or {}
+
+        def _pending(rows: list[dict[str, Any]] | None, *, candy: bool = False) -> dict[str, Any] | None:
+            if not rows:
+                return None
+            for row in reversed(rows):
+                src = row.get("source")
+                if src is None or str(src) != "manual":
+                    continue
+                if row.get("policy_adopted_at"):
+                    continue
+                if candy and not NativeEvalService.is_record_adoptable_for_policy(row, kind="candy"):
+                    continue
+                return {
+                    "id": row.get("id"),
+                    "status": row.get("status"),
+                    "created_at": row.get("created_at"),
+                    "message": row.get("message"),
+                }
+            return None
+
+        return {
+            "audio": _pending(b.get("audio")),
+            "candy": _pending(b.get("candies"), candy=True),
+        }
 
     def get_account_eval_summary(self, cpa_name: str) -> dict[str, Any]:
         b = self._records.get(cpa_name) or {}
@@ -348,7 +465,14 @@ class NativeEvalService:
         }
 
     def get_record_detail(self, cpa_name: str, kind: str, record_id: str) -> dict[str, Any] | None:
-        key_map = {"candy": "candies", "pelican": "pelicans", "audio": "audio", "siwc": "siwc"}
+        key_map = {
+            "candy": "candies",
+            "pelican": "pelicans",
+            "audio": "audio",
+            "siwc": "siwc",
+            "compare": "compares",
+            "attestation": "attestations",
+        }
         bucket_key = key_map.get(kind)
         if not bucket_key:
             return None
@@ -363,7 +487,14 @@ class NativeEvalService:
             if scope == "all":
                 self._records = {}
             else:
-                key_map = {"candy": "candies", "pelican": "pelicans", "audio": "audio", "siwc": "siwc"}
+                key_map = {
+            "candy": "candies",
+            "pelican": "pelicans",
+            "audio": "audio",
+            "siwc": "siwc",
+            "compare": "compares",
+            "attestation": "attestations",
+        }
                 bk = key_map.get(scope)
                 if bk:
                     for b in self._records.values():
@@ -392,8 +523,12 @@ class NativeEvalService:
         model: str,
         effort: str,
         runs: int = 1,
+        prompt: str | None = None,
+        source: str = "health",
+        expected_answer: int | None = None,
+        persist: bool = True,
     ) -> list[dict[str, Any]]:
-        """Run 1..N candy evals synchronously for one credential and persist results."""
+        """Run 1..N candy evals synchronously for one credential; optionally persist results."""
         cpa_name = str(cred.get("name") or "")
         out: list[dict[str, Any]] = []
         for _ in range(max(1, min(5, int(runs)))):
@@ -406,17 +541,18 @@ class NativeEvalService:
                     cred,
                     model=model,
                     effort=effort,
-                    prompt=CANDY_PROMPT,
+                    prompt=prompt or CANDY_PROMPT,
                     responses_url=self._responses_url,
                 )
                 duration_ms = int((time.monotonic() - t0) * 1000)
+                exp = expected_answer if expected_answer is not None else CANDY_EXPECTED_ANSWER
                 if 200 <= http_status < 300:
-                    verdict, answer = parse_candy_answer(text)
+                    verdict, answer = parse_candy_answer(text, expected=exp)
                     rec = {
                         "id": f"c_{uuid.uuid4().hex[:10]}",
                         "status": verdict,
                         "answer": answer,
-                        "expected": CANDY_EXPECTED_ANSWER,
+                        "expected": exp,
                         "model": model,
                         "effort": effort,
                         "duration_ms": duration_ms,
@@ -424,12 +560,13 @@ class NativeEvalService:
                         "error": None if verdict != "error" else "未能从回复中解析出整数答案",
                         "created_at": utc_now_iso(),
                     }
+                    self._stamp_eval_meta(rec, source=source)
                 else:
                     rec = {
                         "id": f"c_{uuid.uuid4().hex[:10]}",
                         "status": "error",
                         "answer": None,
-                        "expected": CANDY_EXPECTED_ANSWER,
+                        "expected": exp,
                         "model": model,
                         "effort": effort,
                         "duration_ms": duration_ms,
@@ -437,13 +574,14 @@ class NativeEvalService:
                         "error": f"HTTP {http_status}: {raw_err[:180]}" if raw_err else f"HTTP {http_status}",
                         "created_at": utc_now_iso(),
                     }
+                    self._stamp_eval_meta(rec, source=source)
             except Exception as exc:
                 duration_ms = int((time.monotonic() - t0) * 1000)
                 rec = {
                     "id": f"c_{uuid.uuid4().hex[:10]}",
                     "status": "error",
                     "answer": None,
-                    "expected": CANDY_EXPECTED_ANSWER,
+                    "expected": expected_answer if expected_answer is not None else CANDY_EXPECTED_ANSWER,
                     "model": model,
                     "effort": effort,
                     "duration_ms": duration_ms,
@@ -451,12 +589,17 @@ class NativeEvalService:
                     "error": str(exc)[:200],
                     "created_at": utc_now_iso(),
                 }
-            async with self._lock:
-                b = self._acct_bucket(cpa_name)
-                b["candies"].append(rec)
-                if len(b["candies"]) > MAX_RECORDS_PER_ACCOUNT:
-                    b["candies"] = b["candies"][-MAX_RECORDS_PER_ACCOUNT:]
-                await self._save()
+                self._stamp_eval_meta(rec, source=source)
+            if source in ("health", "compare", "attestation"):
+                rec["policy_adopted_at"] = rec.get("created_at")
+                rec["adoptable_for_policy"] = False
+            if persist:
+                async with self._lock:
+                    b = self._acct_bucket(cpa_name)
+                    b["candies"].append(rec)
+                    if len(b["candies"]) > MAX_RECORDS_PER_ACCOUNT:
+                        b["candies"] = b["candies"][-MAX_RECORDS_PER_ACCOUNT:]
+                    await self._save()
             out.append(rec)
         return out
 
@@ -583,36 +726,36 @@ class NativeEvalService:
                     if self._running.get(name, {}).get("cancelling"):
                         return
                     if kind == "candy":
-                        await self.run_candy_sync(cpa, cred, model=model, effort=effort, runs=runs)
+                        await self.run_candy_sync(
+                            cpa,
+                            cred,
+                            model=model,
+                            effort=effort,
+                            runs=runs,
+                            source="manual",
+                        )
                     elif kind == "pelican":
                         await self.run_pelican_sync(cpa, cred, model=model, effort=effort, variant=variant)
                     elif kind == "audio":
-                        res = await probe_credential_audio(cpa, cred, model=model, probe_url=self._responses_url)
+                        res = await probe_credential_audio(
+                            cpa, cred, model=model, probe_url=self._responses_url
+                        )
                         now_iso = utc_now_iso()
+                        row = self._stamp_eval_meta(
+                            {
+                                "id": f"a_{uuid.uuid4().hex[:10]}",
+                                **res,
+                                "model": model,
+                                "created_at": now_iso,
+                            },
+                            source="manual",
+                        )
                         async with self._lock:
                             b = self._acct_bucket(name)
-                            b["audio"].append({"id": f"a_{uuid.uuid4().hex[:10]}", **res, "model": model, "created_at": now_iso})
+                            b["audio"].append(row)
                             if len(b["audio"]) > MAX_RECORDS_PER_ACCOUNT:
                                 b["audio"] = b["audio"][-MAX_RECORDS_PER_ACCOUNT:]
                             await self._save()
-                        # Keep ProtectionEngine account record in sync so KPIs & Accounts tab reflect fresh probes
-                        try:
-                            from .models import ProtectionAccountRecord
-
-                            pst = self.store.get_protection_state()
-                            prec = pst.accounts.get(name) or ProtectionAccountRecord(cpa_name=name)
-                            prec.audio_status = res.get("status")  # type: ignore[assignment]
-                            prec.audio_http_status = res.get("http_status")
-                            prec.audio_message = str(res.get("message") or "")[:240]
-                            prec.audio_checked_at = now_iso
-                            if res.get("status") == "unavailable":
-                                prec.health_verdict = "degraded"
-                            elif res.get("status") == "ok" and prec.candy_status != "degraded":
-                                prec.health_verdict = "healthy"
-                            pst.accounts[name] = prec
-                            await self.store.save_protection_state(pst)
-                        except Exception:
-                            pass
                     elif kind == "siwc":
                         try:
                             info = await cpa.get_siwc_status(name)

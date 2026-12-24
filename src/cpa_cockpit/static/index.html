@@ -72,6 +72,7 @@
             <button id="pruneMissingBtn" class="btn btn-danger hidden" type="button">清理已移除 (0)</button>
             <button id="enableAllWsBtn" class="btn btn-secondary hidden" type="button" title="为未开启 WebSockets 的存量账号批量开启 websockets: true">补齐 WS (0)</button>
             <button id="syncQuotasBtn" class="btn btn-secondary" type="button" title="通过 wham/usage 同步真实登录态、5h/周额度并执行安全软刹车">同步状态与额度</button>
+            <button id="accountsTrashBtn" class="btn btn-secondary" type="button" title="已软删除的本地账号记录（不影响 CPA 凭据）">回收站</button>
             <button id="openVaultModalBtn" class="btn btn-secondary" type="button">账号凭据库</button>
             <button id="openTokenImportModalBtn" class="btn btn-secondary" type="button">导入 CPA/Sub2</button>
             <button id="refreshAccountsBtn" class="btn btn-secondary" type="button">刷新列表</button>
@@ -152,6 +153,8 @@
             <button type="button" class="filter-pill" data-filter="fp_warn">指纹异常 <span id="fcFpWarn">0</span></button>
             <button type="button" class="filter-pill" data-filter="unchecked">未自检 <span id="fcUnchecked">0</span></button>
             <button type="button" class="filter-pill" data-filter="missing">已移除 <span id="fcMissing">0</span></button>
+            <button type="button" class="filter-pill" data-filter="user_tag_jiangzhi" title="展示标签「降智」，不改变路由">标签·降智 <span id="fcTagJz">0</span></button>
+            <button type="button" class="filter-pill" data-filter="manual_eval_pending" title="评测页有未采纳进风控的手动结果">待采纳评测 <span id="fcPendingEval">0</span></button>
           </div>
           <div class="toolbar-right">
             <input id="accountSearchInput" type="search" class="search-input" placeholder="搜索邮箱 / 文件名 / 代理标签…">
@@ -614,6 +617,7 @@
               <button type="button" class="filter-pill" data-efilter="candy_bad">糖果答错 <span id="efcCandyBad">0</span></button>
               <button type="button" class="filter-pill" data-efilter="degraded_529">529降权 <span id="efc529">0</span></button>
               <button type="button" class="filter-pill" data-efilter="untested">未测 <span id="efcUntested">0</span></button>
+              <button type="button" class="filter-pill" data-efilter="pending_adopt" title="手动评测已出结果，尚未采纳进风控">待采纳 <span id="efcPending">0</span></button>
             </div>
             <div class="eval-params">
               <input id="evalSearchInput" type="search" class="search-input" style="width:170px;" placeholder="搜索账号…">
@@ -637,6 +641,14 @@
                 <option value="original" selected>原版 HTML</option>
                 <option value="all-in-one">多合一 SVG</option>
               </select>
+            </div>
+          </div>
+
+          <div class="eval-action-strip" id="evalCompareStrip" style="margin-bottom:8px;">
+            <div class="eval-action-left muted" style="font-size:12px;">手动对比升级（采纳进风控需单独点击「采纳」）：</div>
+            <div class="btn-row" style="align-items:center;flex-wrap:wrap;gap:6px;">
+              <select id="evalBankSelect" title="题库" style="max-width:220px;padding:5px 8px;font-size:12px;"></select>
+              <button id="evalCompareRunBtn" class="btn btn-secondary btn-sm" type="button">并排对比（已选账号）</button>
             </div>
           </div>
 
@@ -1017,6 +1029,54 @@
               </div>
             </div>
 
+            <div class="assistant-card" id="wsTotpRotationCard">
+              <div class="assistant-card-head">
+                <strong>更换 2FA（辅助）</strong>
+                <span id="wsTotpRotationBadge" class="pill pill-muted pill-xs hidden">进行中</span>
+              </div>
+              <div class="assistant-stack">
+                <p class="muted" style="font-size:11px;margin:0;line-height:1.45;">
+                  使用当前登录浏览器与出口自行打开账号安全设置；本面板仅协助生成/填入验证码，不会自动点击 OpenAI 页面。
+                </p>
+                <ol class="totp-rotation-steps muted" style="font-size:11px;margin:0;padding-left:18px;line-height:1.5;">
+                  <li>开始流程后，用下方「当前凭据库 2FA」生成并填入<strong>旧</strong>验证码</li>
+                  <li>在浏览器中完成换绑后，粘贴或抓取<strong>新</strong>密钥</li>
+                  <li>用「待确认新 2FA」生成验证码完成确认，再点「已成功更换」写入凭据库</li>
+                </ol>
+                <button id="wsTotpRotationStartBtn" class="btn btn-secondary btn-sm full-width" type="button" disabled>开始更换 2FA</button>
+                <div id="wsTotpRotationActiveBox" class="hidden" style="display:flex;flex-direction:column;gap:8px;">
+                  <input id="wsTotpRotationPendingInput" type="text" autocomplete="off" spellcheck="false" placeholder="粘贴新 Base32 或 otpauth://totp/... 链接">
+                  <div class="btn-row">
+                    <button id="wsTotpRotationSavePendingBtn" class="btn btn-secondary btn-sm" style="flex:1;" type="button">保存为待确认</button>
+                    <button id="wsTotpRotationCaptureBtn" class="btn btn-secondary btn-sm" style="flex:1;" type="button">从页面尝试抓取</button>
+                  </div>
+                  <div id="wsTotpRotationPendingSecretBox" class="hidden" style="display:flex;flex-direction:column;gap:6px;">
+                    <div class="totp-meta" style="margin:0;">
+                      <span class="muted">待确认新密钥</span>
+                      <button id="wsTotpRotationPendingSecretToggleBtn" class="btn btn-ghost btn-sm" type="button">显示</button>
+                    </div>
+                    <input id="wsTotpRotationPendingSecretDisplay" type="password" readonly autocomplete="off" spellcheck="false" class="mono-input" style="width:100%;font-size:12px;">
+                  </div>
+                  <div id="wsTotpRotationPendingBox" class="totp-box hidden">
+                    <div class="totp-meta">
+                      <span class="muted">待确认新 2FA 验证码</span>
+                      <span id="wsTotpRotationPendingCountdown" class="pill pill-muted">--s</span>
+                    </div>
+                    <div id="wsTotpRotationPendingCode" class="totp-code">--- ---</div>
+                  </div>
+                  <div class="btn-row">
+                    <button id="wsTotpRotationPendingFillBtn" class="btn btn-primary btn-sm" style="flex:1;" type="button" disabled>填入新验证码</button>
+                    <button id="wsTotpRotationPendingCopyBtn" class="btn btn-secondary btn-sm" style="flex:1;" type="button" disabled>复制新验证码</button>
+                  </div>
+                  <div class="btn-row" style="margin-top:4px;">
+                    <button id="wsTotpRotationConfirmBtn" class="btn btn-primary btn-sm" style="flex:1;" type="button" disabled>已成功更换</button>
+                    <button id="wsTotpRotationFailBtn" class="btn btn-secondary btn-sm" style="flex:1;" type="button">更换失败</button>
+                    <button id="wsTotpRotationCancelBtn" class="btn btn-ghost btn-sm" type="button">取消</button>
+                  </div>
+                </div>
+              </div>
+            </div>
+
             <div class="assistant-card">
               <div class="assistant-card-head">
                 <strong>快捷文本注入</strong>
@@ -1034,7 +1094,7 @@
 
             <div class="assistant-card">
               <div class="assistant-card-head">
-                <strong>2FA (TOTP) 验证码</strong>
+                <strong>2FA (TOTP) · 当前凭据库</strong>
                 <div class="btn-row">
                   <button id="totpToggleMaskBtn" class="btn btn-ghost btn-sm" type="button">隐藏</button>
                   <button id="totpClearBtn" class="btn btn-ghost btn-sm" type="button">清空</button>

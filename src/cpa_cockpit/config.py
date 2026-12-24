@@ -101,6 +101,7 @@ def to_public_settings(cfg: AppConfig) -> SettingsPublic:
         enable_websockets_on_new=cfg.enable_websockets_on_new,
         prewarm_browser_worker=cfg.prewarm_browser_worker,
         auto_siwc_on_new=cfg.auto_siwc_on_new,
+        enable_model_attestation=cfg.enable_model_attestation,
     )
 
 

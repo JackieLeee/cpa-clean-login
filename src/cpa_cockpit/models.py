@@ -117,6 +117,7 @@ class AppConfig(BaseModel):
     enable_websockets_on_new: bool = True
     prewarm_browser_worker: bool = True
     auto_siwc_on_new: bool = False
+    enable_model_attestation: bool = False
 
     @field_validator("cpa_base_url")
     @classmethod
@@ -149,6 +150,7 @@ class SettingsPublic(BaseModel):
     enable_websockets_on_new: bool = True
     prewarm_browser_worker: bool = True
     auto_siwc_on_new: bool = False
+    enable_model_attestation: bool = False
 
 
 class SettingsUpdateRequest(BaseModel):
@@ -173,6 +175,7 @@ class SettingsUpdateRequest(BaseModel):
     enable_websockets_on_new: bool | None = None
     prewarm_browser_worker: bool | None = None
     auto_siwc_on_new: bool | None = None
+    enable_model_attestation: bool | None = None
 
 
 class ProxyProbeResult(BaseModel):
@@ -601,6 +604,27 @@ class EmailCodeFetchRequest(BaseModel):
     proxy_id: str | None = None
 
 
+class VaultTotpRotationRecord(BaseModel):
+    """Persisted pending state for assisted TOTP rotation (secrets stay off the vault until confirm)."""
+
+    email: str
+    started_at: str = Field(default_factory=utc_now_iso)
+    session_id: str | None = None
+    pending_new_secret: str = ""
+
+
+class VaultTotpRotationStartRequest(BaseModel):
+    session_id: str | None = None
+
+
+class VaultTotpRotationPendingRequest(BaseModel):
+    secret: str = Field(min_length=4, max_length=4096)
+
+
+class VaultTotpRotationCaptureRequest(BaseModel):
+    session_id: str = Field(min_length=8, max_length=128)
+
+
 # ---- Unified Protection Center v2 (Single Arbiter: Quota + 529 + Cooldown + Health + Alerts) ----
 
 AudioProbeStatus = Literal["ok", "unavailable", "error"]
@@ -758,6 +782,7 @@ class HealthProbeConfig(BaseModel):
     interval_minutes: int = Field(default=180, ge=10, le=1440)
     model: str = "gpt-6.3-astra"
     effort: Literal["none", "low", "medium", "high", "xhigh", "max"] = "low"
+    confirmation_effort: Literal["medium", "high"] = "medium"
     skip_free: bool = True
     enable_audio_probe: bool = True
     enable_candy_eval: bool = True
@@ -767,6 +792,9 @@ class HealthProbeConfig(BaseModel):
     degrade_action: Literal["model_isolate", "full_isolate"] = "model_isolate"
     degrade_fallback_priority: int = Field(default=80, ge=-1000, le=100000)
     degrade_fallback_weight: int = Field(default=6, ge=0, le=1000000)
+    true_idle_initial_hours: float = Field(default=36.0, ge=1.0, le=720.0)
+    true_idle_max_continuous_hours: float = Field(default=96.0, ge=12.0, le=720.0)
+    low_priority_retest_hours: float = Field(default=24.0, ge=1.0, le=168.0)
     include_patterns: list[str] = Field(default_factory=list)
     exclude_patterns: list[str] = Field(default_factory=list)
 
@@ -781,6 +809,7 @@ class HealthProbeUpdate(BaseModel):
     interval_minutes: int | None = Field(default=None, ge=10, le=1440)
     model: str | None = None
     effort: Literal["none", "low", "medium", "high", "xhigh", "max"] | None = None
+    confirmation_effort: Literal["medium", "high"] | None = None
     skip_free: bool | None = None
     enable_audio_probe: bool | None = None
     enable_candy_eval: bool | None = None
@@ -790,6 +819,9 @@ class HealthProbeUpdate(BaseModel):
     degrade_action: Literal["model_isolate", "full_isolate"] | None = None
     degrade_fallback_priority: int | None = Field(default=None, ge=-1000, le=100000)
     degrade_fallback_weight: int | None = Field(default=None, ge=0, le=1000000)
+    true_idle_initial_hours: float | None = Field(default=None, ge=1.0, le=720.0)
+    true_idle_max_continuous_hours: float | None = Field(default=None, ge=12.0, le=720.0)
+    low_priority_retest_hours: float | None = Field(default=None, ge=1.0, le=168.0)
     include_patterns: list[str] | None = None
     exclude_patterns: list[str] | None = None
 
@@ -950,6 +982,14 @@ class ProtectionAccountRecord(BaseModel):
     true_idle_disable_error: str | None = None
     true_idle_release_pending: bool = False
     true_idle_request_baseline: int | None = None
+    true_idle_series_started_at: str | None = None
+    true_idle_next_checkpoint_at: str | None = None
+    true_idle_checkpoint_index: int = 0
+    true_idle_health_managed: bool = False
+    # Set when health-managed true idle hits the continuous cap; blocks re-entering true idle until recovery.
+    health_managed_cap_reached_at: str | None = None
+    health_confirmation_pending: bool = False
+    health_last_probe_at: str | None = None
     # Health probes
     audio_status: AudioProbeStatus | None = None
     audio_http_status: int | None = None

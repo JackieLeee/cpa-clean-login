@@ -13,6 +13,14 @@ from .storage import StateStore
 
 
 def main() -> None:
+    import sys
+
+    if len(sys.argv) > 1 and sys.argv[1] == "cli":
+        from .cli_api import main as cli_main
+
+        cli_main(sys.argv[2:])
+        return
+
     parser = argparse.ArgumentParser(description="CPA Cockpit sidecar server")
     parser.add_argument("--host", default=None, help="Bind host (default from config or 0.0.0.0)")
     parser.add_argument("--port", type=int, default=None, help="Bind port (default from config or 8320)")

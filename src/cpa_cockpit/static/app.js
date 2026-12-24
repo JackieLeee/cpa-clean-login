@@ -115,6 +115,15 @@ const state = {
     probingAudioName: null,
     rotatingWorkspaceFp: false,
     fetchingEmailCode: false,
+    totpRotation: false,
+    totpRotationCapture: false,
+  },
+  totpRotation: {
+    active: false,
+    hasPending: false,
+    pendingSecret: '',
+    pendingSecretRevealed: false,
+    pending: { code: '', remaining: 0, period: 30, timer: null },
   },
   totp: {
     code: '',
@@ -275,6 +284,20 @@ function isHealthBadAccount(a) {
   return Boolean(a.audio_status === 'unavailable' || a.candy_status === 'degraded' || a.health_verdict === 'degraded');
 }
 
+function hasUserTag(a, tag) {
+  return Array.isArray(a.user_tags) && a.user_tags.includes(tag);
+}
+
+function accountHasManualEvalPending(a) {
+  const p = a.manual_eval_pending;
+  return Boolean(p && (p.audio || p.candy));
+}
+
+function evalRowPendingAdopt(row) {
+  const p = row.manual_eval_pending;
+  return Boolean(p && (p.audio || p.candy));
+}
+
 function accountMatchesFilter(a, filter) {
   if (filter === 'all') return true;
   if (filter === 'vault_only') return Boolean(a.vault_only);
@@ -291,6 +314,8 @@ function accountMatchesFilter(a, filter) {
   if (filter === 'fp_warn') return isFpWarnAccount(a);
   if (filter === 'unchecked') return Boolean(a.isolated && !a.last_identity_check && !a.missing_in_cpa);
   if (filter === 'missing') return Boolean(a.missing_in_cpa);
+  if (filter === 'user_tag_jiangzhi') return hasUserTag(a, '降智');
+  if (filter === 'manual_eval_pending') return accountHasManualEvalPending(a);
   return true;
 }
 
@@ -500,6 +525,8 @@ async function loadAccounts({ refreshProtection = true } = {}) {
   setCount('fcFpWarn', fpWarnCount);
   setCount('fcUnchecked', uncheckedCount);
   setCount('fcMissing', missingCount);
+  setCount('fcTagJz', state.accounts.filter((a) => hasUserTag(a, '降智')).length);
+  setCount('fcPendingEval', state.accounts.filter(accountHasManualEvalPending).length);
 
   const banner = $('cpaAlertBanner');
   if (data.cpa_error) {
@@ -555,6 +582,7 @@ function evalMatchesFilter(row, filter) {
   if (filter === 'candy_bad') return isCandyBad;
   if (filter === 'degraded_529') return is529;
   if (filter === 'untested') return isUntested;
+  if (filter === 'pending_adopt') return evalRowPendingAdopt(row);
   return true;
 }
 
@@ -562,6 +590,14 @@ async function loadCandyEval() {
   try {
     const data = await api('/api/eval/state');
     state.candyEval = data;
+    const bankSel = $('evalBankSelect');
+    if (bankSel && Array.isArray(data.bank_questions) && data.bank_questions.length) {
+      const prev = bankSel.value;
+      bankSel.innerHTML = data.bank_questions
+        .map((q) => `<option value="${escapeHtml(q.id)}">${escapeHtml(q.label || q.id)}</option>`)
+        .join('');
+      if (prev && [...bankSel.options].some((o) => o.value === prev)) bankSel.value = prev;
+    }
     if ((data.running_count ?? 0) > 0) {
       scheduleCandyPolling();
     }
@@ -640,6 +676,7 @@ function renderCandyEval() {
   setTxt('efcCandyBad', candyBadCnt);
   setTxt('efc529', c529Cnt);
   setTxt('efcUntested', untestedCnt);
+  setTxt('efcPending', rowsAll.filter((r) => evalMatchesFilter(r, 'pending_adopt')).length);
 
   updateEvalActionStrip();
 
@@ -689,10 +726,13 @@ function renderCandyEval() {
         : '';
 
       const hasInconclusive = r.audio_status === 'error' || lastCandy?.status === 'error';
+      const pendingCandy = r.manual_eval_pending?.candy;
       const verdictHtml = isRun
         ? `<span class="pill pill-info pill-xs"><span class="spinner-sm"></span>${escapeHtml(r.running?.test || '中')}</span>`
         : isInactive
         ? (inactiveBadge || '<span class="pill pill-muted pill-xs">未启用</span>')
+        : pendingCandy
+        ? `<span class="pill pill-warn pill-xs" title="手动糖果 ${pendingCandy.status}，尚未采纳进风控">待采纳</span>`
         : isBad
         ? '<span class="pill pill-danger pill-xs">异常</span>'
         : isHealthy
@@ -701,13 +741,23 @@ function renderCandyEval() {
         ? `<span class="pill pill-warn pill-xs" title="${escapeHtml(r.audio_message || '检测异常或无定论，可悬停音频/糖果查看详情')}">无定论</span>`
         : '<span class="pill pill-muted pill-xs">待测</span>';
 
-      const audioHtml = r.audio_status === 'ok'
-        ? '<span class="pill pill-ok pill-xs" title="接受 input_audio">通过</span>'
+      const pendingAudio = r.manual_eval_pending?.audio;
+      const policyAudioTip = r.policy_audio_status
+        ? `风控已采纳：${r.policy_audio_status} · ${r.policy_audio_message || ''}`
+        : '风控尚未采纳音频结论（账号页以风控为准）';
+      const manualAudioTip = pendingAudio
+        ? `手动评测（待采纳）：${pendingAudio.status} · ${pendingAudio.message || ''}`
+        : '';
+      let audioHtml = r.audio_status === 'ok'
+        ? `<span class="pill pill-ok pill-xs" title="${escapeHtml(`${manualAudioTip ? manualAudioTip + ' | ' : ''}${policyAudioTip}`)}">通过</span>`
         : r.audio_status === 'unavailable'
         ? `<span class="pill pill-danger pill-xs" title="${escapeHtml(r.audio_message || '拒收音频')}">拒收</span>`
         : r.audio_status === 'error'
         ? `<span class="pill pill-warn pill-xs" title="${escapeHtml(r.audio_message || '异常')}">无定论</span>`
         : '<span class="muted">-</span>';
+      if (pendingAudio) {
+        audioHtml += ` <span class="pill pill-warn pill-xs" title="${escapeHtml(manualAudioTip)}">待采纳</span>`;
+      }
 
       const candyHtml = candies.length
         ? `<div class="spark-dots">${candies
@@ -761,6 +811,8 @@ function renderCandyEval() {
                   <button type="button" class="btn btn-secondary btn-sm" data-eact="candy" data-name="${escapeHtml(r.cpa_name)}" ${isInactive ? 'disabled title="未启用账号"' : ''}>糖果</button>
                   <button type="button" class="btn btn-secondary btn-sm" data-eact="audio" data-name="${escapeHtml(r.cpa_name)}" ${isInactive ? 'disabled title="未启用账号"' : ''}>音频</button>
                   <button type="button" class="btn btn-ghost btn-sm" data-eact="pelican" data-name="${escapeHtml(r.cpa_name)}" title="画鹈鹕测试" ${isInactive ? 'disabled' : ''}>鹈鹕</button>
+                  ${pendingAudio ? `<button type="button" class="btn btn-primary btn-sm" data-eact="adopt" data-kind="audio" data-rid="${escapeHtml(pendingAudio.id)}" data-name="${escapeHtml(r.cpa_name)}" title="将手动音频结果写入风控">采纳音频</button>` : ''}
+                  ${pendingCandy ? `<button type="button" class="btn btn-primary btn-sm" data-eact="adopt" data-kind="candy" data-rid="${escapeHtml(pendingCandy.id)}" data-name="${escapeHtml(r.cpa_name)}" title="仅标准糖果题（答案 21）可采纳进风控">采纳糖果</button>` : ''}
                 `}
             </div>
           </td>
@@ -781,7 +833,9 @@ function renderCandyEval() {
       const act = btn.dataset.eact;
       const name = btn.dataset.name;
       if (act === 'cancel') cancelCandyTests([name]);
-      else runCandyTest(act, [name], false);
+      else if (act === 'adopt') {
+        adoptManualObservation(name, btn.dataset.kind, btn.dataset.rid);
+      } else runCandyTest(act, [name], false);
     });
   });
   tbody.querySelectorAll('[data-eview]').forEach((el) => {
@@ -828,6 +882,82 @@ async function cancelCandyTests(cpaNames) {
     await api('/api/eval/cancel', { method: 'POST', body: { cpa_names: cpaNames || [] } });
     showToast('已发送停止请求');
     await loadCandyEval();
+  } catch (err) {
+    showToast(err.message, true);
+  }
+}
+
+async function adoptManualObservation(cpaName, kind, recordId) {
+  if (!cpaName || !kind || !recordId) return;
+  if (!confirm(`确认将 ${cpaName} 的手动${kind === 'audio' ? '音频' : '糖果'}评测采纳进风控？将按策略影响调度。`)) return;
+  try {
+    await api('/api/protection/adopt-observation', {
+      method: 'POST',
+      body: { cpa_name: cpaName, kind, record_id: recordId, apply_routing: true },
+    });
+    showToast('已采纳进风控');
+    await Promise.all([loadCandyEval(), loadAccounts()]);
+  } catch (err) {
+    showToast(err.message, true);
+  }
+}
+
+async function runEvalCompareSelected() {
+  const names = state.evalSelected.size > 0
+    ? [...state.evalSelected]
+    : (state.candyEval?.accounts || []).filter((r) => !r.disabled && !r.missing_in_cpa).map((r) => r.cpa_name);
+  if (!names.length) {
+    showToast('请先在评测表勾选账号', true);
+    return;
+  }
+  const model = ($('candyModelInput')?.value || 'gpt-6.3-astra').trim();
+  const effort = $('candyEffortSelect')?.value || 'low';
+  const questionId = $('evalBankSelect')?.value || 'candy_classic';
+  try {
+    const res = await api('/api/eval/compare', {
+      method: 'POST',
+      body: { cpa_names: names, question_id: questionId, model, effort },
+    });
+    const rows = (res.results || []).map(
+      (row) => `<tr><td>${escapeHtml(row.cpa_name || '')}</td><td>${escapeHtml(row.status || row.verdict || '-')}</td><td style="max-width:320px;white-space:pre-wrap;font-size:11px;">${escapeHtml((row.excerpt || row.answer || row.message || '').slice(0, 280))}</td></tr>`
+    ).join('');
+    openModal(
+      `并排对比 · ${questionId}`,
+      `<p class="muted" style="font-size:12px;">并排对比结果仅供展示，不会进入「待采纳」；只有评测页「标准糖果题」手动跑出的结果可点「采纳糖果」写入风控。</p>
+       <table class="accounts-table"><thead><tr><th>账号</th><th>状态</th><th>摘录</th></tr></thead><tbody>${rows || '<tr><td colspan="3" class="muted">无结果</td></tr>'}</tbody></table>`
+    );
+    await loadCandyEval();
+  } catch (err) {
+    showToast(err.message, true);
+  }
+}
+
+async function openAccountsTrashModal() {
+  try {
+    const res = await api('/api/accounts/trash');
+    const items = res.items || [];
+    const list = items.length
+      ? items.map(
+          (it) => `<div class="btn-row" style="justify-content:space-between;margin:6px 0;">
+            <span><code>${escapeHtml(it.account_key || '')}</code> <span class="muted">${escapeHtml(it.trashed_at || '')}</span></span>
+            <button type="button" class="btn btn-secondary btn-sm" data-trash-restore="${escapeHtml(it.account_key || '')}">恢复</button>
+          </div>`
+        ).join('')
+      : '<p class="muted">回收站为空（软删除仅移走本地隔离目录，不删除 CPA 凭据）。</p>';
+    openModal('账号回收站（本地）', `<div id="trashModalBody">${list}</div>`);
+    $('trashModalBody')?.querySelectorAll('[data-trash-restore]').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        const key = btn.dataset.trashRestore;
+        try {
+          await api(`/api/accounts/trash/${encodeURIComponent(key)}/restore`, { method: 'POST' });
+          showToast('已恢复账号');
+          closeModal();
+          await loadAccounts();
+        } catch (err) {
+          showToast(err.message, true);
+        }
+      });
+    });
   } catch (err) {
     showToast(err.message, true);
   }
@@ -954,14 +1084,25 @@ function renderAccounts() {
         ? Math.max(0.1, (new Date(a.cooldown_until).getTime() - Date.now()) / 3600000)
         : 0;
       const cdLabel = cdRemainH >= 1 ? `${Math.ceil(cdRemainH)}h` : `${Math.max(1, Math.round(cdRemainH * 60))}m`;
-      const tiRemainH = a.in_true_idle && a.true_idle_until
-        ? Math.max(0.1, (new Date(a.true_idle_until).getTime() - Date.now()) / 3600000)
-        : 0;
-      const tiLabel = tiRemainH >= 1 ? `${Math.ceil(tiRemainH)}h` : `${Math.max(1, Math.round(tiRemainH * 60))}m`;
+      let tiLabel = '';
+      let tiTitleExtra = '';
+      if (a.in_true_idle && a.true_idle_health_managed && a.true_idle_next_checkpoint_at) {
+        const cpRemainH = Math.max(0.1, (new Date(a.true_idle_next_checkpoint_at).getTime() - Date.now()) / 3600000);
+        tiLabel = cpRemainH >= 1 ? `复核${Math.ceil(cpRemainH)}h` : `复核${Math.max(1, Math.round(cpRemainH * 60))}m`;
+        tiTitleExtra = `下次检查点 ${new Date(a.true_idle_next_checkpoint_at).toLocaleString()}；连续上限至 ${
+          a.true_idle_until ? new Date(a.true_idle_until).toLocaleString() : '-'
+        }`;
+      } else {
+        const tiRemainH = a.in_true_idle && a.true_idle_until
+          ? Math.max(0.1, (new Date(a.true_idle_until).getTime() - Date.now()) / 3600000)
+          : 0;
+        tiLabel = tiRemainH >= 1 ? `${Math.ceil(tiRemainH)}h` : `${Math.max(1, Math.round(tiRemainH * 60))}m`;
+        tiTitleExtra = a.true_idle_until ? `至 ${new Date(a.true_idle_until).toLocaleString()}` : '';
+      }
       const verdictPillMap = {
         requires_sign_in: '<span class="pill pill-danger">需续登</span>',
         fast_drain: `<span class="pill pill-fast-drain" title="${escapeHtml(a.protection_reason || '速刷模式：仅标记不风控')}">${escapeHtml(a.protection_label || '⚡ 速刷')}</span>`,
-        true_idle: `<span class="pill pill-danger" title="${escapeHtml(a.protection_reason || '')}（至 ${escapeHtml(a.true_idle_until ? new Date(a.true_idle_until).toLocaleString() : '-')}）">${escapeHtml(a.protection_label || '真静置')} ${tiLabel}</span>`,
+        true_idle: `<span class="pill pill-danger" title="${escapeHtml(a.protection_reason || '')}（${escapeHtml(tiTitleExtra)}）">${escapeHtml(a.protection_label || '真静置')} ${tiLabel}</span>`,
         cooldown: `<span class="pill pill-purple" title="低优先：${escapeHtml(a.cooldown_reason || '')}（至 ${escapeHtml(a.cooldown_until ? new Date(a.cooldown_until).toLocaleString() : '-')}）">低优先 ${cdLabel}</span>`,
         quota_brake: `<span class="pill pill-warn" title="${escapeHtml(a.quota_throttle_reason || '已触发周额度安全刹车')}">额度休眠</span>`,
         health_degraded: `<span class="pill pill-danger" title="${escapeHtml(a.protection_reason || '健康巡检异常')}">降智/异常</span>`,
@@ -1001,6 +1142,12 @@ function renderAccounts() {
         : a.candy_status === 'degraded'
         ? `<span class="pill pill-danger pill-xs" title="${escapeHtml(a.candy_message || '糖果三次答错')}">降智</span>`
         : '';
+      const pendingEvalBadge = accountHasManualEvalPending(a)
+        ? '<span class="pill pill-warn pill-xs" title="评测页有手动结果尚未采纳进风控，账号列表以风控口径为准">评测待采纳</span>'
+        : '';
+      const userTagHtml = (Array.isArray(a.user_tags) ? a.user_tags : [])
+        .map((t) => `<span class="pill pill-muted pill-xs" title="展示标签，不影响路由">${escapeHtml(t)}</span>`)
+        .join('');
       const exclList = Array.isArray(a.excluded_models) ? a.excluded_models : [];
       const exclBadge = exclList.length
         ? `<span class="pill pill-warn pill-xs" title="已屏蔽模型：${escapeHtml(exclList.join(', '))}">屏蔽${exclList.length}模型</span>`
@@ -1013,7 +1160,7 @@ function renderAccounts() {
           </div>
           <div class="routing-row">
             <span class="pill ${hitsCls} pill-xs" title="${escapeHtml(lastHitTitle)}">529:${hitsW}</span>
-            ${healthBadge}${lockBadge}${exclBadge}
+            ${healthBadge}${pendingEvalBadge}${userTagHtml}${lockBadge}${exclBadge}
           </div>
         </div>`;
 
@@ -1373,6 +1520,22 @@ function renderAccountDrawer() {
       : acct.candy_status === 'inconclusive'
       ? '<span class="pill pill-warn pill-xs">无定论</span>'
       : '<span class="pill pill-muted pill-xs">未测</span>';
+    const pendingEval = acct.manual_eval_pending || {};
+    const pendingNote = (pendingEval.audio || pendingEval.candy)
+      ? `<div class="alert alert-warn" style="margin:0 0 10px;padding:8px 10px;font-size:12px;">
+           评测页存在<strong>未采纳</strong>的手动结果；本页音频/糖果为<strong>风控口径</strong>。请到「降智评测」点击「采纳」后再同步调度。
+         </div>`
+      : '';
+    const tagList = Array.isArray(acct.user_tags) ? acct.user_tags : [];
+    const tagEditor = `<div class="drawer-section" style="margin-top:10px;">
+        <h4>展示标签（不影响路由）</h4>
+        <div class="btn-row" style="flex-wrap:wrap;gap:6px;margin-bottom:8px;">
+          ${['正常', '降智', '观察', '清仓'].map(
+            (t) => `<button type="button" class="btn btn-sm ${tagList.includes(t) ? 'btn-primary' : 'btn-ghost'}" data-drawer-tag="${escapeHtml(t)}">${escapeHtml(t)}</button>`
+          ).join('')}
+        </div>
+        <p class="muted" style="font-size:11px;margin:0;">当前：${tagList.length ? tagList.map((t) => escapeHtml(t)).join('、') : '无'}</p>
+      </div>`;
     const isProbingThis = state.busy.probingAudioName === acct.cpa_name;
     const lw = acct.live_work || {};
     const sessions = Array.isArray(lw.sessions) ? lw.sessions : [];
@@ -1408,7 +1571,7 @@ function renderAccountDrawer() {
           ${hasExplicitSid ? '' : '<div class="muted" style="font-size:11px;margin-top:6px;">注：当前 CPA v8 仅回传客户端来源/API Key 标识，不提供对话标题。</div>'}
         ` : '<div class="muted" style="font-size:12px;margin-top:8px;">暂无近期活跃会话明细（需 CPA 开启 <code>observability.usage.usage-statistics-enabled: true</code> 获取完整会话/来源明细）。</div>'}
       </div>`;
-    body.innerHTML = `${liveWorkSection}
+    body.innerHTML = `${pendingNote}${liveWorkSection}
       <div class="drawer-section">
         <h4>出口代理与快捷操作</h4>
         ${driftAlert}
@@ -1433,7 +1596,11 @@ function renderAccountDrawer() {
             : '<span class="muted">未降权</span>'}</div>
           <div class="kv-k">真静置</div>
           <div class="kv-v">${acct.in_true_idle
-            ? `<span class="pill pill-danger pill-xs">${escapeHtml(acct.protection_label || '真静置')}</span> <span class="muted" style="font-size:11px;">${escapeHtml(acct.true_idle_reason || '')}（至 ${escapeHtml(acct.true_idle_until ? new Date(acct.true_idle_until).toLocaleString() : '-')}）</span>`
+            ? `<span class="pill pill-danger pill-xs">${escapeHtml(acct.protection_label || '真静置')}</span> <span class="muted" style="font-size:11px;">${escapeHtml(acct.true_idle_reason || '')}（${
+                acct.true_idle_health_managed && acct.true_idle_next_checkpoint_at
+                  ? `下次检查点 ${escapeHtml(new Date(acct.true_idle_next_checkpoint_at).toLocaleString())}；连续上限至 ${escapeHtml(acct.true_idle_until ? new Date(acct.true_idle_until).toLocaleString() : '-')}`
+                  : `至 ${escapeHtml(acct.true_idle_until ? new Date(acct.true_idle_until).toLocaleString() : '-')}`
+              }）</span>`
             : '<span class="muted">未停流</span>'}</div>
           <div class="kv-k">近窗口 529</div>
           <div class="kv-v"><strong>${acct.hits_529_window ?? 0}</strong> 次（24h 共 ${acct.hits_529_24h ?? 0} 次）</div>
@@ -1458,6 +1625,7 @@ function renderAccountDrawer() {
           `}
         </div>
       </div>
+      ${tagEditor}
       ${acct.missing_in_cpa ? '' : `
       <div class="drawer-section">
         <h4>调度权重与锁定</h4>
@@ -1501,6 +1669,26 @@ function renderAccountDrawer() {
       } catch (err) {
         showToast(err.message, true);
       }
+    });
+    body.querySelectorAll('[data-drawer-tag]').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        const tag = btn.dataset.drawerTag;
+        const cur = new Set(Array.isArray(acct.user_tags) ? acct.user_tags : []);
+        if (cur.has(tag)) cur.delete(tag);
+        else cur.add(tag);
+        try {
+          const res = await api(`/api/accounts/${encodeURIComponent(acct.cpa_name)}/tags`, {
+            method: 'PUT',
+            body: { tags: [...cur] },
+          });
+          acct.user_tags = res.tags || [...cur];
+          showToast(`已更新标签：${(acct.user_tags || []).join('、') || '无'}`);
+          renderAccountDrawer();
+          renderAccounts();
+        } catch (err) {
+          showToast(err.message, true);
+        }
+      });
     });
     body.querySelector('#drRoutingForm')?.addEventListener('submit', async (e) => {
       e.preventDefault();
@@ -2996,21 +3184,193 @@ function renderActiveVaultBox() {
   }
 }
 
+function stopPendingTotpTimer() {
+  if (state.totpRotation.pending.timer) {
+    clearInterval(state.totpRotation.pending.timer);
+    state.totpRotation.pending.timer = null;
+  }
+}
+
+function renderPendingTotpBox() {
+  const box = $('wsTotpRotationPendingBox');
+  if (!box) return;
+  const { code, remaining } = state.totpRotation.pending;
+  if (!state.totpRotation.hasPending || !code) {
+    box.classList.add('hidden');
+    return;
+  }
+  box.classList.remove('hidden');
+  $('wsTotpRotationPendingCode').textContent = formatTotpDisplay(code);
+  $('wsTotpRotationPendingCountdown').textContent = `${remaining || 0}s`;
+}
+
+async function refreshPendingTotpCode() {
+  const email = state.activeVault?.email;
+  if (!email || !state.totpRotation.hasPending) {
+    stopPendingTotpTimer();
+    state.totpRotation.pending.code = '';
+    state.totpRotation.pending.remaining = 0;
+    renderPendingTotpBox();
+    renderTotpRotationUi();
+    return;
+  }
+  try {
+    const data = await api(`/api/vault/${encodeURIComponent(email)}/totp-rotation/pending-totp`, {
+      method: 'POST',
+      body: {},
+    });
+    state.totpRotation.pending.code = data.code;
+    state.totpRotation.pending.remaining = data.remaining_sec;
+    state.totpRotation.pending.period = data.period;
+    renderPendingTotpBox();
+    renderTotpRotationUi();
+    if (!state.totpRotation.pending.timer) {
+      state.totpRotation.pending.timer = setInterval(() => {
+        if (!state.totpRotation.pending.code) {
+          stopPendingTotpTimer();
+          return;
+        }
+        state.totpRotation.pending.remaining -= 1;
+        if (state.totpRotation.pending.remaining <= 0) {
+          refreshPendingTotpCode();
+        } else {
+          renderPendingTotpBox();
+        }
+      }, 1000);
+    }
+  } catch (err) {
+    stopPendingTotpTimer();
+    state.totpRotation.pending.code = '';
+    showToast(err.message, true);
+    renderPendingTotpBox();
+    renderTotpRotationUi();
+  }
+}
+
+function applyTotpRotationPayload(payload) {
+  const rot = payload || {};
+  state.totpRotation.active = Boolean(rot.active);
+  state.totpRotation.hasPending = Boolean(rot.has_pending_secret);
+  if (typeof rot.pending_secret === 'string' && rot.pending_secret) {
+    state.totpRotation.pendingSecret = rot.pending_secret;
+  } else if (!state.totpRotation.hasPending) {
+    state.totpRotation.pendingSecret = '';
+    state.totpRotation.pendingSecretRevealed = false;
+  }
+  if (!state.totpRotation.hasPending) {
+    stopPendingTotpTimer();
+    state.totpRotation.pending.code = '';
+  }
+}
+
+function renderTotpRotationPendingSecret() {
+  const box = $('wsTotpRotationPendingSecretBox');
+  const inp = $('wsTotpRotationPendingSecretDisplay');
+  const toggle = $('wsTotpRotationPendingSecretToggleBtn');
+  if (!box || !inp) return;
+  const secret = state.totpRotation.pendingSecret;
+  if (!state.totpRotation.hasPending || !secret) {
+    box.classList.add('hidden');
+    inp.value = '';
+    return;
+  }
+  box.classList.remove('hidden');
+  inp.type = state.totpRotation.pendingSecretRevealed ? 'text' : 'password';
+  inp.value = secret;
+  if (toggle) {
+    toggle.textContent = state.totpRotation.pendingSecretRevealed ? '隐藏' : '显示';
+  }
+}
+
+async function loadTotpRotationStatus(email) {
+  if (!email) {
+    applyTotpRotationPayload(null);
+    renderTotpRotationUi();
+    return;
+  }
+  try {
+    const res = await api(`/api/vault/${encodeURIComponent(email)}/totp-rotation`);
+    applyTotpRotationPayload(res.totp_rotation);
+    if (state.totpRotation.hasPending) {
+      await refreshPendingTotpCode();
+    }
+  } catch {
+    applyTotpRotationPayload(null);
+  }
+  renderTotpRotationUi();
+}
+
+function renderTotpRotationUi() {
+  const card = $('wsTotpRotationCard');
+  if (!card) return;
+  const v = state.activeVault;
+  const canInteract = isSessionInteractive(state.activeSession);
+  const hasVaultTotp = Boolean(v?.totp_secret);
+  const busy = state.busy.totpRotation || state.busy.totpRotationCapture;
+
+  const badge = $('wsTotpRotationBadge');
+  if (state.totpRotation.active) {
+    badge.classList.remove('hidden');
+    badge.textContent = state.totpRotation.hasPending ? '待确认新密钥' : '等待新密钥';
+  } else {
+    badge.classList.add('hidden');
+  }
+
+  $('wsTotpRotationStartBtn').disabled = !(
+    canInteract &&
+    hasVaultTotp &&
+    v?.email &&
+    !state.totpRotation.active &&
+    !busy
+  );
+  $('wsTotpRotationStartBtn').textContent = state.totpRotation.active ? '更换流程进行中' : '开始更换 2FA';
+
+  const activeBox = $('wsTotpRotationActiveBox');
+  if (state.totpRotation.active) {
+    activeBox.classList.remove('hidden');
+  } else {
+    activeBox.classList.add('hidden');
+  }
+
+  $('wsTotpRotationSavePendingBtn').disabled = !(state.totpRotation.active && !busy);
+  $('wsTotpRotationCaptureBtn').disabled = !(state.totpRotation.active && canInteract && !busy);
+  $('wsTotpRotationCaptureBtn').innerHTML = state.busy.totpRotationCapture
+    ? '<span class="spinner-sm"></span> 抓取中…'
+    : '从页面尝试抓取';
+
+  const pendingCode = state.totpRotation.pending.code;
+  $('wsTotpRotationPendingFillBtn').disabled = !(canInteract && pendingCode);
+  $('wsTotpRotationPendingCopyBtn').disabled = !pendingCode;
+  $('wsTotpRotationConfirmBtn').disabled = !(state.totpRotation.hasPending && !busy);
+  $('wsTotpRotationFailBtn').disabled = !state.totpRotation.active || busy;
+  $('wsTotpRotationCancelBtn').disabled = !state.totpRotation.active || busy;
+
+  renderPendingTotpBox();
+  renderTotpRotationPendingSecret();
+}
+
 async function loadVaultEntryIntoWorkspace(email, { syncTotp = true } = {}) {
   if (!email) {
     state.activeVault = null;
     state.lastEmailCode = '';
+    applyTotpRotationPayload(null);
     renderActiveVaultBox();
+    renderTotpRotationUi();
     return;
   }
   const res = await api(`/api/vault/${encodeURIComponent(email)}`);
   state.activeVault = res.entry;
   state.lastEmailCode = '';
+  applyTotpRotationPayload(res.totp_rotation);
   renderVaultSelect();
   if (syncTotp && res.entry?.totp_secret) {
     $('totpSecretInput').value = res.entry.totp_secret;
     refreshTotpCode();
   }
+  if (state.totpRotation.hasPending) {
+    await refreshPendingTotpCode();
+  }
+  renderTotpRotationUi();
 }
 
 function openTokenImportModal() {
@@ -3607,6 +3967,7 @@ function updateSidebarControls() {
     $('wsRotateFpBtn').disabled = !canRotate;
   }
   renderActiveVaultBox();
+  renderTotpRotationUi();
 }
 
 function formatTotpDisplay(code) {
@@ -4443,8 +4804,141 @@ function bindEvents() {
     if (!state.activeVault?.totp_secret) return;
     $('totpSecretInput').value = state.activeVault.totp_secret;
     refreshTotpCode();
-    showToast('已同步 2FA 密钥到下方计算器');
+    showToast('已同步凭据库中的当前 2FA 到下方计算器');
   });
+
+  const rotationEmailPath = () =>
+    state.activeVault?.email ? `/api/vault/${encodeURIComponent(state.activeVault.email)}/totp-rotation` : null;
+
+  $('wsTotpRotationStartBtn')?.addEventListener('click', async () => {
+    const base = rotationEmailPath();
+    if (!base || state.busy.totpRotation) return;
+    state.busy.totpRotation = true;
+    renderTotpRotationUi();
+    try {
+      const res = await api(`${base}/start`, {
+        method: 'POST',
+        body: { session_id: state.activeSession?.session_id || null },
+      });
+      applyTotpRotationPayload(res.totp_rotation);
+      if (state.activeVault?.totp_secret) {
+        $('totpSecretInput').value = state.activeVault.totp_secret;
+        refreshTotpCode();
+      }
+      showToast('已开始更换 2FA：请在浏览器中打开安全设置，旧验证码用下方「当前凭据库 2FA」');
+    } catch (err) {
+      showToast(err.message, true);
+    } finally {
+      state.busy.totpRotation = false;
+      renderTotpRotationUi();
+    }
+  });
+
+  $('wsTotpRotationSavePendingBtn')?.addEventListener('click', async () => {
+    const base = rotationEmailPath();
+    const secret = ($('wsTotpRotationPendingInput')?.value || '').trim();
+    if (!base || !secret) return;
+    try {
+      const res = await api(`${base}/pending`, { method: 'PUT', body: { secret } });
+      applyTotpRotationPayload(res.totp_rotation);
+      state.totpRotation.pendingSecretRevealed = false;
+      $('wsTotpRotationPendingInput').value = '';
+      await refreshPendingTotpCode();
+      showToast('已保存待确认的新 2FA 密钥（凭据库尚未更新）');
+    } catch (err) {
+      showToast(err.message, true);
+    }
+  });
+
+  $('wsTotpRotationPendingSecretToggleBtn')?.addEventListener('click', () => {
+    if (!state.totpRotation.pendingSecret) return;
+    state.totpRotation.pendingSecretRevealed = !state.totpRotation.pendingSecretRevealed;
+    renderTotpRotationPendingSecret();
+  });
+
+  $('wsTotpRotationCaptureBtn')?.addEventListener('click', async () => {
+    const base = rotationEmailPath();
+    const sid = state.activeSession?.session_id;
+    if (!base || !sid || state.busy.totpRotationCapture) return;
+    state.busy.totpRotationCapture = true;
+    renderTotpRotationUi();
+    try {
+      const res = await api(`${base}/capture-from-session`, {
+        method: 'POST',
+        body: { session_id: sid },
+      });
+      applyTotpRotationPayload(res.totp_rotation);
+      if (res.captured) {
+        state.totpRotation.pendingSecretRevealed = false;
+        await refreshPendingTotpCode();
+      }
+      showToast(res.message || (res.captured ? '抓取成功' : '未抓取到新密钥'), !res.captured);
+    } catch (err) {
+      showToast(err.message, true);
+    } finally {
+      state.busy.totpRotationCapture = false;
+      renderTotpRotationUi();
+    }
+  });
+
+  $('wsTotpRotationPendingFillBtn')?.addEventListener('click', () =>
+    sendVaultText(state.totpRotation.pending.code, '新 2FA 验证码')
+  );
+  $('wsTotpRotationPendingCopyBtn')?.addEventListener('click', async () => {
+    const code = state.totpRotation.pending.code;
+    if (!code) return;
+    try {
+      await copyTextWithFallback(code);
+      showToast(`已复制新 2FA 验证码：${code}`);
+    } catch (err) {
+      showToast(err.message, true);
+    }
+  });
+
+  const finishTotpRotationCancel = async (toastMsg) => {
+    const base = rotationEmailPath();
+    if (!base) return;
+    const vaultEmail = state.activeVault.email;
+    try {
+      const res = await api(`${base}/cancel`, { method: 'POST', body: {} });
+      applyTotpRotationPayload(res.totp_rotation);
+      stopPendingTotpTimer();
+      state.totpRotation.pending.code = '';
+      await loadVaultEntryIntoWorkspace(vaultEmail, { syncTotp: true });
+      showToast(toastMsg);
+    } catch (err) {
+      showToast(err.message, true);
+    }
+  };
+
+  $('wsTotpRotationConfirmBtn')?.addEventListener('click', async () => {
+    const base = rotationEmailPath();
+    if (!base) return;
+    const vaultEmail = state.activeVault.email;
+    try {
+      const res = await api(`${base}/confirm`, { method: 'POST', body: {} });
+      applyTotpRotationPayload(res.totp_rotation);
+      stopPendingTotpTimer();
+      state.totpRotation.pending.code = '';
+      state.activeVault = res.entry;
+      await Promise.all([loadVaultList(), loadTotpRotationStatus(vaultEmail)]);
+      if (res.entry?.totp_secret) {
+        $('totpSecretInput').value = res.entry.totp_secret;
+        refreshTotpCode();
+      }
+      showToast('新 2FA 已写入凭据库');
+    } catch (err) {
+      showToast(err.message, true);
+    }
+    renderTotpRotationUi();
+  });
+
+  $('wsTotpRotationFailBtn')?.addEventListener('click', () =>
+    finishTotpRotationCancel('已放弃本次更换，凭据库仍保留原 2FA')
+  );
+  $('wsTotpRotationCancelBtn')?.addEventListener('click', () =>
+    finishTotpRotationCancel('已取消更换 2FA 流程')
+  );
   $('wsFetchEmailCodeBtn').addEventListener('click', async () => {
     const url = state.activeVault?.email_code_url;
     if (!url || state.busy.fetchingEmailCode) return;
@@ -4498,6 +4992,8 @@ function bindEvents() {
       btn.textContent = oldText;
     }
   });
+  $('accountsTrashBtn')?.addEventListener('click', () => openAccountsTrashModal());
+  $('evalCompareRunBtn')?.addEventListener('click', () => runEvalCompareSelected());
   $('candyRefreshBtn')?.addEventListener('click', () => loadCandyEval().then(() => showToast('降智测试结果已刷新')));
   $('candyClearBtn')?.addEventListener('click', async () => {
     if (!confirm('确认清空所有内置评测记录（糖果/画鹈鹕/音频/SIWC）吗？')) return;

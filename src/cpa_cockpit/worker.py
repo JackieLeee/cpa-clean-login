@@ -470,6 +470,38 @@ def _run_login_mode(
                             pages_ref[min(active_idx, len(pages_ref) - 1)].goto(
                                 url, wait_until="domcontentloaded", timeout=60_000
                             )
+                    elif action == "extract_totp_secrets":
+                        request_id = str(cmd.get("request_id") or "")
+                        candidates: list[str] = []
+                        if pages_ref:
+                            from .totp_rotation import extract_totp_candidates_from_text
+
+                            target = pages_ref[min(active_idx, len(pages_ref) - 1)]
+                            try:
+                                target.bring_to_front()
+                                body_text = target.evaluate(
+                                    "() => (document.body && document.body.innerText) ? document.body.innerText : ''"
+                                )
+                                candidates.extend(extract_totp_candidates_from_text(str(body_text or "")))
+                                try:
+                                    html = target.content()
+                                except Exception:
+                                    html = ""
+                                if html:
+                                    extra = extract_totp_candidates_from_text(html)
+                                    for item in extra:
+                                        if item not in candidates:
+                                            candidates.append(item)
+                            except Exception as exc:
+                                emit_event(
+                                    "warning",
+                                    message=f"TOTP extract failed: {exc}",
+                                )
+                        emit_event(
+                            "totp_extract_result",
+                            request_id=request_id,
+                            candidates=candidates,
+                        )
                     elif action == "continue_oauth":
                         with callback_lock:
                             callback_sent = False

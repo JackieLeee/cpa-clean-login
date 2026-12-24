@@ -23,6 +23,19 @@ from typing import Any, Callable
 
 from .audio_probe import probe_credential_audio, probe_credential_auth
 from .cpa_client import CPAClient
+from .health_protection_policy import (
+    HealthScreenSignals,
+    checkpoint_outcome_to_action,
+    decide_post_confirmation,
+    is_checkpoint_due,
+    is_low_priority_retest_due,
+    schedule_first_checkpoint,
+    screen_marked_degraded,
+    true_idle_continuous_hours,
+    advance_checkpoint,
+    health_managed_cap_timestamp,
+    series_anchor_timestamp,
+)
 from .model_routing import evaluate_pool_routing, simulate_policy_diff
 from .models import (
     AccountRoutingUpdateRequest,
@@ -387,7 +400,17 @@ def is_account_in_cooldown(rec: ProtectionAccountRecord | dict[str, Any] | None,
     return ts is not None and ts > now_ts
 
 
-def is_account_in_true_idle(rec: ProtectionAccountRecord | dict[str, Any] | None, now_ts: float) -> bool:
+def is_account_in_true_idle(
+    rec: ProtectionAccountRecord | dict[str, Any] | None,
+    now_ts: float,
+    *,
+    max_continuous_hours: float = 96.0,
+) -> bool:
+    if rec is not None and not isinstance(rec, dict):
+        if rec.true_idle_health_managed and rec.true_idle_series_started_at and rec.true_idle_disable_applied:
+            cap = health_managed_cap_timestamp(rec, max_continuous_hours)
+            if cap is not None and now_ts < cap:
+                return True
     ts = parse_iso_ts(_get_field(rec, "true_idle_until"))
     return ts is not None and ts > now_ts
 
@@ -401,18 +424,45 @@ def _clear_true_idle_fields(rec: ProtectionAccountRecord) -> None:
     rec.true_idle_disable_error = None
     rec.true_idle_release_pending = False
     rec.true_idle_request_baseline = None
+    rec.true_idle_series_started_at = None
+    rec.true_idle_next_checkpoint_at = None
+    rec.true_idle_checkpoint_index = 0
+    rec.true_idle_health_managed = False
+
+
+def _account_blocks_auto_protection(
+    cred: dict[str, Any] | None,
+    rec: ProtectionAccountRecord | None,
+    policy: ProtectionPolicy,
+) -> bool:
+    name = str((cred or {}).get("name") or (rec.cpa_name if rec else "") or "")
+    if name and name in set(policy.routing.locked_accounts):
+        return True
+    if rec is not None and rec.fast_drain:
+        return True
+    if cred is not None and bool(cred.get("requires_sign_in")):
+        return True
+    if rec is not None and rec.auth_status == "requires_sign_in":
+        return True
+    return False
 
 
 def account_needs_true_idle_release(
     rec: ProtectionAccountRecord | None,
     now_ts: float,
+    *,
+    max_continuous_hours: float = 96.0,
 ) -> bool:
     if rec is None:
         return False
     if rec.true_idle_release_pending:
         return True
-    if is_account_in_true_idle(rec, now_ts):
+    if is_account_in_true_idle(rec, now_ts, max_continuous_hours=max_continuous_hours):
         return False
+    if rec.true_idle_health_managed and rec.true_idle_series_started_at and rec.true_idle_disable_applied:
+        cap = health_managed_cap_timestamp(rec, max_continuous_hours)
+        if cap is not None and now_ts < cap:
+            return False
     return rec.true_idle_until is not None
 
 
@@ -541,6 +591,31 @@ def _extract_cred_error_text(cred: dict[str, Any]) -> str:
 
 
 # ---- Single Deterministic Arbiter ----
+
+
+def _health_probe_model(policy: ProtectionPolicy) -> str:
+    return (policy.health_probe.model or "gpt-6.3-astra").strip()
+
+
+def account_health_managed_cap_reached(rec: ProtectionAccountRecord | None) -> bool:
+    return rec is not None and bool(rec.health_managed_cap_reached_at)
+
+
+def account_health_warrants_probe_model_isolate(
+    rec: ProtectionAccountRecord | None,
+    policy: ProtectionPolicy,
+) -> bool:
+    """Health-driven model isolation (not 529-only low priority)."""
+    if rec is None or policy.health_probe.degrade_action != "model_isolate":
+        return False
+    if rec.health_verdict == "healthy":
+        return False
+    return (
+        rec.health_verdict == "degraded"
+        or rec.audio_status == "unavailable"
+        or rec.candy_status == "degraded"
+    )
+
 
 @dataclass(frozen=True)
 class ArbiterDecision:
@@ -705,16 +780,25 @@ def compute_account_verdict(
         )
 
     if in_cd:
+        cd_reason = (rec.cooldown_reason if rec and rec.cooldown_reason else "低优先调度中")
+        managed_excl: list[str] = []
+        cd_label = VERDICT_LABELS["cooldown"]
+        if account_health_warrants_probe_model_isolate(rec, policy):
+            probe_model = _health_probe_model(policy)
+            managed_excl = [probe_model]
+            cd_label = f"低优先 · 已隔离 {probe_model}"
+            cd_reason = f"{cd_reason}；降智隔离 {probe_model}"
         return ArbiterDecision(
             state="cooldown",
-            label=VERDICT_LABELS["cooldown"],
-            reason=(rec.cooldown_reason if rec and rec.cooldown_reason else "低优先调度中"),
+            label=cd_label,
+            reason=cd_reason,
             target_priority=deg_p,
             target_weight=deg_w,
             controllable=True,
             window_529_hits=window_hits,
             in_cooldown=True,
             quota_throttled=q_thr,
+            managed_excluded_models=managed_excl,
         )
 
     if q_thr:
@@ -730,10 +814,14 @@ def compute_account_verdict(
             quota_throttled=True,
         )
 
-    if rec is not None and (
-        rec.health_verdict == "degraded"
-        or rec.audio_status == "unavailable"
-        or rec.candy_status == "degraded"
+    if (
+        rec is not None
+        and rec.health_verdict != "healthy"
+        and (
+            rec.health_verdict == "degraded"
+            or rec.audio_status == "unavailable"
+            or rec.candy_status == "degraded"
+        )
     ):
         h_reasons: list[str] = []
         if rec.audio_status == "unavailable":
@@ -983,6 +1071,7 @@ class ProtectionEngine:
                     self._health_next_run_at = (last_ts + interval_sec) if (last_ts and last_ts + interval_sec > now) else (now + interval_sec)
                 wait_sec = max(1.0, min(30.0, self._health_next_run_at - now))
                 if now >= self._health_next_run_at:
+                    await self.run_true_idle_checkpoints()
                     await self.run_health_inspection(mode="full")
                     self._health_next_run_at = self._now() + interval_sec
                     continue
@@ -1243,6 +1332,7 @@ class ProtectionEngine:
                     "hits_529_24h": hits_24,
                     "locked": name in locked_set,
                     "in_cooldown": dec.in_cooldown,
+                    "in_true_idle": is_account_in_true_idle(rec, now_ts),
                     "quota_throttled": dec.quota_throttled,
                 }
             )
@@ -1369,6 +1459,9 @@ class ProtectionEngine:
                 "true_idle_reason": rec.true_idle_reason if (rec and is_account_in_true_idle(rec, now_ts)) else None,
                 "true_idle_disable_applied": bool(rec.true_idle_disable_applied) if rec else False,
                 "true_idle_request_baseline": rec.true_idle_request_baseline if rec else None,
+                "true_idle_health_managed": bool(rec.true_idle_health_managed) if rec else False,
+                "true_idle_next_checkpoint_at": rec.true_idle_next_checkpoint_at if rec else None,
+                "isolated_models": list(rec.isolated_models or []) if rec else [],
                 "last_seen_request_total": rec.last_seen_request_total if rec else None,
                 "five_hour_used_pct": rec.five_hour_used_pct if rec else None,
                 "five_hour_reset_at": rec.five_hour_reset_at if rec else None,
@@ -1876,10 +1969,16 @@ class ProtectionEngine:
         """Re-enable credentials whose timed true-idle window has ended."""
         st = state or self.store.get_protection_state()
         now_ts = self._now()
+        max_h = float(st.policy.health_probe.true_idle_max_continuous_hours)
         due = [
             (name, rec)
             for name, rec in st.accounts.items()
-            if account_needs_true_idle_release(rec, now_ts)
+            if account_needs_true_idle_release(rec, now_ts, max_continuous_hours=max_h)
+            and not (
+                rec.true_idle_health_managed
+                and rec.true_idle_disable_applied
+                and not rec.true_idle_release_pending
+            )
         ]
         if not due:
             return 0
@@ -1976,6 +2075,9 @@ class ProtectionEngine:
             rec.true_idle_disable_error = None
             rec.true_idle_release_pending = False
             rec.true_idle_request_baseline = rec.last_seen_request_total
+            rec.true_idle_health_managed = False
+            if hours > 0 and not rec.true_idle_series_started_at:
+                self._init_true_idle_checkpoint_schedule(rec, anchor_ts=now_ts, reset_index=True)
 
             if cockpit_owns_disable:
                 # CPA may still be disabled from an earlier cockpit true idle — not user pre-disabled.
@@ -2366,6 +2468,466 @@ class ProtectionEngine:
 
     # ---- Deep Health Inspection (Audio Probe + Built-in Candy 1+2 + Alerts) ----
 
+    def _init_true_idle_checkpoint_schedule(
+        self,
+        rec: ProtectionAccountRecord,
+        *,
+        anchor_ts: float,
+        reset_index: bool = True,
+    ) -> None:
+        if not rec.true_idle_series_started_at:
+            rec.true_idle_series_started_at = datetime.fromtimestamp(anchor_ts, tz=timezone.utc).isoformat()
+        series_ts = parse_iso_ts(rec.true_idle_series_started_at) or anchor_ts
+        if reset_index:
+            rec.true_idle_checkpoint_index = 0
+            rec.true_idle_next_checkpoint_at = datetime.fromtimestamp(
+                schedule_first_checkpoint(series_ts),
+                tz=timezone.utc,
+            ).isoformat()
+
+    def _begin_health_managed_true_idle(
+        self,
+        rec: ProtectionAccountRecord,
+        pol: ProtectionPolicy,
+        now_ts: float,
+        *,
+        reason: str,
+        is_new_series: bool,
+    ) -> None:
+        hp = pol.health_probe
+        rec.true_idle_health_managed = True
+        rec.true_idle_reason = reason[:160]
+        if is_new_series:
+            rec.true_idle_started_at = datetime.fromtimestamp(now_ts, tz=timezone.utc).isoformat()
+            rec.true_idle_series_started_at = rec.true_idle_started_at
+            cap_ts = now_ts + float(hp.true_idle_max_continuous_hours) * 3600.0
+            rec.true_idle_until = datetime.fromtimestamp(cap_ts, tz=timezone.utc).isoformat()
+            self._init_true_idle_checkpoint_schedule(rec, anchor_ts=now_ts, reset_index=True)
+        cap_ts = health_managed_cap_timestamp(rec, hp.true_idle_max_continuous_hours)
+        if cap_ts is not None:
+            rec.true_idle_until = datetime.fromtimestamp(cap_ts, tz=timezone.utc).isoformat()
+
+    def _529_low_priority_blocks_true_idle(self, rec: ProtectionAccountRecord) -> bool:
+        reason = (rec.cooldown_reason or "").strip()
+        return "529" in reason
+
+    async def _candy_eval_1_plus_2(
+        self,
+        cpa: CPAClient,
+        cred: dict[str, Any],
+        *,
+        model: str,
+        effort: str,
+        policy: ProtectionPolicy,
+        recovery_delay_sec: int | None = None,
+    ) -> tuple[str, str]:
+        """Built-in candy 1+2 at arbitrary effort; returns (candy_status, candy_message)."""
+        delay = (
+            policy.health_probe.candy_recovery_delay_sec
+            if recovery_delay_sec is None
+            else recovery_delay_sec
+        )
+
+        async def _run_one(cred_obj: dict[str, Any], runs: int) -> list[bool] | None:
+            recs = await self._native_eval.run_candy_sync(
+                cpa,
+                cred_obj,
+                model=model.strip(),
+                effort=effort.strip(),
+                runs=runs,
+                source="health",
+            )
+            if len(recs) == runs and all(r.get("status") in ("correct", "wrong") for r in recs):
+                return [r["status"] == "correct" for r in recs]
+            return None
+
+        first = await _run_one(cred, 1)
+        if first is None:
+            return "inconclusive", "首测无有效结论"
+        cur_prio = cred.get("priority") if cred.get("priority") is not None else 0
+        if cur_prio == policy.routing.degraded_priority and first[0]:
+            grp_target = policy.routing.normal_priority
+            want_ok = True
+        elif cur_prio == policy.routing.normal_priority and not first[0]:
+            grp_target = policy.routing.degraded_priority
+            want_ok = False
+        else:
+            return ("pass" if first[0] else "degraded", "首测答对" if first[0] else "首测答错")
+
+        if want_ok and delay > 0:
+            await self._sleep(float(delay))
+        rep = await _run_one(cred, 2)
+        if rep is None:
+            return "inconclusive", "复测无有效结论"
+        if rep == [want_ok, want_ok]:
+            return (
+                ("pass" if want_ok else "degraded"),
+                "三次均答对" if want_ok else "三次均答错",
+            )
+        return "inconclusive", "三次答题结果不一致"
+
+    async def _probe_account_health_bundle(
+        self,
+        cpa: CPAClient,
+        cred: dict[str, Any],
+        *,
+        pol: ProtectionPolicy,
+        st: ProtectionState,
+        effort: str,
+        mode: str = "full",
+        tag: str = "健康",
+    ) -> HealthScreenSignals:
+        name = str(cred["name"])
+        hp = pol.health_probe
+        now_iso = datetime.fromtimestamp(self._now(), tz=timezone.utc).isoformat()
+        rec = self._ensure_record(st, name)
+        audio_stat: str | None = None
+        if mode in ("full", "audio_only") and hp.enable_audio_probe:
+            res = await probe_credential_audio(cpa, cred, model=hp.model, probe_url=hp.audio_probe_url)
+            rec.audio_status = res["status"]
+            rec.audio_http_status = res.get("http_status")
+            rec.audio_message = str(res.get("message") or "")[:240]
+            rec.audio_checked_at = now_iso
+            audio_stat = res["status"]
+        candy_stat: str | None = None
+        if mode in ("full", "candy_only") and hp.enable_candy_eval:
+            candy_stat, candy_msg = await self._candy_eval_1_plus_2(
+                cpa, cred, model=hp.model, effort=effort, policy=pol, recovery_delay_sec=0
+            )
+            rec.candy_status = candy_stat  # type: ignore[assignment]
+            rec.candy_message = candy_msg
+            rec.candy_checked_at = now_iso
+        rec.health_last_probe_at = now_iso
+        return HealthScreenSignals(audio_status=audio_stat, candy_status=candy_stat)
+
+    async def _apply_health_protection_outcome(
+        self,
+        cpa: CPAClient,
+        cred: dict[str, Any],
+        rec: ProtectionAccountRecord,
+        st: ProtectionState,
+        pol: ProtectionPolicy,
+        now_ts: float,
+        outcome: str,
+        *,
+        reason: str,
+        from_checkpoint: bool = False,
+    ) -> str | None:
+        """Apply confirmation/checkpoint outcome; returns routing reason override if any."""
+        hp = pol.health_probe
+        cont_h = true_idle_continuous_hours(rec, now_ts)
+        if from_checkpoint and cont_h is not None:
+            capped = checkpoint_outcome_to_action(
+                outcome,  # type: ignore[arg-type]
+                continuous_hours=cont_h,
+                max_continuous_hours=hp.true_idle_max_continuous_hours,
+            )
+            if capped == "cap_to_low_priority":
+                outcome = "cap_to_low_priority"
+
+        if outcome == "true_idle" and self._529_low_priority_blocks_true_idle(rec):
+            outcome = "low_priority"
+            reason = f"{reason}（529 低优先不升级真静置）"
+
+        if outcome == "true_idle" and account_health_managed_cap_reached(rec):
+            outcome = "low_priority"
+            reason = f"{reason}（健康真静置已达连续上限，维持低优先每日复核）"
+
+        if _account_blocks_auto_protection(cred, rec, pol):
+            return None
+
+        rec.health_confirmation_pending = False
+
+        if outcome == "false_positive_clear":
+            if rec.cooldown_reason and "529" not in (rec.cooldown_reason or ""):
+                rec.cooldown_started_at = None
+                rec.cooldown_until = None
+                rec.cooldown_reason = None
+            rec.health_verdict = "healthy"
+            rec.health_managed_cap_reached_at = None
+            return reason + "（误判复核通过）"
+
+        if outcome in ("inconclusive_low_priority", "low_priority"):
+            rec.health_verdict = "degraded"
+            if pol.cooldown.enabled and not rec.fast_drain:
+                if not is_account_in_cooldown(rec, now_ts) or from_checkpoint:
+                    rec.cooldown_started_at = datetime.fromtimestamp(now_ts, tz=timezone.utc).isoformat()
+                    rec.cooldown_until = datetime.fromtimestamp(
+                        now_ts + float(pol.cooldown.hours) * 3600.0,
+                        tz=timezone.utc,
+                    ).isoformat()
+                    rec.cooldown_reason = reason
+                    self._append_event(
+                        st,
+                        ProtectionEvent(
+                            cpa_name=rec.cpa_name,
+                            category="cooldown",
+                            kind="entered",
+                            message=f"进入 {pol.cooldown.hours}h 低优先（{reason}）",
+                        ),
+                    )
+            return reason
+
+        if outcome == "cap_to_low_priority":
+            try:
+                await self._release_true_idle_account(
+                    cpa,
+                    cred,
+                    rec,
+                    pol,
+                    now_ts,
+                    st,
+                    message=(
+                        f"真静置连续 {hp.true_idle_max_continuous_hours:g}h 未恢复，"
+                        "转为低优先并保留降智隔离，每日复核"
+                    ),
+                    restore_routing=True,
+                )
+            except TrueIdleReleaseError:
+                return "release_failed"
+            rec.health_verdict = "degraded"
+            rec.health_managed_cap_reached_at = datetime.fromtimestamp(now_ts, tz=timezone.utc).isoformat()
+            if pol.cooldown.enabled:
+                rec.cooldown_started_at = datetime.fromtimestamp(now_ts, tz=timezone.utc).isoformat()
+                rec.cooldown_until = datetime.fromtimestamp(
+                    now_ts + float(pol.cooldown.hours) * 3600.0,
+                    tz=timezone.utc,
+                ).isoformat()
+                rec.cooldown_reason = "真静置 96h 上限后转低优先"
+                self._append_event(
+                    st,
+                    ProtectionEvent(
+                        cpa_name=rec.cpa_name,
+                        category="cooldown",
+                        kind="entered",
+                        message=f"进入 {pol.cooldown.hours}h 低优先（真静置 96h 上限后转低优先）",
+                    ),
+                )
+            return "真静置上限后转低优先"
+
+        if outcome == "true_idle":
+            rec.health_verdict = "degraded"
+            hours = float(hp.true_idle_initial_hours)
+            name = rec.cpa_name
+            if from_checkpoint and rec.true_idle_health_managed:
+                cap_ts = health_managed_cap_timestamp(rec, hp.true_idle_max_continuous_hours)
+                if cap_ts is not None:
+                    rec.true_idle_until = datetime.fromtimestamp(cap_ts, tz=timezone.utc).isoformat()
+            else:
+                self._begin_health_managed_true_idle(
+                    rec,
+                    pol,
+                    now_ts,
+                    reason=reason,
+                    is_new_series=True,
+                )
+            if not rec.true_idle_pre_disabled:
+                try:
+                    await cpa.patch_credential_routing(name, priority=0, weight=0)
+                    cred["priority"] = 0
+                    cred["weight"] = 0
+                    if pol.routing.clear_affinity_on_degrade and not (from_checkpoint and rec.true_idle_health_managed):
+                        try:
+                            await cpa.clear_session_affinity(name)
+                        except Exception:
+                            pass
+                    await cpa.patch_credential_disabled(name, True)
+                    cred["disabled"] = True
+                    rec.true_idle_disable_applied = True
+                    rec.true_idle_disable_error = None
+                except Exception as exc:
+                    rec.true_idle_disable_applied = False
+                    rec.true_idle_disable_error = str(exc)[:200]
+            if not from_checkpoint:
+                self._append_event(
+                    st,
+                    ProtectionEvent(
+                        cpa_name=name,
+                        category="true_idle",
+                        kind="entered",
+                        message=f"健康复核 → 真静置 {hours:g}h（{reason}）",
+                    ),
+                )
+            return reason
+
+        return None
+
+    async def _ensure_true_idle_credential_disabled(
+        self,
+        cpa: CPAClient,
+        cred: dict[str, Any],
+        rec: ProtectionAccountRecord,
+        pol: ProtectionPolicy,
+    ) -> None:
+        if rec.true_idle_pre_disabled:
+            return
+        name = rec.cpa_name
+        try:
+            await cpa.patch_credential_routing(name, priority=0, weight=0)
+            cred["priority"] = 0
+            cred["weight"] = 0
+            await cpa.patch_credential_disabled(name, True)
+            cred["disabled"] = True
+            rec.true_idle_disable_applied = True
+            rec.true_idle_disable_error = None
+        except Exception as exc:
+            rec.true_idle_disable_applied = False
+            rec.true_idle_disable_error = str(exc)[:200]
+
+    async def run_true_idle_checkpoints(self) -> int:
+        """Temporarily re-enable true-idle accounts for scheduled recovery probes."""
+        st = self.store.get_protection_state()
+        pol = st.policy
+        if not pol.health_probe.enabled:
+            return 0
+        hp = pol.health_probe
+        now_ts = self._now()
+        max_h = float(hp.true_idle_max_continuous_hours)
+        due_names: list[str] = []
+        for name, rec in st.accounts.items():
+            if not rec.true_idle_disable_applied or rec.true_idle_pre_disabled:
+                continue
+            if not rec.true_idle_health_managed:
+                continue
+            cont_h = true_idle_continuous_hours(rec, now_ts)
+            cap_due = cont_h is not None and cont_h >= max_h
+            in_window = is_account_in_true_idle(rec, now_ts, max_continuous_hours=max_h)
+            if not in_window and not cap_due:
+                continue
+            if is_checkpoint_due(rec, now_ts) or cap_due:
+                due_names.append(name)
+        if not due_names:
+            return 0
+
+        cpa = self._cpa_client_provider()
+        try:
+            creds = await cpa.list_codex_credentials(include_proxy_url=True)
+        except Exception:
+            return 0
+        cred_map = {str(c.get("name")): c for c in creds if c.get("name")}
+        handled = 0
+        hp = pol.health_probe
+        effort = hp.confirmation_effort
+
+        for name in due_names:
+            rec = st.accounts[name]
+            cred = cred_map.get(name)
+            if cred is None:
+                continue
+            if _account_blocks_auto_protection(cred, rec, pol):
+                continue
+            self._push_log(
+                f"[真静置复核] {name}：临时启用凭证做定向探针（P0/W0 不能杜绝轮询命中，存在短暂承接风险）"
+            )
+            was_disabled = bool(cred.get("disabled"))
+            try:
+                if was_disabled and rec.true_idle_disable_applied:
+                    await cpa.patch_credential_routing(name, priority=0, weight=0)
+                    cred["priority"] = 0
+                    cred["weight"] = 0
+                    await cpa.patch_credential_disabled(name, False)
+                    cred["disabled"] = False
+                signals = await self._probe_account_health_bundle(
+                    cpa, cred, pol=pol, st=st, effort=effort, mode="full", tag="真静置复核"
+                )
+                outcome = decide_post_confirmation(signals)
+                if outcome == "inconclusive_low_priority":
+                    outcome = "true_idle"
+                reason = "真静置检查点复核"
+                reason_override: str | None = None
+
+                if outcome in ("false_positive_clear", "low_priority"):
+                    try:
+                        await self._release_true_idle_account(
+                            cpa,
+                            cred,
+                            rec,
+                            pol,
+                            now_ts,
+                            st,
+                            message=(
+                                "真静置检查点复核通过，已恢复调度"
+                                if outcome == "false_positive_clear"
+                                else "真静置检查点：仅音频异常，转为低优先"
+                            ),
+                            restore_routing=True,
+                        )
+                    except TrueIdleReleaseError as exc:
+                        st.last_error = f"checkpoint {name}: {exc}"
+                        await self._ensure_true_idle_credential_disabled(cpa, cred, rec, pol)
+                        continue
+                    reason_override = await self._apply_health_protection_outcome(
+                        cpa,
+                        cred,
+                        rec,
+                        st,
+                        pol,
+                        now_ts,
+                        outcome,
+                        reason=reason,
+                        from_checkpoint=True,
+                    )
+                elif outcome == "cap_to_low_priority":
+                    reason_override = await self._apply_health_protection_outcome(
+                        cpa,
+                        cred,
+                        rec,
+                        st,
+                        pol,
+                        now_ts,
+                        outcome,
+                        reason=reason,
+                        from_checkpoint=True,
+                    )
+                    if reason_override == "release_failed":
+                        await self._ensure_true_idle_credential_disabled(cpa, cred, rec, pol)
+                        continue
+                elif outcome == "true_idle":
+                    rec.health_verdict = "degraded"
+                    cont_h = true_idle_continuous_hours(rec, now_ts)
+                    capped = checkpoint_outcome_to_action(
+                        outcome,
+                        continuous_hours=cont_h,
+                        max_continuous_hours=hp.true_idle_max_continuous_hours,
+                    )
+                    if capped == "cap_to_low_priority":
+                        reason_override = await self._apply_health_protection_outcome(
+                            cpa,
+                            cred,
+                            rec,
+                            st,
+                            pol,
+                            now_ts,
+                            "cap_to_low_priority",
+                            reason=reason,
+                            from_checkpoint=True,
+                        )
+                        if reason_override == "release_failed":
+                            await self._ensure_true_idle_credential_disabled(cpa, cred, rec, pol)
+                            continue
+                    else:
+                        cap_ts = health_managed_cap_timestamp(rec, hp.true_idle_max_continuous_hours)
+                        if cap_ts is not None:
+                            rec.true_idle_until = datetime.fromtimestamp(
+                                cap_ts, tz=timezone.utc
+                            ).isoformat()
+                        advance_checkpoint(rec)
+                        await self._ensure_true_idle_credential_disabled(cpa, cred, rec, pol)
+                await self._reconcile_routing(
+                    cpa, cred, rec, pol, now_ts, st, reason_override=reason_override
+                )
+                handled += 1
+            except Exception as exc:
+                st.last_error = f"checkpoint {name}: {exc}"
+                if was_disabled and rec.true_idle_disable_applied:
+                    try:
+                        await self._ensure_true_idle_credential_disabled(cpa, cred, rec, pol)
+                    except Exception:
+                        pass
+
+        await self.store.save_protection_state(st)
+        return handled
+
     def trigger_health_inspection(self, *, cpa_names: list[str] | None = None, mode: str = "full") -> bool:
         if self._health_running or self._lock_health.locked():
             return False
@@ -2459,6 +3021,7 @@ class ProtectionEngine:
 
             try:
                 now_ts = self._now()
+                probe_clock_iso = datetime.fromtimestamp(now_ts, tz=timezone.utc).isoformat()
                 scoped: list[dict[str, Any]] = []
                 skipped_free = 0
                 skipped_cooldown = 0
@@ -2483,33 +3046,45 @@ class ProtectionEngine:
                         skipped_free += 1
                         continue
                     existing = st.accounts.get(name)
+                    if _account_blocks_auto_protection(c, existing, pol):
+                        continue
                     if target_set is None and is_account_in_true_idle(existing, now_ts):
                         skipped_cooldown += 1
                         self._push_log(f"[真静置] {name} 中，跳过探针唤醒")
                         continue
-                    if target_set is None and pol.cooldown.skip_probes_in_cooldown and is_account_in_cooldown(existing, now_ts):
-                        skipped_cooldown += 1
-                        self._push_log(f"[低优先] {name} 冷却中，跳过探针唤醒")
-                        continue
+                    low_pri_retest = False
+                    if target_set is None and is_account_in_cooldown(existing, now_ts):
+                        if is_low_priority_retest_due(
+                            existing,
+                            now_ts=now_ts,
+                            interval_hours=hp.low_priority_retest_hours,
+                        ):
+                            low_pri_retest = True
+                        elif pol.cooldown.skip_probes_in_cooldown:
+                            skipped_cooldown += 1
+                            self._push_log(f"[低优先] {name} 未到约 {hp.low_priority_retest_hours:g}h 复核周期，跳过")
+                            continue
                     if target_set is None and is_account_quota_throttled(existing, now_ts):
                         skipped_quota += 1
                         self._push_log(f"[额度休眠] {name} 软刹车中，跳过探针")
                         continue
+                    c["_health_confirm_only"] = low_pri_retest
                     scoped.append(c)
 
+                screen_scoped = [c for c in scoped if not c.get("_health_confirm_only")]
                 do_audio = mode in ("full", "audio_only") and hp.enable_audio_probe
                 do_candy = mode in ("full", "candy_only") and hp.enable_candy_eval
                 audio_results: dict[str, str] = {}
                 candy_decisions: dict[str, str] = {}
-                total_steps = len(scoped) * ((1 if do_audio else 0) + (1 if do_candy else 0))
+                total_steps = len(scoped) * max(1, (1 if do_audio else 0) + (1 if do_candy else 0))
                 self._progress["total"] = total_steps
                 self._progress["done"] = 0
                 self._push_log(
                     f"目标账号 {len(scoped)} 个（跳过 Free {skipped_free} / 低优先 {skipped_cooldown} / 额度休眠 {skipped_quota}）"
                 )
 
-                # Phase 1: Audio probe
-                if do_audio and scoped:
+                # Phase 1: Audio probe (low-effort screen)
+                if do_audio and screen_scoped:
                     self._current_phase = "audio_probe"
                     self._progress["phase_label"] = "音频探针检测中"
                     sem = asyncio.Semaphore(max(1, hp.audio_probe_concurrency))
@@ -2524,7 +3099,7 @@ class ProtectionEngine:
                             self._push_log(f"[音频] {n_s} → {st_lbl}（{res.get('message', '')}）")
                             return n_s, res
 
-                    a_pairs = await asyncio.gather(*(_probe_audio(c) for c in scoped))
+                    a_pairs = await asyncio.gather(*(_probe_audio(c) for c in screen_scoped))
                     now_iso = utc_now_iso()
                     for name, res in a_pairs:
                         rec = self._ensure_record(st, name)
@@ -2554,8 +3129,8 @@ class ProtectionEngine:
                                 ),
                             )
 
-                # Phase 2: Built-in candy 1+2 eval
-                if do_candy and scoped:
+                # Phase 2: Built-in candy 1+2 eval (low-effort screen)
+                if do_candy and screen_scoped:
                     self._current_phase = "candy_eval"
                     self._progress["phase_label"] = "糖果首测 (1x)"
                     try:
@@ -2566,7 +3141,12 @@ class ProtectionEngine:
                             async with sem_c:
                                 self._progress["current_account"] = n_s
                                 recs = await self._native_eval.run_candy_sync(
-                                    cpa, cred_obj, model=hp.model.strip(), effort=hp.effort.strip(), runs=runs
+                                    cpa,
+                                    cred_obj,
+                                    model=hp.model.strip(),
+                                    effort=hp.effort.strip(),
+                                    runs=runs,
+                                    source="health",
                                 )
                                 if count_step:
                                     self._progress["done"] = int(self._progress["done"]) + 1
@@ -2577,14 +3157,15 @@ class ProtectionEngine:
                                 self._push_log(f"[{tag}] {n_s} → 无有效结论")
                                 return n_s, None
 
-                        first_map = dict(await asyncio.gather(*(_run_candy(c, 1, count_step=True, tag="糖果首测") for c in scoped)))
+                        first_map = dict(await asyncio.gather(*(_run_candy(c, 1, count_step=True, tag="糖果首测") for c in screen_scoped)))
                         groups: dict[int, list[dict[str, Any]]] = {pol.routing.degraded_priority: [], pol.routing.normal_priority: []}
                         now_iso = utc_now_iso()
-                        for c in scoped:
+                        for c in screen_scoped:
                             name = str(c["name"])
                             ans = first_map.get(name)
                             rec = self._ensure_record(st, name)
-                            rec.candy_checked_at = now_iso
+                            rec.candy_checked_at = probe_clock_iso
+                            rec.health_last_probe_at = probe_clock_iso
                             if ans is None:
                                 rec.candy_status = "inconclusive"
                                 rec.candy_message = "首测无有效结论"
@@ -2642,7 +3223,58 @@ class ProtectionEngine:
                     except Exception as exc:
                         errors.append(f"candy: {exc}")
 
-                # Phase 3: Update verdict, cooldown, and reconcile via single arbiter
+                confirm_queue: list[dict[str, Any]] = [c for c in scoped if c.get("_health_confirm_only")]
+                for cred in screen_scoped:
+                    name = str(cred["name"])
+                    sig = HealthScreenSignals(
+                        audio_status=audio_results.get(name),
+                        candy_status=candy_decisions.get(name),
+                    )
+                    if screen_marked_degraded(sig):
+                        confirm_queue.append(cred)
+                        rec = self._ensure_record(st, name)
+                        rec.health_confirmation_pending = True
+                        rec.health_verdict = "degraded"
+
+                # Phase 2b: Confirmation retest (medium/high effort + 1+2 candy)
+                confirmation_outcomes: dict[str, tuple[str, str | None]] = {}
+                if confirm_queue:
+                    self._current_phase = "health_confirmation"
+                    self._progress["phase_label"] = f"健康复核（{hp.confirmation_effort}）"
+                    effort = hp.confirmation_effort
+                    for cred in confirm_queue:
+                        name = str(cred["name"])
+                        self._progress["current_account"] = name
+                        self._push_log(f"[复核] {name}：{effort} 档位糖果 1+2 + 音频")
+                        try:
+                            sig = await self._probe_account_health_bundle(
+                                cpa, cred, pol=pol, st=st, effort=effort, mode=mode
+                            )
+                            outcome = decide_post_confirmation(sig)
+                            rs: list[str] = []
+                            if sig.audio_status == "unavailable":
+                                rs.append("音频拒收")
+                            if sig.candy_status == "degraded":
+                                rs.append("糖果三次答错")
+                            if sig.candy_status == "inconclusive":
+                                rs.append("糖果无结论")
+                            reason_text = " + ".join(rs) or "健康复核"
+                            rec = self._ensure_record(st, name)
+                            ro = await self._apply_health_protection_outcome(
+                                cpa,
+                                cred,
+                                rec,
+                                st,
+                                pol,
+                                self._now(),
+                                outcome,
+                                reason=reason_text,
+                            )
+                            confirmation_outcomes[name] = (outcome, ro or reason_text)
+                        except Exception as exc:
+                            errors.append(f"confirm {name}: {exc}")
+
+                # Phase 3: Screen passes + routing reconcile
                 self._current_phase = "reconciling_routing"
                 self._progress["phase_label"] = "执行统一仲裁与路由同步"
                 self._progress["current_account"] = ""
@@ -2650,48 +3282,35 @@ class ProtectionEngine:
 
                 for cred in scoped:
                     name = str(cred["name"])
-                    rec = self._ensure_record(st, name)
-                    a_stat = audio_results.get(name)
-                    c_stat = candy_decisions.get(name)
-                    reason_text: str | None = None
-
-                    if a_stat == "unavailable" or c_stat == "degraded":
-                        rec.health_verdict = "degraded"
-                        rs: list[str] = []
-                        if a_stat == "unavailable":
-                            rs.append("音频拒收")
-                        if c_stat == "degraded":
-                            rs.append("糖果三次答错")
-                        reason_text = " + ".join(rs) or "健康巡检异常"
-                        if pol.cooldown.enabled and not rec.fast_drain and not is_account_in_cooldown(rec, reconcile_now):
-                            rec.cooldown_started_at = datetime.fromtimestamp(reconcile_now, tz=timezone.utc).isoformat()
-                            rec.cooldown_until = datetime.fromtimestamp(
-                                reconcile_now + float(pol.cooldown.hours) * 3600.0, tz=timezone.utc
-                            ).isoformat()
-                            rec.cooldown_reason = reason_text
-                            self._append_event(
-                                st,
-                                ProtectionEvent(
-                                    cpa_name=name,
-                                    category="cooldown",
-                                    kind="entered",
-                                    message=f"进入 {pol.cooldown.hours}h 低优先（{reason_text}）",
-                                ),
-                            )
-                    else:
+                    if name in confirmation_outcomes:
+                        _, reason_text = confirmation_outcomes[name]
+                        rec = self._ensure_record(st, name)
+                    elif cred in screen_scoped:
+                        rec = self._ensure_record(st, name)
+                        a_stat = audio_results.get(name)
+                        c_stat = candy_decisions.get(name)
+                        reason_text: str | None = None
+                        if a_stat == "unavailable" or c_stat == "degraded":
+                            continue
                         positive_a = a_stat == "ok"
                         positive_c = c_stat == "pass"
                         if (positive_a or positive_c) and a_stat in (None, "ok") and c_stat in (None, "pass"):
                             rec.health_verdict = "healthy"
-                            rec.cooldown_started_at = None
-                            rec.cooldown_until = None
-                            rec.cooldown_reason = None
+                            rec.health_managed_cap_reached_at = None
+                            if not (rec.cooldown_reason and "529" in rec.cooldown_reason):
+                                rec.cooldown_started_at = None
+                                rec.cooldown_until = None
+                                rec.cooldown_reason = None
                             rs = []
                             if positive_a:
                                 rs.append("音频通过")
                             if positive_c:
                                 rs.append("糖果通过")
                             reason_text = " + ".join(rs)
+                        rec.health_confirmation_pending = False
+                    else:
+                        reason_text = None
+                        rec = self._ensure_record(st, name)
 
                     try:
                         tr = await self._reconcile_routing(
