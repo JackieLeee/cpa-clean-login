@@ -6,8 +6,10 @@ from datetime import datetime, timezone
 
 import pytest
 
+from cpa_cockpit.cpa_client import CPAClient
 from cpa_cockpit.health_protection_policy import (
     HealthScreenSignals,
+    advance_checkpoint,
     checkpoint_due_timestamp,
     checkpoint_outcome_to_action,
     decide_post_confirmation,
@@ -16,7 +18,21 @@ from cpa_cockpit.health_protection_policy import (
     screen_marked_degraded,
     true_idle_continuous_hours,
 )
-from cpa_cockpit.models import ProtectionAccountRecord
+from cpa_cockpit.models import (
+    HealthProbeUpdate,
+    ProtectionAccountRecord,
+    ProtectionPolicyUpdate,
+)
+from cpa_cockpit.protection_engine import ProtectionEngine, parse_iso_ts
+from test_health_engine_and_siwc import MockHealthCPA
+
+SERIES_START = "2026-01-01T00:00:00+00:00"
+NAME_BAD = "codex-audio-bad+1@icloud.com-plus.json"
+
+
+def _ts_iso(offset_hours: float) -> str:
+    base = parse_iso_ts(SERIES_START) or 0.0
+    return datetime.fromtimestamp(base + offset_hours * 3600.0, tz=timezone.utc).isoformat()
 
 
 def test_decide_confirmation_audio_only_low_priority() -> None:
@@ -55,6 +71,19 @@ def test_checkpoint_schedule_offsets() -> None:
     assert checkpoint_due_timestamp(t0, 2) == t0 + 36 * 3600 + 24 * 3600
 
 
+def test_advance_checkpoint_uses_series_anchor() -> None:
+    rec = ProtectionAccountRecord(
+        cpa_name="a.json",
+        true_idle_series_started_at=SERIES_START,
+        true_idle_started_at="2026-06-01T00:00:00+00:00",
+        true_idle_checkpoint_index=0,
+    )
+    advance_checkpoint(rec)
+    assert rec.true_idle_checkpoint_index == 1
+    due = parse_iso_ts(rec.true_idle_next_checkpoint_at)
+    assert due == parse_iso_ts(SERIES_START) + 36 * 3600
+
+
 def test_low_priority_retest_due_when_never_probed() -> None:
     rec = ProtectionAccountRecord(cpa_name="a.json")
     now = datetime(2026, 6, 1, tzinfo=timezone.utc).timestamp()
@@ -64,7 +93,7 @@ def test_low_priority_retest_due_when_never_probed() -> None:
 def test_checkpoint_due_when_past() -> None:
     rec = ProtectionAccountRecord(
         cpa_name="a.json",
-        true_idle_started_at="2020-01-01T00:00:00+00:00",
+        true_idle_series_started_at=SERIES_START,
         true_idle_next_checkpoint_at="2020-01-02T00:00:00+00:00",
     )
     assert is_checkpoint_due(rec, datetime(2026, 1, 1, tzinfo=timezone.utc).timestamp())
@@ -78,7 +107,7 @@ def test_screen_marked_degraded() -> None:
 def test_true_idle_continuous_hours() -> None:
     rec = ProtectionAccountRecord(
         cpa_name="a.json",
-        true_idle_series_started_at="2026-01-01T00:00:00+00:00",
+        true_idle_series_started_at=SERIES_START,
     )
     now = datetime(2026, 1, 5, tzinfo=timezone.utc).timestamp()
     hours = true_idle_continuous_hours(rec, now)
@@ -88,10 +117,6 @@ def test_true_idle_continuous_hours() -> None:
 
 @pytest.mark.asyncio
 async def test_529_cooldown_not_upgraded_to_true_idle_on_health_confirm(tmp_store) -> None:
-    from cpa_cockpit.cpa_client import CPAClient
-    from cpa_cockpit.protection_engine import ProtectionEngine
-    from test_health_engine_and_siwc import MockHealthCPA
-
     mock = MockHealthCPA()
     engine = ProtectionEngine(
         tmp_store,
@@ -101,61 +126,195 @@ async def test_529_cooldown_not_upgraded_to_true_idle_on_health_confirm(tmp_stor
     st = tmp_store.get_protection_state()
     st.policy.health_probe.enabled = True
     rec = st.accounts.setdefault(
-        "codex-audio-bad+1@icloud.com-plus.json",
-        ProtectionAccountRecord(cpa_name="codex-audio-bad+1@icloud.com-plus.json"),
+        NAME_BAD,
+        ProtectionAccountRecord(cpa_name=NAME_BAD),
     )
     rec.cooldown_reason = "529 窗口命中 4 次"
     rec.cooldown_until = "2099-01-01T00:00:00+00:00"
     rec.cooldown_started_at = "2026-01-01T00:00:00+00:00"
     await tmp_store.save_protection_state(st)
 
-    snap = await engine.run_health_inspection(
-        cpa_names=["codex-audio-bad+1@icloud.com-plus.json"],
-        mode="full",
-    )
-    acct = snap["accounts"]["codex-audio-bad+1@icloud.com-plus.json"]
+    snap = await engine.run_health_inspection(cpa_names=[NAME_BAD], mode="full")
+    acct = snap["accounts"][NAME_BAD]
     assert acct["in_cooldown"] is True
     assert acct["in_true_idle"] is False
 
 
 @pytest.mark.asyncio
-async def test_true_idle_checkpoint_re_disables_after_probe(tmp_store) -> None:
-    from datetime import timedelta
-
-    from cpa_cockpit.cpa_client import CPAClient
-    from cpa_cockpit.protection_engine import ProtectionEngine, parse_iso_ts
-    from test_health_engine_and_siwc import MockHealthCPA
-
+async def test_health_managed_series_timeline_with_expire(tmp_store) -> None:
+    """24h / 36h / 60h / 84h checkpoints; expire_due must not release before 96h cap."""
     mock = MockHealthCPA()
-    clock = [1_750_000_000.0]
-
-    def now() -> float:
-        return clock[0]
+    clock = [parse_iso_ts(SERIES_START) or 0.0]
 
     engine = ProtectionEngine(
         tmp_store,
         lambda: CPAClient("http://cpa.test", "k", transport=mock.transport()),
-        now_fn=now,
+        now_fn=lambda: clock[0],
+        sleep_fn=lambda _s: None,
+    )
+    await engine.update_policy(
+        ProtectionPolicyUpdate(
+            health_probe=HealthProbeUpdate(
+                enabled=True,
+                candy_recovery_delay_sec=0,
+                true_idle_max_continuous_hours=96,
+                true_idle_initial_hours=36,
+            ),
+        )
+    )
+    await engine.run_health_inspection(cpa_names=[NAME_BAD], mode="full")
+    cred = next(c for c in mock.credentials if c["name"] == NAME_BAD)
+    assert cred["disabled"] is True
+    rec = tmp_store.get_protection_state().accounts[NAME_BAD]
+    assert rec.true_idle_health_managed is True
+    series_ts = parse_iso_ts(rec.true_idle_series_started_at)
+    assert series_ts is not None
+    assert parse_iso_ts(rec.true_idle_until) == series_ts + 96 * 3600
+
+    checkpoints_run = 0
+    for offset_h in (24, 36, 60, 84):
+        clock[0] = series_ts + offset_h * 3600
+        released = await engine.expire_due_true_idle()
+        assert released == 0
+        n = await engine.run_true_idle_checkpoints()
+        assert n == 1, f"checkpoint at +{offset_h}h"
+        checkpoints_run += 1
+        assert cred["disabled"] is True
+        assert tmp_store.get_protection_state().accounts[NAME_BAD].true_idle_health_managed is True
+
+    clock[0] = series_ts + 60 * 3600
+    await engine.expire_due_true_idle()
+    assert cred["disabled"] is True
+    assert is_checkpoint_due(rec, clock[0]) or parse_iso_ts(rec.true_idle_next_checkpoint_at) is not None
+
+    clock[0] = series_ts + 96 * 3600
+    assert await engine.expire_due_true_idle() == 0
+    n = await engine.run_true_idle_checkpoints()
+    assert n == 1
+    rec_after = tmp_store.get_protection_state().accounts[NAME_BAD]
+    assert rec_after.true_idle_health_managed is False
+    assert rec_after.in_cooldown if hasattr(rec_after, "in_cooldown") else rec_after.cooldown_until
+    assert rec_after.cooldown_until is not None
+    assert rec_after.cooldown_reason and "96h" in rec_after.cooldown_reason
+    assert cred["disabled"] is False
+
+
+@pytest.mark.asyncio
+async def test_checkpoint_audio_only_releases_to_low_priority(tmp_store, monkeypatch) -> None:
+    mock = MockHealthCPA()
+    clock = [parse_iso_ts(SERIES_START) or 0.0]
+    engine = ProtectionEngine(
+        tmp_store,
+        lambda: CPAClient("http://cpa.test", "k", transport=mock.transport()),
+        now_fn=lambda: clock[0],
         sleep_fn=lambda _s: None,
     )
     st = tmp_store.get_protection_state()
     st.policy.health_probe.enabled = True
-    name = "codex-audio-bad+1@icloud.com-plus.json"
     rec = ProtectionAccountRecord(
-        cpa_name=name,
-        true_idle_started_at="2026-01-01T00:00:00+00:00",
-        true_idle_until="2099-01-01T00:00:00+00:00",
+        cpa_name=NAME_BAD,
+        true_idle_started_at=SERIES_START,
+        true_idle_until=_ts_iso(96),
         true_idle_reason="测试",
         true_idle_disable_applied=True,
-        true_idle_series_started_at="2026-01-01T00:00:00+00:00",
-        true_idle_next_checkpoint_at="2026-01-01T00:00:00+00:00",
+        true_idle_health_managed=True,
+        true_idle_series_started_at=SERIES_START,
+        true_idle_next_checkpoint_at=SERIES_START,
+        health_verdict="degraded",
     )
-    st.accounts[name] = rec
+    st.accounts[NAME_BAD] = rec
     await tmp_store.save_protection_state(st)
-    cred = next(c for c in mock.credentials if c["name"] == name)
+    cred = next(c for c in mock.credentials if c["name"] == NAME_BAD)
     cred["disabled"] = True
 
-    clock[0] = parse_iso_ts("2026-01-02T00:00:00+00:00") or clock[0]
-    n = await engine.run_true_idle_checkpoints()
-    assert n == 1
+    async def _audio_only_bundle(*_a, **_k):
+        from cpa_cockpit.health_protection_policy import HealthScreenSignals
+
+        return HealthScreenSignals(audio_status="unavailable", candy_status="pass")
+
+    monkeypatch.setattr(engine, "_probe_account_health_bundle", _audio_only_bundle)
+    clock[0] = parse_iso_ts(SERIES_START) + 25 * 3600
+    assert await engine.run_true_idle_checkpoints() == 1
+    rec2 = tmp_store.get_protection_state().accounts[NAME_BAD]
+    assert rec2.true_idle_health_managed is False
+    assert rec2.cooldown_until is not None
+    assert cred["disabled"] is False
+
+
+@pytest.mark.asyncio
+async def test_cap_release_failure_keeps_true_idle_retryable(tmp_store, monkeypatch) -> None:
+    mock = MockHealthCPA()
+    clock = [parse_iso_ts(SERIES_START) or 0.0]
+    engine = ProtectionEngine(
+        tmp_store,
+        lambda: CPAClient("http://cpa.test", "k", transport=mock.transport()),
+        now_fn=lambda: clock[0],
+        sleep_fn=lambda _s: None,
+    )
+    st = tmp_store.get_protection_state()
+    st.policy.health_probe.enabled = True
+    st.policy.health_probe.true_idle_max_continuous_hours = 96
+    rec = ProtectionAccountRecord(
+        cpa_name=NAME_BAD,
+        true_idle_started_at=SERIES_START,
+        true_idle_until=_ts_iso(96),
+        true_idle_disable_applied=True,
+        true_idle_health_managed=True,
+        true_idle_series_started_at=SERIES_START,
+        true_idle_next_checkpoint_at=_ts_iso(96),
+        health_verdict="degraded",
+    )
+    st.accounts[NAME_BAD] = rec
+    await tmp_store.save_protection_state(st)
+    cred = next(c for c in mock.credentials if c["name"] == NAME_BAD)
+    cred["disabled"] = True
+
+    from cpa_cockpit.protection_engine import TrueIdleReleaseError
+
+    async def _boom_release(*_a, **_k):
+        raise TrueIdleReleaseError("mock fail")
+
+    monkeypatch.setattr(engine, "_release_true_idle_account", _boom_release)
+
+    clock[0] = parse_iso_ts(SERIES_START) + 96 * 3600
+    await engine.run_true_idle_checkpoints()
+    rec2 = tmp_store.get_protection_state().accounts[NAME_BAD]
+    assert rec2.true_idle_health_managed is True
+    assert rec2.true_idle_series_started_at is not None
+    assert rec2.cooldown_until is None
     assert cred["disabled"] is True
+
+
+@pytest.mark.asyncio
+async def test_requires_sign_in_skips_auto_protection(tmp_store) -> None:
+    mock = MockHealthCPA()
+    cred = next(c for c in mock.credentials if c["name"] == NAME_BAD)
+    cred["requires_sign_in"] = True
+    engine = ProtectionEngine(
+        tmp_store,
+        lambda: CPAClient("http://cpa.test", "k", transport=mock.transport()),
+        sleep_fn=lambda _s: None,
+    )
+    st = tmp_store.get_protection_state()
+    st.policy.health_probe.enabled = True
+    st.accounts[NAME_BAD] = ProtectionAccountRecord(
+        cpa_name=NAME_BAD,
+        true_idle_health_managed=True,
+        true_idle_started_at=SERIES_START,
+        true_idle_until=_ts_iso(96),
+        true_idle_disable_applied=True,
+        true_idle_series_started_at=SERIES_START,
+        true_idle_next_checkpoint_at=SERIES_START,
+    )
+    await tmp_store.save_protection_state(st)
+    engine2 = ProtectionEngine(
+        tmp_store,
+        lambda: CPAClient("http://cpa.test", "k", transport=mock.transport()),
+        now_fn=lambda: (parse_iso_ts(SERIES_START) or 0.0) + 25 * 3600,
+        sleep_fn=lambda _s: None,
+    )
+    assert await engine2.run_true_idle_checkpoints() == 0
+    await engine.run_health_inspection(cpa_names=[NAME_BAD], mode="full")
+    rec = tmp_store.get_protection_state().accounts.get(NAME_BAD)
+    assert rec is not None
+    assert rec.true_idle_until is not None

@@ -961,6 +961,7 @@ class ProtectionAccountRecord(BaseModel):
     true_idle_series_started_at: str | None = None
     true_idle_next_checkpoint_at: str | None = None
     true_idle_checkpoint_index: int = 0
+    true_idle_health_managed: bool = False
     health_confirmation_pending: bool = False
     health_last_probe_at: str | None = None
     # Health probes

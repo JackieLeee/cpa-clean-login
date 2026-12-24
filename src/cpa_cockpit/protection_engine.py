@@ -33,6 +33,8 @@ from .health_protection_policy import (
     screen_marked_degraded,
     true_idle_continuous_hours,
     advance_checkpoint,
+    health_managed_cap_timestamp,
+    series_anchor_timestamp,
 )
 from .model_routing import evaluate_pool_routing, simulate_policy_diff
 from .models import (
@@ -398,7 +400,17 @@ def is_account_in_cooldown(rec: ProtectionAccountRecord | dict[str, Any] | None,
     return ts is not None and ts > now_ts
 
 
-def is_account_in_true_idle(rec: ProtectionAccountRecord | dict[str, Any] | None, now_ts: float) -> bool:
+def is_account_in_true_idle(
+    rec: ProtectionAccountRecord | dict[str, Any] | None,
+    now_ts: float,
+    *,
+    max_continuous_hours: float = 96.0,
+) -> bool:
+    if rec is not None and not isinstance(rec, dict):
+        if rec.true_idle_health_managed and rec.true_idle_series_started_at and rec.true_idle_disable_applied:
+            cap = health_managed_cap_timestamp(rec, max_continuous_hours)
+            if cap is not None and now_ts < cap:
+                return True
     ts = parse_iso_ts(_get_field(rec, "true_idle_until"))
     return ts is not None and ts > now_ts
 
@@ -412,18 +424,45 @@ def _clear_true_idle_fields(rec: ProtectionAccountRecord) -> None:
     rec.true_idle_disable_error = None
     rec.true_idle_release_pending = False
     rec.true_idle_request_baseline = None
+    rec.true_idle_series_started_at = None
+    rec.true_idle_next_checkpoint_at = None
+    rec.true_idle_checkpoint_index = 0
+    rec.true_idle_health_managed = False
+
+
+def _account_blocks_auto_protection(
+    cred: dict[str, Any] | None,
+    rec: ProtectionAccountRecord | None,
+    policy: ProtectionPolicy,
+) -> bool:
+    name = str((cred or {}).get("name") or (rec.cpa_name if rec else "") or "")
+    if name and name in set(policy.routing.locked_accounts):
+        return True
+    if rec is not None and rec.fast_drain:
+        return True
+    if cred is not None and bool(cred.get("requires_sign_in")):
+        return True
+    if rec is not None and rec.auth_status == "requires_sign_in":
+        return True
+    return False
 
 
 def account_needs_true_idle_release(
     rec: ProtectionAccountRecord | None,
     now_ts: float,
+    *,
+    max_continuous_hours: float = 96.0,
 ) -> bool:
     if rec is None:
         return False
     if rec.true_idle_release_pending:
         return True
-    if is_account_in_true_idle(rec, now_ts):
+    if is_account_in_true_idle(rec, now_ts, max_continuous_hours=max_continuous_hours):
         return False
+    if rec.true_idle_health_managed and rec.true_idle_series_started_at and rec.true_idle_disable_applied:
+        cap = health_managed_cap_timestamp(rec, max_continuous_hours)
+        if cap is not None and now_ts < cap:
+            return False
     return rec.true_idle_until is not None
 
 
@@ -1889,10 +1928,16 @@ class ProtectionEngine:
         """Re-enable credentials whose timed true-idle window has ended."""
         st = state or self.store.get_protection_state()
         now_ts = self._now()
+        max_h = float(st.policy.health_probe.true_idle_max_continuous_hours)
         due = [
             (name, rec)
             for name, rec in st.accounts.items()
-            if account_needs_true_idle_release(rec, now_ts)
+            if account_needs_true_idle_release(rec, now_ts, max_continuous_hours=max_h)
+            and not (
+                rec.true_idle_health_managed
+                and rec.true_idle_disable_applied
+                and not rec.true_idle_release_pending
+            )
         ]
         if not due:
             return 0
@@ -1989,7 +2034,9 @@ class ProtectionEngine:
             rec.true_idle_disable_error = None
             rec.true_idle_release_pending = False
             rec.true_idle_request_baseline = rec.last_seen_request_total
-            self._init_true_idle_checkpoint_schedule(rec, now_ts)
+            rec.true_idle_health_managed = False
+            if hours > 0 and not rec.true_idle_series_started_at:
+                self._init_true_idle_checkpoint_schedule(rec, anchor_ts=now_ts, reset_index=True)
 
             if cockpit_owns_disable:
                 # CPA may still be disabled from an earlier cockpit true idle — not user pre-disabled.
@@ -2380,15 +2427,44 @@ class ProtectionEngine:
 
     # ---- Deep Health Inspection (Audio Probe + Built-in Candy 1+2 + Alerts) ----
 
-    def _init_true_idle_checkpoint_schedule(self, rec: ProtectionAccountRecord, now_ts: float) -> None:
+    def _init_true_idle_checkpoint_schedule(
+        self,
+        rec: ProtectionAccountRecord,
+        *,
+        anchor_ts: float,
+        reset_index: bool = True,
+    ) -> None:
         if not rec.true_idle_series_started_at:
-            rec.true_idle_series_started_at = datetime.fromtimestamp(now_ts, tz=timezone.utc).isoformat()
-        started_ts = parse_iso_ts(rec.true_idle_started_at) or now_ts
-        rec.true_idle_next_checkpoint_at = datetime.fromtimestamp(
-            schedule_first_checkpoint(started_ts),
-            tz=timezone.utc,
-        ).isoformat()
-        rec.true_idle_checkpoint_index = 0
+            rec.true_idle_series_started_at = datetime.fromtimestamp(anchor_ts, tz=timezone.utc).isoformat()
+        series_ts = parse_iso_ts(rec.true_idle_series_started_at) or anchor_ts
+        if reset_index:
+            rec.true_idle_checkpoint_index = 0
+            rec.true_idle_next_checkpoint_at = datetime.fromtimestamp(
+                schedule_first_checkpoint(series_ts),
+                tz=timezone.utc,
+            ).isoformat()
+
+    def _begin_health_managed_true_idle(
+        self,
+        rec: ProtectionAccountRecord,
+        pol: ProtectionPolicy,
+        now_ts: float,
+        *,
+        reason: str,
+        is_new_series: bool,
+    ) -> None:
+        hp = pol.health_probe
+        rec.true_idle_health_managed = True
+        rec.true_idle_reason = reason[:160]
+        if is_new_series:
+            rec.true_idle_started_at = datetime.fromtimestamp(now_ts, tz=timezone.utc).isoformat()
+            rec.true_idle_series_started_at = rec.true_idle_started_at
+            cap_ts = now_ts + float(hp.true_idle_max_continuous_hours) * 3600.0
+            rec.true_idle_until = datetime.fromtimestamp(cap_ts, tz=timezone.utc).isoformat()
+            self._init_true_idle_checkpoint_schedule(rec, anchor_ts=now_ts, reset_index=True)
+        cap_ts = health_managed_cap_timestamp(rec, hp.true_idle_max_continuous_hours)
+        if cap_ts is not None:
+            rec.true_idle_until = datetime.fromtimestamp(cap_ts, tz=timezone.utc).isoformat()
 
     def _529_low_priority_blocks_true_idle(self, rec: ProtectionAccountRecord) -> bool:
         reason = (rec.cooldown_reason or "").strip()
@@ -2507,6 +2583,9 @@ class ProtectionEngine:
             outcome = "low_priority"
             reason = f"{reason}（529 低优先不升级真静置）"
 
+        if _account_blocks_auto_protection(cred, rec, pol):
+            return None
+
         rec.health_confirmation_pending = False
 
         if outcome == "false_positive_clear":
@@ -2539,8 +2618,6 @@ class ProtectionEngine:
             return reason
 
         if outcome == "cap_to_low_priority":
-            rec.health_verdict = "degraded"
-            cpa_name = rec.cpa_name
             try:
                 await self._release_true_idle_account(
                     cpa,
@@ -2556,10 +2633,8 @@ class ProtectionEngine:
                     restore_routing=True,
                 )
             except TrueIdleReleaseError:
-                pass
-            rec.true_idle_series_started_at = None
-            rec.true_idle_next_checkpoint_at = None
-            rec.true_idle_checkpoint_index = 0
+                return "release_failed"
+            rec.health_verdict = "degraded"
             if pol.cooldown.enabled:
                 rec.cooldown_started_at = datetime.fromtimestamp(now_ts, tz=timezone.utc).isoformat()
                 rec.cooldown_until = datetime.fromtimestamp(
@@ -2567,27 +2642,39 @@ class ProtectionEngine:
                     tz=timezone.utc,
                 ).isoformat()
                 rec.cooldown_reason = "真静置 96h 上限后转低优先"
+                self._append_event(
+                    st,
+                    ProtectionEvent(
+                        cpa_name=rec.cpa_name,
+                        category="cooldown",
+                        kind="entered",
+                        message=f"进入 {pol.cooldown.hours}h 低优先（真静置 96h 上限后转低优先）",
+                    ),
+                )
             return "真静置上限后转低优先"
 
         if outcome == "true_idle":
             rec.health_verdict = "degraded"
             hours = float(hp.true_idle_initial_hours)
             name = rec.cpa_name
-            was_in = is_account_in_true_idle(rec, now_ts)
-            rec.true_idle_started_at = datetime.fromtimestamp(now_ts, tz=timezone.utc).isoformat()
-            rec.true_idle_until = datetime.fromtimestamp(
-                now_ts + hours * 3600.0,
-                tz=timezone.utc,
-            ).isoformat()
-            rec.true_idle_reason = reason[:160]
-            if not was_in or not rec.true_idle_series_started_at:
-                self._init_true_idle_checkpoint_schedule(rec, now_ts)
+            if from_checkpoint and rec.true_idle_health_managed:
+                cap_ts = health_managed_cap_timestamp(rec, hp.true_idle_max_continuous_hours)
+                if cap_ts is not None:
+                    rec.true_idle_until = datetime.fromtimestamp(cap_ts, tz=timezone.utc).isoformat()
+            else:
+                self._begin_health_managed_true_idle(
+                    rec,
+                    pol,
+                    now_ts,
+                    reason=reason,
+                    is_new_series=True,
+                )
             if not rec.true_idle_pre_disabled:
                 try:
                     await cpa.patch_credential_routing(name, priority=0, weight=0)
                     cred["priority"] = 0
                     cred["weight"] = 0
-                    if pol.routing.clear_affinity_on_degrade:
+                    if pol.routing.clear_affinity_on_degrade and not (from_checkpoint and rec.true_idle_health_managed):
                         try:
                             await cpa.clear_session_affinity(name)
                         except Exception:
@@ -2599,18 +2686,41 @@ class ProtectionEngine:
                 except Exception as exc:
                     rec.true_idle_disable_applied = False
                     rec.true_idle_disable_error = str(exc)[:200]
-            self._append_event(
-                st,
-                ProtectionEvent(
-                    cpa_name=name,
-                    category="true_idle",
-                    kind="entered",
-                    message=f"健康复核 → 真静置 {hours:g}h（{reason}）",
-                ),
-            )
+            if not from_checkpoint:
+                self._append_event(
+                    st,
+                    ProtectionEvent(
+                        cpa_name=name,
+                        category="true_idle",
+                        kind="entered",
+                        message=f"健康复核 → 真静置 {hours:g}h（{reason}）",
+                    ),
+                )
             return reason
 
         return None
+
+    async def _ensure_true_idle_credential_disabled(
+        self,
+        cpa: CPAClient,
+        cred: dict[str, Any],
+        rec: ProtectionAccountRecord,
+        pol: ProtectionPolicy,
+    ) -> None:
+        if rec.true_idle_pre_disabled:
+            return
+        name = rec.cpa_name
+        try:
+            await cpa.patch_credential_routing(name, priority=0, weight=0)
+            cred["priority"] = 0
+            cred["weight"] = 0
+            await cpa.patch_credential_disabled(name, True)
+            cred["disabled"] = True
+            rec.true_idle_disable_applied = True
+            rec.true_idle_disable_error = None
+        except Exception as exc:
+            rec.true_idle_disable_applied = False
+            rec.true_idle_disable_error = str(exc)[:200]
 
     async def run_true_idle_checkpoints(self) -> int:
         """Temporarily re-enable true-idle accounts for scheduled recovery probes."""
@@ -2618,15 +2728,22 @@ class ProtectionEngine:
         pol = st.policy
         if not pol.health_probe.enabled:
             return 0
+        hp = pol.health_probe
         now_ts = self._now()
-        due_names = [
-            name
-            for name, rec in st.accounts.items()
-            if is_account_in_true_idle(rec, now_ts)
-            and rec.true_idle_disable_applied
-            and not rec.true_idle_pre_disabled
-            and is_checkpoint_due(rec, now_ts)
-        ]
+        max_h = float(hp.true_idle_max_continuous_hours)
+        due_names: list[str] = []
+        for name, rec in st.accounts.items():
+            if not rec.true_idle_disable_applied or rec.true_idle_pre_disabled:
+                continue
+            if not rec.true_idle_health_managed:
+                continue
+            cont_h = true_idle_continuous_hours(rec, now_ts)
+            cap_due = cont_h is not None and cont_h >= max_h
+            in_window = is_account_in_true_idle(rec, now_ts, max_continuous_hours=max_h)
+            if not in_window and not cap_due:
+                continue
+            if is_checkpoint_due(rec, now_ts) or cap_due:
+                due_names.append(name)
         if not due_names:
             return 0
 
@@ -2644,6 +2761,8 @@ class ProtectionEngine:
             rec = st.accounts[name]
             cred = cred_map.get(name)
             if cred is None:
+                continue
+            if _account_blocks_auto_protection(cred, rec, pol):
                 continue
             self._push_log(
                 f"[真静置复核] {name}：临时启用凭证做定向探针（P0/W0 不能杜绝轮询命中，存在短暂承接风险）"
@@ -2663,18 +2782,9 @@ class ProtectionEngine:
                 if outcome == "inconclusive_low_priority":
                     outcome = "true_idle"
                 reason = "真静置检查点复核"
-                await self._apply_health_protection_outcome(
-                    cpa,
-                    cred,
-                    rec,
-                    st,
-                    pol,
-                    now_ts,
-                    outcome,
-                    reason=reason,
-                    from_checkpoint=True,
-                )
-                if outcome == "false_positive_clear":
+                reason_override: str | None = None
+
+                if outcome in ("false_positive_clear", "low_priority"):
                     try:
                         await self._release_true_idle_account(
                             cpa,
@@ -2683,29 +2793,83 @@ class ProtectionEngine:
                             pol,
                             now_ts,
                             st,
-                            message="真静置检查点复核通过，已恢复调度",
+                            message=(
+                                "真静置检查点复核通过，已恢复调度"
+                                if outcome == "false_positive_clear"
+                                else "真静置检查点：仅音频异常，转为低优先"
+                            ),
                             restore_routing=True,
                         )
-                    except TrueIdleReleaseError:
-                        pass
-                    rec.true_idle_series_started_at = None
-                    rec.true_idle_next_checkpoint_at = None
+                    except TrueIdleReleaseError as exc:
+                        st.last_error = f"checkpoint {name}: {exc}"
+                        await self._ensure_true_idle_credential_disabled(cpa, cred, rec, pol)
+                        continue
+                    reason_override = await self._apply_health_protection_outcome(
+                        cpa,
+                        cred,
+                        rec,
+                        st,
+                        pol,
+                        now_ts,
+                        outcome,
+                        reason=reason,
+                        from_checkpoint=True,
+                    )
+                elif outcome == "cap_to_low_priority":
+                    reason_override = await self._apply_health_protection_outcome(
+                        cpa,
+                        cred,
+                        rec,
+                        st,
+                        pol,
+                        now_ts,
+                        outcome,
+                        reason=reason,
+                        from_checkpoint=True,
+                    )
+                    if reason_override == "release_failed":
+                        await self._ensure_true_idle_credential_disabled(cpa, cred, rec, pol)
+                        continue
                 elif outcome == "true_idle":
-                    if was_disabled and rec.true_idle_disable_applied:
-                        await cpa.patch_credential_disabled(name, True)
-                        cred["disabled"] = True
-                    advance_checkpoint(rec, now_ts=now_ts)
-                elif was_disabled and is_account_in_true_idle(rec, now_ts) and rec.true_idle_disable_applied:
-                    await cpa.patch_credential_disabled(name, True)
-                    cred["disabled"] = True
-                await self._reconcile_routing(cpa, cred, rec, pol, now_ts, st)
+                    rec.health_verdict = "degraded"
+                    cont_h = true_idle_continuous_hours(rec, now_ts)
+                    capped = checkpoint_outcome_to_action(
+                        outcome,
+                        continuous_hours=cont_h,
+                        max_continuous_hours=hp.true_idle_max_continuous_hours,
+                    )
+                    if capped == "cap_to_low_priority":
+                        reason_override = await self._apply_health_protection_outcome(
+                            cpa,
+                            cred,
+                            rec,
+                            st,
+                            pol,
+                            now_ts,
+                            "cap_to_low_priority",
+                            reason=reason,
+                            from_checkpoint=True,
+                        )
+                        if reason_override == "release_failed":
+                            await self._ensure_true_idle_credential_disabled(cpa, cred, rec, pol)
+                            continue
+                    else:
+                        cap_ts = health_managed_cap_timestamp(rec, hp.true_idle_max_continuous_hours)
+                        if cap_ts is not None:
+                            rec.true_idle_until = datetime.fromtimestamp(
+                                cap_ts, tz=timezone.utc
+                            ).isoformat()
+                        advance_checkpoint(rec)
+                        await self._ensure_true_idle_credential_disabled(cpa, cred, rec, pol)
+                await self._reconcile_routing(
+                    cpa, cred, rec, pol, now_ts, st, reason_override=reason_override
+                )
                 handled += 1
             except Exception as exc:
                 st.last_error = f"checkpoint {name}: {exc}"
                 if was_disabled and rec.true_idle_disable_applied:
                     try:
-                        await cpa.patch_credential_disabled(name, True)
-                        cred["disabled"] = True
+                        await self._ensure_true_idle_credential_disabled(cpa, cred, rec, pol)
                     except Exception:
                         pass
 
@@ -2829,8 +2993,7 @@ class ProtectionEngine:
                         skipped_free += 1
                         continue
                     existing = st.accounts.get(name)
-                    locked = name in set(pol.routing.locked_accounts)
-                    if locked or (existing is not None and existing.fast_drain):
+                    if _account_blocks_auto_protection(c, existing, pol):
                         continue
                     if target_set is None and is_account_in_true_idle(existing, now_ts):
                         skipped_cooldown += 1

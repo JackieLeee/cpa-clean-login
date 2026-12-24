@@ -66,24 +66,35 @@ def is_low_priority_retest_due(
     return (now_ts - last) >= float(interval_hours) * SECONDS_PER_HOUR
 
 
+def series_anchor_timestamp(rec: ProtectionAccountRecord) -> float | None:
+    return parse_iso_ts(rec.true_idle_series_started_at) or parse_iso_ts(rec.true_idle_started_at)
+
+
 def is_checkpoint_due(rec: ProtectionAccountRecord, now_ts: float) -> bool:
     due = parse_iso_ts(rec.true_idle_next_checkpoint_at)
     if due is None:
-        started = parse_iso_ts(rec.true_idle_started_at)
+        started = series_anchor_timestamp(rec)
         if started is None:
             return False
         due = schedule_first_checkpoint(started)
     return now_ts >= due
 
 
-def advance_checkpoint(rec: ProtectionAccountRecord, *, now_ts: float) -> None:
-    started = parse_iso_ts(rec.true_idle_started_at)
+def advance_checkpoint(rec: ProtectionAccountRecord) -> None:
+    started = series_anchor_timestamp(rec)
     if started is None:
         return
     idx = int(rec.true_idle_checkpoint_index or 0) + 1
     rec.true_idle_checkpoint_index = idx
     next_at = checkpoint_due_timestamp(started, idx)
     rec.true_idle_next_checkpoint_at = datetime.fromtimestamp(next_at, tz=timezone.utc).isoformat()
+
+
+def health_managed_cap_timestamp(rec: ProtectionAccountRecord, max_continuous_hours: float) -> float | None:
+    started = series_anchor_timestamp(rec)
+    if started is None:
+        return None
+    return started + float(max_continuous_hours) * SECONDS_PER_HOUR
 
 
 @dataclass(frozen=True)
