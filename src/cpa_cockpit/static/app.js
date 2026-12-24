@@ -954,14 +954,25 @@ function renderAccounts() {
         ? Math.max(0.1, (new Date(a.cooldown_until).getTime() - Date.now()) / 3600000)
         : 0;
       const cdLabel = cdRemainH >= 1 ? `${Math.ceil(cdRemainH)}h` : `${Math.max(1, Math.round(cdRemainH * 60))}m`;
-      const tiRemainH = a.in_true_idle && a.true_idle_until
-        ? Math.max(0.1, (new Date(a.true_idle_until).getTime() - Date.now()) / 3600000)
-        : 0;
-      const tiLabel = tiRemainH >= 1 ? `${Math.ceil(tiRemainH)}h` : `${Math.max(1, Math.round(tiRemainH * 60))}m`;
+      let tiLabel = '';
+      let tiTitleExtra = '';
+      if (a.in_true_idle && a.true_idle_health_managed && a.true_idle_next_checkpoint_at) {
+        const cpRemainH = Math.max(0.1, (new Date(a.true_idle_next_checkpoint_at).getTime() - Date.now()) / 3600000);
+        tiLabel = cpRemainH >= 1 ? `复核${Math.ceil(cpRemainH)}h` : `复核${Math.max(1, Math.round(cpRemainH * 60))}m`;
+        tiTitleExtra = `下次检查点 ${new Date(a.true_idle_next_checkpoint_at).toLocaleString()}；连续上限至 ${
+          a.true_idle_until ? new Date(a.true_idle_until).toLocaleString() : '-'
+        }`;
+      } else {
+        const tiRemainH = a.in_true_idle && a.true_idle_until
+          ? Math.max(0.1, (new Date(a.true_idle_until).getTime() - Date.now()) / 3600000)
+          : 0;
+        tiLabel = tiRemainH >= 1 ? `${Math.ceil(tiRemainH)}h` : `${Math.max(1, Math.round(tiRemainH * 60))}m`;
+        tiTitleExtra = a.true_idle_until ? `至 ${new Date(a.true_idle_until).toLocaleString()}` : '';
+      }
       const verdictPillMap = {
         requires_sign_in: '<span class="pill pill-danger">需续登</span>',
         fast_drain: `<span class="pill pill-fast-drain" title="${escapeHtml(a.protection_reason || '速刷模式：仅标记不风控')}">${escapeHtml(a.protection_label || '⚡ 速刷')}</span>`,
-        true_idle: `<span class="pill pill-danger" title="${escapeHtml(a.protection_reason || '')}（至 ${escapeHtml(a.true_idle_until ? new Date(a.true_idle_until).toLocaleString() : '-')}）">${escapeHtml(a.protection_label || '真静置')} ${tiLabel}</span>`,
+        true_idle: `<span class="pill pill-danger" title="${escapeHtml(a.protection_reason || '')}（${escapeHtml(tiTitleExtra)}）">${escapeHtml(a.protection_label || '真静置')} ${tiLabel}</span>`,
         cooldown: `<span class="pill pill-purple" title="低优先：${escapeHtml(a.cooldown_reason || '')}（至 ${escapeHtml(a.cooldown_until ? new Date(a.cooldown_until).toLocaleString() : '-')}）">低优先 ${cdLabel}</span>`,
         quota_brake: `<span class="pill pill-warn" title="${escapeHtml(a.quota_throttle_reason || '已触发周额度安全刹车')}">额度休眠</span>`,
         health_degraded: `<span class="pill pill-danger" title="${escapeHtml(a.protection_reason || '健康巡检异常')}">降智/异常</span>`,
@@ -1433,7 +1444,11 @@ function renderAccountDrawer() {
             : '<span class="muted">未降权</span>'}</div>
           <div class="kv-k">真静置</div>
           <div class="kv-v">${acct.in_true_idle
-            ? `<span class="pill pill-danger pill-xs">${escapeHtml(acct.protection_label || '真静置')}</span> <span class="muted" style="font-size:11px;">${escapeHtml(acct.true_idle_reason || '')}（至 ${escapeHtml(acct.true_idle_until ? new Date(acct.true_idle_until).toLocaleString() : '-')}）</span>`
+            ? `<span class="pill pill-danger pill-xs">${escapeHtml(acct.protection_label || '真静置')}</span> <span class="muted" style="font-size:11px;">${escapeHtml(acct.true_idle_reason || '')}（${
+                acct.true_idle_health_managed && acct.true_idle_next_checkpoint_at
+                  ? `下次检查点 ${escapeHtml(new Date(acct.true_idle_next_checkpoint_at).toLocaleString())}；连续上限至 ${escapeHtml(acct.true_idle_until ? new Date(acct.true_idle_until).toLocaleString() : '-')}`
+                  : `至 ${escapeHtml(acct.true_idle_until ? new Date(acct.true_idle_until).toLocaleString() : '-')}`
+              }）</span>`
             : '<span class="muted">未停流</span>'}</div>
           <div class="kv-k">近窗口 529</div>
           <div class="kv-v"><strong>${acct.hits_529_window ?? 0}</strong> 次（24h 共 ${acct.hits_529_24h ?? 0} 次）</div>

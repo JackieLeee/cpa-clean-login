@@ -23,7 +23,13 @@ from cpa_cockpit.models import (
     ProtectionAccountRecord,
     ProtectionPolicyUpdate,
 )
-from cpa_cockpit.protection_engine import ProtectionEngine, parse_iso_ts
+from cpa_cockpit.protection_engine import (
+    ProtectionEngine,
+    account_health_warrants_probe_model_isolate,
+    compute_account_verdict,
+    parse_iso_ts,
+)
+from cpa_cockpit.models import ProtectionPolicy
 from test_health_engine_and_siwc import MockHealthCPA
 
 SERIES_START = "2026-01-01T00:00:00+00:00"
@@ -318,3 +324,112 @@ async def test_requires_sign_in_skips_auto_protection(tmp_store) -> None:
     rec = tmp_store.get_protection_state().accounts.get(NAME_BAD)
     assert rec is not None
     assert rec.true_idle_until is not None
+
+
+def test_cooldown_with_health_degraded_keeps_probe_model_isolated() -> None:
+    pol = ProtectionPolicy()
+    rec = ProtectionAccountRecord(
+        cpa_name="a.json",
+        cooldown_until="2099-01-01T00:00:00+00:00",
+        cooldown_reason="音频拒收",
+        health_verdict="degraded",
+        audio_status="unavailable",
+    )
+    cred = {"name": "a.json", "priority": 100, "weight": 10}
+    dec = compute_account_verdict(cred, rec, pol, 1_800_000_000.0)
+    assert dec.state == "cooldown"
+    assert dec.target_priority == 0
+    assert dec.managed_excluded_models == ["gpt-6.3-astra"]
+
+
+def test_cooldown_529_only_has_no_model_isolation() -> None:
+    pol = ProtectionPolicy()
+    rec = ProtectionAccountRecord(
+        cpa_name="a.json",
+        cooldown_until="2099-01-01T00:00:00+00:00",
+        cooldown_reason="529 窗口命中 4 次",
+        health_verdict="healthy",
+    )
+    cred = {"name": "a.json", "priority": 100, "weight": 10}
+    dec = compute_account_verdict(cred, rec, pol, 1_800_000_000.0)
+    assert dec.state == "cooldown"
+    assert dec.managed_excluded_models == []
+
+
+@pytest.mark.asyncio
+async def test_96h_cap_keeps_probe_model_excluded_in_low_priority(tmp_store) -> None:
+    mock = MockHealthCPA()
+    for c in mock.credentials:
+        c.setdefault("excluded_models", [])
+    clock = [parse_iso_ts(SERIES_START) or 0.0]
+    engine = ProtectionEngine(
+        tmp_store,
+        lambda: CPAClient("http://cpa.test", "k", transport=mock.transport()),
+        now_fn=lambda: clock[0],
+        sleep_fn=lambda _s: None,
+    )
+    await engine.update_policy(
+        ProtectionPolicyUpdate(
+            health_probe=HealthProbeUpdate(
+                enabled=True,
+                candy_recovery_delay_sec=0,
+                true_idle_max_continuous_hours=96,
+            ),
+        )
+    )
+    await engine.run_health_inspection(cpa_names=[NAME_BAD], mode="full")
+    cred = next(c for c in mock.credentials if c["name"] == NAME_BAD)
+    series_ts = parse_iso_ts(SERIES_START) or 0.0
+    for offset_h in (24, 36, 60, 84):
+        clock[0] = series_ts + offset_h * 3600
+        await engine.run_true_idle_checkpoints()
+    clock[0] = series_ts + 96 * 3600
+    await engine.run_true_idle_checkpoints()
+    rec = tmp_store.get_protection_state().accounts[NAME_BAD]
+    assert rec.cooldown_until is not None
+    assert account_health_warrants_probe_model_isolate(rec, tmp_store.get_protection_state().policy)
+    assert "gpt-6.3-astra" in (cred.get("excluded_models") or [])
+    assert rec.isolated_models == ["gpt-6.3-astra"]
+    assert cred.get("priority") == 0
+    assert cred.get("weight") == 0
+
+
+@pytest.mark.asyncio
+async def test_low_priority_recovery_clears_managed_isolation(tmp_store) -> None:
+    mock = MockHealthCPA()
+    for c in mock.credentials:
+        c.setdefault("excluded_models", [])
+    engine = ProtectionEngine(
+        tmp_store,
+        lambda: CPAClient("http://cpa.test", "k", transport=mock.transport()),
+        sleep_fn=lambda _s: None,
+    )
+    st = tmp_store.get_protection_state()
+    st.policy.health_probe.enabled = True
+    rec = st.accounts.setdefault(NAME_BAD, ProtectionAccountRecord(cpa_name=NAME_BAD))
+    rec.cooldown_until = "2099-01-01T00:00:00+00:00"
+    rec.cooldown_reason = "音频拒收"
+    rec.health_verdict = "degraded"
+    rec.audio_status = "unavailable"
+    rec.isolated_models = ["gpt-6.3-astra"]
+    await tmp_store.save_protection_state(st)
+    cred = next(c for c in mock.credentials if c["name"] == NAME_BAD)
+    cred["excluded_models"] = ["gpt-6.3-astra"]
+    cred["priority"] = 0
+    cred["weight"] = 0
+
+    async def _all_ok_bundle(*_a, **_k):
+        from cpa_cockpit.health_protection_policy import HealthScreenSignals
+
+        return HealthScreenSignals(audio_status="ok", candy_status="pass")
+
+    engine._probe_account_health_bundle = _all_ok_bundle  # type: ignore[method-assign]
+    await engine.run_health_inspection(
+        cpa_names=[NAME_BAD],
+        mode="full",
+    )
+    rec2 = tmp_store.get_protection_state().accounts[NAME_BAD]
+    assert rec2.health_verdict == "healthy"
+    assert rec2.cooldown_until is None
+    assert cred.get("excluded_models") == []
+    assert rec2.isolated_models == []

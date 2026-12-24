@@ -112,7 +112,7 @@ class MockHealthCPA:
                 self.patch_calls.append(body)
                 for c in self.credentials:
                     if c["name"] == body["name"]:
-                        for k in ("priority", "weight", "proxy_url", "websockets", "disabled"):
+                        for k in ("priority", "weight", "proxy_url", "websockets", "disabled", "excluded_models"):
                             if k in body:
                                 c[k] = body[k]
                 return httpx.Response(200, json={"status": "ok"})

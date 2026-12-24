@@ -1260,6 +1260,8 @@ class SessionManager:
                     "true_idle_reason": vm.get("true_idle_reason"),
                     "true_idle_disable_applied": vm.get("true_idle_disable_applied", False),
                     "true_idle_request_baseline": vm.get("true_idle_request_baseline"),
+                    "true_idle_health_managed": bool(vm.get("true_idle_health_managed", False)),
+                    "true_idle_next_checkpoint_at": vm.get("true_idle_next_checkpoint_at"),
                     "last_seen_request_total": vm.get("last_seen_request_total"),
                     "five_hour_used_pct": eff_fh_used,
                     "five_hour_reset_at": eff_fh_reset,

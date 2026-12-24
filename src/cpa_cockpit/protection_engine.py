@@ -592,6 +592,27 @@ def _extract_cred_error_text(cred: dict[str, Any]) -> str:
 
 # ---- Single Deterministic Arbiter ----
 
+
+def _health_probe_model(policy: ProtectionPolicy) -> str:
+    return (policy.health_probe.model or "gpt-6.3-astra").strip()
+
+
+def account_health_warrants_probe_model_isolate(
+    rec: ProtectionAccountRecord | None,
+    policy: ProtectionPolicy,
+) -> bool:
+    """Health-driven model isolation (not 529-only low priority)."""
+    if rec is None or policy.health_probe.degrade_action != "model_isolate":
+        return False
+    if rec.health_verdict == "healthy":
+        return False
+    return (
+        rec.health_verdict == "degraded"
+        or rec.audio_status == "unavailable"
+        or rec.candy_status == "degraded"
+    )
+
+
 @dataclass(frozen=True)
 class ArbiterDecision:
     state: ProtectionVerdictState
@@ -755,16 +776,25 @@ def compute_account_verdict(
         )
 
     if in_cd:
+        cd_reason = (rec.cooldown_reason if rec and rec.cooldown_reason else "低优先调度中")
+        managed_excl: list[str] = []
+        cd_label = VERDICT_LABELS["cooldown"]
+        if account_health_warrants_probe_model_isolate(rec, policy):
+            probe_model = _health_probe_model(policy)
+            managed_excl = [probe_model]
+            cd_label = f"低优先 · 已隔离 {probe_model}"
+            cd_reason = f"{cd_reason}；降智隔离 {probe_model}"
         return ArbiterDecision(
             state="cooldown",
-            label=VERDICT_LABELS["cooldown"],
-            reason=(rec.cooldown_reason if rec and rec.cooldown_reason else "低优先调度中"),
+            label=cd_label,
+            reason=cd_reason,
             target_priority=deg_p,
             target_weight=deg_w,
             controllable=True,
             window_529_hits=window_hits,
             in_cooldown=True,
             quota_throttled=q_thr,
+            managed_excluded_models=managed_excl,
         )
 
     if q_thr:
@@ -780,10 +810,14 @@ def compute_account_verdict(
             quota_throttled=True,
         )
 
-    if rec is not None and (
-        rec.health_verdict == "degraded"
-        or rec.audio_status == "unavailable"
-        or rec.candy_status == "degraded"
+    if (
+        rec is not None
+        and rec.health_verdict != "healthy"
+        and (
+            rec.health_verdict == "degraded"
+            or rec.audio_status == "unavailable"
+            or rec.candy_status == "degraded"
+        )
     ):
         h_reasons: list[str] = []
         if rec.audio_status == "unavailable":
@@ -1421,6 +1455,9 @@ class ProtectionEngine:
                 "true_idle_reason": rec.true_idle_reason if (rec and is_account_in_true_idle(rec, now_ts)) else None,
                 "true_idle_disable_applied": bool(rec.true_idle_disable_applied) if rec else False,
                 "true_idle_request_baseline": rec.true_idle_request_baseline if rec else None,
+                "true_idle_health_managed": bool(rec.true_idle_health_managed) if rec else False,
+                "true_idle_next_checkpoint_at": rec.true_idle_next_checkpoint_at if rec else None,
+                "isolated_models": list(rec.isolated_models or []) if rec else [],
                 "last_seen_request_total": rec.last_seen_request_total if rec else None,
                 "five_hour_used_pct": rec.five_hour_used_pct if rec else None,
                 "five_hour_reset_at": rec.five_hour_reset_at if rec else None,
