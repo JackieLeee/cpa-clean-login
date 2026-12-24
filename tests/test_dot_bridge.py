@@ -13,7 +13,7 @@ from fastapi.testclient import TestClient
 
 from cpa_cockpit.app import create_app
 from cpa_cockpit.cpa_client import CPAClient
-from cpa_cockpit.cpa_config_editor import apply_cpa_dot_channel
+from cpa_cockpit.cpa_config_editor import apply_cpa_dot_channel, read_local_cpa_dot_channel
 from cpa_cockpit.dot_bridge import DotBridgeClient, pick_best_dot_account
 from cpa_cockpit.models import ProtectionAccountRecord, ProtectionPolicy, ProtectionState
 from cpa_cockpit.session_manager import SessionManager
@@ -84,6 +84,115 @@ def test_apply_cpa_dot_channel_upsert_and_remove(tmp_path: Path) -> None:
     assert rem["action"] == "removed"
     data2 = yaml.safe_load(cfg.read_text(encoding="utf-8"))
     assert [x["name"] for x in data2["openai-compatibility"]] == ["existing-vendor"]
+
+
+V8_DOT_SAMPLE = """\
+# CPA v8 config header comment
+config-version: 8
+port: 8317
+api-keys:
+  openai-compatibility:
+    - name: existing-vendor
+      base-url: http://127.0.0.1:9999/v1
+      keys:
+        - api-key: "sk-other"
+    - name: "chatgpt-dot"
+      base-url: "http://127.0.0.1:14326/v1"  # dot bridge
+      keys:
+        - api-key: "cae_old_key_should_rotate"
+          proxy-url: "direct"  # required for loopback
+      models:
+        - name: gpt-6.3-astra
+          alias: dot/gpt-6.3-astra
+"""
+
+
+def test_apply_cpa_dot_channel_v8_updates_in_place_preserves_comments(tmp_path: Path) -> None:
+    cfg = tmp_path / "config.yaml"
+    cfg.write_text(V8_DOT_SAMPLE, encoding="utf-8")
+    before = cfg.read_text(encoding="utf-8")
+    assert "# CPA v8 config header comment" in before
+    assert "# dot bridge" in before
+
+    res = apply_cpa_dot_channel(
+        str(cfg),
+        bridge_url="http://127.0.0.1:14326",
+        api_key="cae_new_rotated_key",
+        models=["gpt-6.3-astra", "gpt-image-2-codex"],
+        model_prefix="dot/",
+    )
+    assert res["ok"] is True
+    assert res["storage"] == "v8"
+    after = cfg.read_text(encoding="utf-8")
+    assert "# CPA v8 config header comment" in after
+    assert "# required for loopback" in after or "proxy-url" in after
+
+    data = yaml.safe_load(after)
+    api_oc = data["api-keys"]["openai-compatibility"]
+    names = [x["name"] for x in api_oc]
+    assert names.count("chatgpt-dot") == 1
+    assert "existing-vendor" in names
+    dot_entry = next(x for x in api_oc if x["name"] == "chatgpt-dot")
+    assert dot_entry["base-url"] == "http://127.0.0.1:14326/v1"
+    assert dot_entry["keys"][0]["api-key"] == "cae_new_rotated_key"
+    assert dot_entry["keys"][0]["proxy-url"] == "direct"
+    assert "openai-compatibility" not in data or data.get("openai-compatibility") is None
+
+    st = read_local_cpa_dot_channel(cfg)
+    assert st["mounted"] is True
+    assert st["storage"] == "v8"
+    assert st["has_direct_proxy"] is True
+
+    rem = apply_cpa_dot_channel(
+        str(cfg),
+        bridge_url="http://127.0.0.1:14326",
+        api_key="",
+        models=[],
+        remove=True,
+    )
+    assert rem["action"] == "removed"
+    data2 = yaml.safe_load(cfg.read_text(encoding="utf-8"))
+    names2 = [x["name"] for x in data2["api-keys"]["openai-compatibility"]]
+    assert names2 == ["existing-vendor"]
+    assert read_local_cpa_dot_channel(cfg)["mounted"] is False
+
+
+def test_apply_cpa_dot_channel_v8_adds_with_direct_proxy(tmp_path: Path) -> None:
+    cfg = tmp_path / "config.yaml"
+    cfg.write_text(
+        "config-version: 8\n"
+        "api-keys:\n"
+        "  openai-compatibility:\n"
+        "    - name: vendor-only\n"
+        "      base-url: http://example/v1\n"
+        "      keys:\n"
+        "        - api-key: sk-x\n",
+        encoding="utf-8",
+    )
+    apply_cpa_dot_channel(
+        str(cfg),
+        bridge_url="http://127.0.0.1:14326",
+        api_key="cae_mount_new",
+        models=["gpt-6.3-astra"],
+    )
+    data = yaml.safe_load(cfg.read_text(encoding="utf-8"))
+    dot = next(x for x in data["api-keys"]["openai-compatibility"] if x["name"] == "chatgpt-dot")
+    assert dot["keys"][0]["proxy-url"] == "direct"
+
+
+def test_apply_cpa_dot_channel_v8_creates_api_keys_section(tmp_path: Path) -> None:
+    cfg = tmp_path / "config.yaml"
+    cfg.write_text("# minimal v8\nconfig-version: 8\nport: 8317\n", encoding="utf-8")
+    apply_cpa_dot_channel(
+        str(cfg),
+        bridge_url="http://127.0.0.1:14326",
+        api_key="cae_fresh",
+        models=["gpt-6.3-astra"],
+    )
+    text = cfg.read_text(encoding="utf-8")
+    assert "# minimal v8" in text
+    data = yaml.safe_load(text)
+    assert "chatgpt-dot" in [x["name"] for x in data["api-keys"]["openai-compatibility"]]
 
 
 def test_dot_bridge_api_endpoints_and_opt_in_gate(tmp_store: StateStore) -> None:
