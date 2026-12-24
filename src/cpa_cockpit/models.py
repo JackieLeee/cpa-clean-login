@@ -117,6 +117,7 @@ class AppConfig(BaseModel):
     enable_websockets_on_new: bool = True
     prewarm_browser_worker: bool = True
     auto_siwc_on_new: bool = False
+    enable_model_attestation: bool = False
 
     @field_validator("cpa_base_url")
     @classmethod
@@ -149,6 +150,7 @@ class SettingsPublic(BaseModel):
     enable_websockets_on_new: bool = True
     prewarm_browser_worker: bool = True
     auto_siwc_on_new: bool = False
+    enable_model_attestation: bool = False
 
 
 class SettingsUpdateRequest(BaseModel):
@@ -173,6 +175,7 @@ class SettingsUpdateRequest(BaseModel):
     enable_websockets_on_new: bool | None = None
     prewarm_browser_worker: bool | None = None
     auto_siwc_on_new: bool | None = None
+    enable_model_attestation: bool | None = None
 
 
 class ProxyProbeResult(BaseModel):

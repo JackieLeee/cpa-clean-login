@@ -416,11 +416,38 @@ def create_app(
         return {"job": job.model_dump(mode="json")}
 
     @app.delete("/api/accounts/{account_key}", dependencies=[Depends(require_admin)])
-    async def api_delete_local_isolation(account_key: str) -> dict[str, Any]:
-        deleted = await state_store.delete_account(account_key)
+    async def api_delete_local_isolation(
+        account_key: str,
+        permanent: bool = Query(default=False),
+    ) -> dict[str, Any]:
+        deleted = await state_store.delete_account(account_key, permanent=permanent)
         if not deleted:
             raise HTTPException(status_code=404, detail="Account isolation record not found")
-        return {"deleted": True}
+        return {"deleted": True, "permanent": permanent, "trashed": not permanent}
+
+    @app.get("/api/accounts/trash", dependencies=[Depends(require_admin)])
+    async def api_list_trash() -> dict[str, Any]:
+        return {"items": state_store.list_trashed_accounts()}
+
+    @app.post("/api/accounts/trash/{account_key}/restore", dependencies=[Depends(require_admin)])
+    async def api_restore_trash(account_key: str) -> dict[str, Any]:
+        ok = await state_store.restore_account_from_trash(account_key)
+        if not ok:
+            raise HTTPException(status_code=404, detail="Trash entry not found or account already exists")
+        return {"restored": True, "account_key": account_key}
+
+    @app.get("/api/accounts/tags", dependencies=[Depends(require_admin)])
+    async def api_get_tags() -> dict[str, Any]:
+        tags = await manager.account_tags.get_all()
+        return {"tags": tags, "defaults": manager.account_tags.list_defaults()}
+
+    @app.put("/api/accounts/{cpa_name}/tags", dependencies=[Depends(require_admin)])
+    async def api_set_tags(cpa_name: str, body: dict[str, Any]) -> dict[str, Any]:
+        raw = body.get("tags") or []
+        if not isinstance(raw, list):
+            raise HTTPException(status_code=400, detail="tags must be a list")
+        saved = await manager.account_tags.set_tags(cpa_name, [str(t) for t in raw])
+        return {"cpa_name": cpa_name, "tags": saved}
 
     @app.get("/api/models/codex", dependencies=[Depends(require_admin)])
     async def api_list_codex_models() -> dict[str, Any]:
@@ -734,15 +761,7 @@ def create_app(
         for name, ev in summaries["accounts"].items():
             cred = cred_by_name.get(name, {})
             pm = p_accounts.get(name, {})
-            last_ev_audio = ev["audio"][-1] if ev["audio"] else None
-            pm_audio_ts = str(pm.get("audio_checked_at") or "")
-            ev_audio_ts = str(last_ev_audio.get("created_at") or "") if last_ev_audio else ""
-            if last_ev_audio and (not pm.get("audio_status") or ev_audio_ts >= pm_audio_ts):
-                merged_audio_status = last_ev_audio.get("status")
-                merged_audio_msg = last_ev_audio.get("message")
-            else:
-                merged_audio_status = pm.get("audio_status")
-                merged_audio_msg = pm.get("audio_message")
+            pending = manager.native_eval.pending_manual_summary(name)
             rows.append(
                 {
                     "cpa_name": name,
@@ -757,9 +776,13 @@ def create_app(
                     "routing_locked": pm.get("locked", False),
                     "in_cooldown": pm.get("in_cooldown", False),
                     "protection_state": pm.get("protection_state", "healthy"),
-                    "audio_status": merged_audio_status,
-                    "audio_message": merged_audio_msg,
+                    "policy_audio_status": pm.get("audio_status"),
+                    "policy_audio_message": pm.get("audio_message"),
+                    "policy_candy_status": pm.get("candy_status"),
+                    "audio_status": (ev["audio"][-1].get("status") if ev["audio"] else None),
+                    "audio_message": (ev["audio"][-1].get("message") if ev["audio"] else None),
                     "health_verdict": pm.get("health_verdict", "unknown"),
+                    "manual_eval_pending": pending,
                     "running": ev["running"],
                     "candies": ev["candies"],
                     "pelicans": ev["pelicans"],
@@ -772,7 +795,63 @@ def create_app(
             "running_count": summaries["running_count"],
             "cpa_error": cpa_error,
             "accounts": rows,
+            "compare_sessions": manager.native_eval.list_compare_sessions(),
+            "bank_questions": manager.detection.list_questions(),
         }
+
+    @app.post("/api/eval/compare", dependencies=[Depends(require_admin)])
+    async def api_eval_compare(body: dict[str, Any]) -> dict[str, Any]:
+        names = body.get("cpa_names") or []
+        if not isinstance(names, list) or not names:
+            raise HTTPException(status_code=400, detail="cpa_names required")
+        qid = str(body.get("question_id") or "candy_classic")
+        model = str(body.get("model") or "gpt-6.3-astra")
+        effort = str(body.get("effort") or "low")
+        creds = await manager.get_cpa_client().list_codex_credentials(include_proxy_url=False)
+        by_name = {str(c.get("name")): c for c in creds if c.get("name")}
+        selected = [by_name[n] for n in names if n in by_name]
+        if not selected:
+            raise HTTPException(status_code=400, detail="No matching credentials")
+        return await manager.detection.compare_accounts(
+            selected,
+            question_id=qid,
+            model=model,
+            effort=effort,
+        )
+
+    @app.post("/api/protection/adopt-observation", dependencies=[Depends(require_admin)])
+    async def api_adopt_observation(body: dict[str, Any]) -> dict[str, Any]:
+        try:
+            return await manager.policy_adoption.adopt_observation(
+                cpa_name=str(body.get("cpa_name") or ""),
+                kind=str(body.get("kind") or ""),
+                record_id=str(body.get("record_id") or ""),
+                apply_routing=bool(body.get("apply_routing", True)),
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.get("/api/eval/bank", dependencies=[Depends(require_admin)])
+    async def api_eval_bank() -> dict[str, Any]:
+        return {"questions": manager.detection.list_questions()}
+
+    @app.post("/api/eval/attest", dependencies=[Depends(require_admin)])
+    async def api_eval_attest(body: dict[str, Any]) -> dict[str, Any]:
+        cfg = state_store.get_config()
+        if not getattr(cfg, "enable_model_attestation", False):
+            raise HTTPException(status_code=403, detail="模型 attest 未开启（仅展示、默认关闭）")
+        name = str(body.get("cpa_name") or "")
+        creds = await manager.get_cpa_client().list_codex_credentials(include_proxy_url=False)
+        cred = next((c for c in creds if c.get("name") == name), None)
+        if cred is None:
+            raise HTTPException(status_code=404, detail="Credential not found")
+        obs = await manager.detection.run_attestation(
+            cred,
+            model_a=str(body.get("model_a") or body.get("model") or "gpt-6.3-astra"),
+            model_b=str(body.get("model_b") or body.get("model") or "gpt-6.3-astra"),
+            effort=str(body.get("effort") or "low"),
+        )
+        return {"observation": obs.to_eval_record()}
 
     @app.post("/api/eval/run", dependencies=[Depends(require_admin)])
     async def api_native_eval_run(body: dict[str, Any]) -> dict[str, Any]:

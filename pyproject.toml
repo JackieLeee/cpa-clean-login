@@ -32,6 +32,7 @@ dev = [
 [project.scripts]
 cpa-cockpit = "cpa_cockpit.__main__:main"
 cpa-clean-login = "cpa_cockpit.__main__:main"
+cpa-cockpit-cli = "cpa_cockpit.cli_api:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]

@@ -2530,7 +2530,12 @@ class ProtectionEngine:
 
         async def _run_one(cred_obj: dict[str, Any], runs: int) -> list[bool] | None:
             recs = await self._native_eval.run_candy_sync(
-                cpa, cred_obj, model=model.strip(), effort=effort.strip(), runs=runs
+                cpa,
+                cred_obj,
+                model=model.strip(),
+                effort=effort.strip(),
+                runs=runs,
+                source="health",
             )
             if len(recs) == runs and all(r.get("status") in ("correct", "wrong") for r in recs):
                 return [r["status"] == "correct" for r in recs]
@@ -3136,7 +3141,12 @@ class ProtectionEngine:
                             async with sem_c:
                                 self._progress["current_account"] = n_s
                                 recs = await self._native_eval.run_candy_sync(
-                                    cpa, cred_obj, model=hp.model.strip(), effort=hp.effort.strip(), runs=runs
+                                    cpa,
+                                    cred_obj,
+                                    model=hp.model.strip(),
+                                    effort=hp.effort.strip(),
+                                    runs=runs,
+                                    source="health",
                                 )
                                 if count_step:
                                     self._progress["done"] = int(self._progress["done"]) + 1
