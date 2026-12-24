@@ -758,6 +758,7 @@ class HealthProbeConfig(BaseModel):
     interval_minutes: int = Field(default=180, ge=10, le=1440)
     model: str = "gpt-6.3-astra"
     effort: Literal["none", "low", "medium", "high", "xhigh", "max"] = "low"
+    confirmation_effort: Literal["medium", "high"] = "medium"
     skip_free: bool = True
     enable_audio_probe: bool = True
     enable_candy_eval: bool = True
@@ -767,6 +768,9 @@ class HealthProbeConfig(BaseModel):
     degrade_action: Literal["model_isolate", "full_isolate"] = "model_isolate"
     degrade_fallback_priority: int = Field(default=80, ge=-1000, le=100000)
     degrade_fallback_weight: int = Field(default=6, ge=0, le=1000000)
+    true_idle_initial_hours: float = Field(default=36.0, ge=1.0, le=720.0)
+    true_idle_max_continuous_hours: float = Field(default=96.0, ge=12.0, le=720.0)
+    low_priority_retest_hours: float = Field(default=24.0, ge=1.0, le=168.0)
     include_patterns: list[str] = Field(default_factory=list)
     exclude_patterns: list[str] = Field(default_factory=list)
 
@@ -781,6 +785,7 @@ class HealthProbeUpdate(BaseModel):
     interval_minutes: int | None = Field(default=None, ge=10, le=1440)
     model: str | None = None
     effort: Literal["none", "low", "medium", "high", "xhigh", "max"] | None = None
+    confirmation_effort: Literal["medium", "high"] | None = None
     skip_free: bool | None = None
     enable_audio_probe: bool | None = None
     enable_candy_eval: bool | None = None
@@ -790,6 +795,9 @@ class HealthProbeUpdate(BaseModel):
     degrade_action: Literal["model_isolate", "full_isolate"] | None = None
     degrade_fallback_priority: int | None = Field(default=None, ge=-1000, le=100000)
     degrade_fallback_weight: int | None = Field(default=None, ge=0, le=1000000)
+    true_idle_initial_hours: float | None = Field(default=None, ge=1.0, le=720.0)
+    true_idle_max_continuous_hours: float | None = Field(default=None, ge=12.0, le=720.0)
+    low_priority_retest_hours: float | None = Field(default=None, ge=1.0, le=168.0)
     include_patterns: list[str] | None = None
     exclude_patterns: list[str] | None = None
 
@@ -950,6 +958,11 @@ class ProtectionAccountRecord(BaseModel):
     true_idle_disable_error: str | None = None
     true_idle_release_pending: bool = False
     true_idle_request_baseline: int | None = None
+    true_idle_series_started_at: str | None = None
+    true_idle_next_checkpoint_at: str | None = None
+    true_idle_checkpoint_index: int = 0
+    health_confirmation_pending: bool = False
+    health_last_probe_at: str | None = None
     # Health probes
     audio_status: AudioProbeStatus | None = None
     audio_http_status: int | None = None

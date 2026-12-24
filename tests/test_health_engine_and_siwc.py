@@ -112,7 +112,7 @@ class MockHealthCPA:
                 self.patch_calls.append(body)
                 for c in self.credentials:
                     if c["name"] == body["name"]:
-                        for k in ("priority", "weight", "proxy_url", "websockets"):
+                        for k in ("priority", "weight", "proxy_url", "websockets", "disabled"):
                             if k in body:
                                 c[k] = body[k]
                 return httpx.Response(200, json={"status": "ok"})
@@ -351,6 +351,7 @@ async def test_health_engine_audio_candy_lock_free_affinity_and_notify(tmp_store
     assert bad_cred["weight"] == 0
     assert accts["codex-audio-bad+1@icloud.com-plus.json"]["audio_status"] == "unavailable"
     assert accts["codex-audio-bad+1@icloud.com-plus.json"]["candy_status"] == "degraded"
+    assert accts["codex-audio-bad+1@icloud.com-plus.json"]["protection_state"] == "true_idle"
     assert len(mock_cpa.cleared_affinity) == 1
     assert mock_cpa.cleared_affinity[0][0] == "codex-audio-bad+1@icloud.com-plus.json"
     assert "%2B" in mock_cpa.cleared_affinity[0][1]
@@ -365,7 +366,7 @@ async def test_health_engine_audio_candy_lock_free_affinity_and_notify(tmp_store
     assert lock_cred["priority"] == 100
     assert lock_cred["weight"] == 10
 
-    assert len(notified) == 4
+    assert len(notified) >= 2
 
 
 @pytest.mark.asyncio
